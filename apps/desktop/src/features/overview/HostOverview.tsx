@@ -1,10 +1,12 @@
+import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { Host, HostKeyChallenge } from '@ubgops/protocol';
-import { Button, Notice, Spinner } from '@ubgops/ui';
+import { Button, Modal, Notice, Spinner } from '@ubgops/ui';
 import { hostApi, applicationError } from '../../api/client';
 import { hostKeys, useHostSession } from '../../api/queries';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Icon } from '../../components/Icon';
+import { useOptionalReadOnlyEditor } from '../editor/ReadOnlyEditorRegistry';
 import { DiscoveryDetails } from './DiscoveryDetails';
 import { uptime } from './format';
 import { HostKeyNotice } from './HostKeyNotice';
@@ -29,6 +31,14 @@ export function HostOverview({
 }) {
   const queryClient = useQueryClient();
   const sessionQuery = useHostSession(host.id);
+  const editorRegistry = useOptionalReadOnlyEditor();
+  const [hostActionConfirm, setHostActionConfirm] = useState<{
+    action: 'disconnect' | 'reconnect';
+    dirtyCount: number;
+    outcomeUnknownCount: number;
+    externalDirtyCount: number;
+  } | null>(null);
+  const [hostActionBlockedReason, setHostActionBlockedReason] = useState<string | null>(null);
   const command = useMutation({
     mutationFn: (action: 'connect' | 'reconnect' | 'refresh') => hostApi[action](host.id),
     onSettled: () => queryClient.invalidateQueries({ queryKey: hostKeys.session(host.id) }),
@@ -48,6 +58,84 @@ export function HostOverview({
     },
     onSettled: () => queryClient.invalidateQueries({ queryKey: hostKeys.session(host.id) }),
   });
+
+  function requestHostAction(action: 'disconnect' | 'reconnect') {
+    setHostActionBlockedReason(null);
+    const guard = editorRegistry?.getHostProtectedWork(host.id);
+    if (guard?.blockingReason) {
+      setHostActionBlockedReason(guard.blockingReason);
+      return;
+    }
+    if (guard?.requiresConfirmation) {
+      setHostActionConfirm({
+        action,
+        dirtyCount: guard.dirtyCount,
+        outcomeUnknownCount: guard.outcomeUnknownCount,
+        externalDirtyCount: guard.externalDirtyCount,
+      });
+      return;
+    }
+    if (action === 'disconnect') {
+      disconnect.mutate();
+    } else {
+      command.mutate('reconnect');
+    }
+  }
+
+  function confirmHostAction() {
+    if (!hostActionConfirm) return;
+    const guard = editorRegistry?.getHostProtectedWork(host.id);
+    if (guard?.blockingReason) {
+      setHostActionBlockedReason(guard.blockingReason);
+      setHostActionConfirm(null);
+      return;
+    }
+    const action = hostActionConfirm.action;
+    setHostActionConfirm(null);
+    if (action === 'disconnect') {
+      disconnect.mutate();
+    } else {
+      command.mutate('reconnect');
+    }
+  }
+
+  const hostActionModal = hostActionConfirm && (
+    <Modal
+      title={
+        hostActionConfirm.action === 'disconnect'
+          ? 'Confirm disconnecting host'
+          : 'Confirm reconnecting host'
+      }
+      onClose={() => setHostActionConfirm(null)}
+    >
+      <p className="dialog-description">
+        {hostActionConfirm.outcomeUnknownCount > 0 ? (
+          <>
+            <strong>{hostActionConfirm.outcomeUnknownCount}</strong> file
+            {hostActionConfirm.outcomeUnknownCount === 1 ? ' has' : 's have'} an unconfirmed remote
+            save or unsettled write authority on <strong>{host.displayName}</strong>.
+          </>
+        ) : null}{' '}
+        {hostActionConfirm.dirtyCount + hostActionConfirm.externalDirtyCount > 0 ? (
+          <>
+            You have{' '}
+            <strong>{hostActionConfirm.dirtyCount + hostActionConfirm.externalDirtyCount}</strong>{' '}
+            unsaved edited file
+            {hostActionConfirm.dirtyCount + hostActionConfirm.externalDirtyCount === 1 ? '' : 's'} on{' '}
+            <strong>{host.displayName}</strong>.
+          </>
+        ) : null}{' '}
+        {hostActionConfirm.action === 'disconnect' ? 'Disconnecting' : 'Reconnecting'} invalidates
+        the active SFTP write authority and keeps local unsaved buffers read-only until reconnected.
+      </p>
+      <div className="modal-actions">
+        <Button onClick={() => setHostActionConfirm(null)}>Cancel</Button>
+        <Button variant="danger" onClick={confirmHostAction}>
+          {hostActionConfirm.action === 'disconnect' ? 'Disconnect host' : 'Reconnect host'}
+        </Button>
+      </div>
+    </Modal>
+  );
 
   const session = sessionQuery.data;
   const state = session?.state ?? 'disconnected';
@@ -96,18 +184,19 @@ export function HostOverview({
               <Icon name="refresh" size={14} />
               {command.isPending ? 'Refreshing…' : 'Refresh'}
             </Button>
-            <Button variant="ghost" disabled={busy} onClick={() => command.mutate('reconnect')}>
+            <Button variant="ghost" disabled={busy} onClick={() => requestHostAction('reconnect')}>
               Reconnect
             </Button>
             <Button
               disabled={disconnect.isPending}
-              onClick={() => disconnect.mutate()}
+              onClick={() => requestHostAction('disconnect')}
             >
               Disconnect
             </Button>
           </div>
         </header>
 
+        {hostActionBlockedReason && <Notice>{hostActionBlockedReason}</Notice>}
         {error && !keyError && error.code !== 'cancelled' && (
           <Notice>
             <strong>Unable to complete the request.</strong> {error.message}
@@ -121,6 +210,7 @@ export function HostOverview({
           visible={monitoringVisible}
           compact
         />
+        {hostActionModal}
 
         {systemInfoOpen && (
           <section className="system-info-drawer" aria-label="Host system details">
@@ -173,7 +263,13 @@ export function HostOverview({
           {active || busy ? (
             <Button
               disabled={disconnect.isPending || state === 'disconnecting'}
-              onClick={() => disconnect.mutate()}
+              onClick={() => {
+                if (state === 'connected') {
+                  requestHostAction('disconnect');
+                } else {
+                  disconnect.mutate();
+                }
+              }}
             >
               {state === 'connecting' || state === 'awaitingTrust'
                 ? 'Cancel connection'
@@ -200,7 +296,7 @@ export function HostOverview({
         <div className="section-tabs">
           <span className="section-tab">Overview</span>
           <div className="section-tabs-right">
-            <Button variant="ghost" disabled={busy} onClick={() => command.mutate('reconnect')}>
+            <Button variant="ghost" disabled={busy} onClick={() => requestHostAction('reconnect')}>
               Reconnect
             </Button>
             <Button variant="ghost" disabled={busy} onClick={() => command.mutate('refresh')}>
@@ -210,6 +306,7 @@ export function HostOverview({
           </div>
         </div>
       )}
+      {hostActionBlockedReason && <Notice>{hostActionBlockedReason}</Notice>}
       {sessionQuery.isPending && (
         <div className="state-panel">
           <Spinner label="Reading connection state…" />
@@ -297,6 +394,7 @@ export function HostOverview({
           </div>
         </section>
       )}
+      {hostActionModal}
     </>
   );
 }

@@ -5,7 +5,7 @@ mod local_access;
 mod update_download;
 mod update_install;
 mod updates;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use ubgops_core::Application;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -40,18 +40,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.manage(lifecycle::LogGuardService::new(guard));
             app.manage(lifecycle::LifecycleCoordinator::default());
             app.manage(lifecycle::ExitCoordinator::default());
+            app.manage(lifecycle::WindowCloseGuard::default());
             app.manage(Application::open(&directory)?);
             app.manage(local_access::LocalAccessService::default());
             app.manage(updates::UpdateService::default());
             tracing::info!(version=env!("CARGO_PKG_VERSION"),"UBGOps application ready");
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let guard = window.app_handle().state::<lifecycle::WindowCloseGuard>();
+                match guard.on_window_close_requested(window.label()) {
+                    lifecycle::CloseGateDecision::AllowNonMain
+                    | lifecycle::CloseGateDecision::AllowApprovedClose => {}
+                    lifecycle::CloseGateDecision::PreventFailClosed
+                    | lifecycle::CloseGateDecision::PreventDuplicate { .. } => {
+                        api.prevent_close();
+                    }
+                    lifecycle::CloseGateDecision::PreventAndEmitChallenge(challenge) => {
+                        api.prevent_close();
+                        let _ = window.emit_to(
+                            window.label(),
+                            lifecycle::WINDOW_CLOSE_REQUESTED_EVENT,
+                            challenge,
+                        );
+                    }
+                }
+            }
+        })
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![commands::list_hosts,commands::save_host,commands::delete_host,commands::connect_host,commands::disconnect_host,commands::reconnect_host,commands::get_session,commands::get_host_ssh_trust,commands::trust_host_key,commands::plan_host_key_rotation,commands::execute_host_key_rotation,commands::refresh_host,commands::sample_host_monitor,commands::list_host_services,commands::plan_service_reset_failed,commands::discard_service_reset_failed,commands::execute_service_reset_failed,commands::plan_service_try_restart,commands::discard_service_try_restart,commands::execute_service_try_restart,commands::plan_service_reload,commands::discard_service_reload,commands::execute_service_reload,commands::plan_service_start,commands::discard_service_start,commands::execute_service_start,commands::list_host_network,commands::list_host_routes,commands::list_host_listening_ports,commands::list_host_dns_configuration,commands::list_host_logs,commands::list_host_containers,commands::list_terminals,commands::open_terminal,commands::poll_terminal,commands::write_terminal,commands::resize_terminal,commands::rename_terminal,commands::close_terminal,commands::open_sftp,commands::list_remote_directory,commands::remote_properties,commands::open_remote_text_file,commands::open_remote_readonly_document,commands::cancel_remote_readonly_open,commands::plan_remote_text_save,commands::discard_remote_text_document,commands::choose_upload_files,commands::choose_download_directory,commands::plan_upload,commands::plan_download,commands::plan_create_directory,commands::plan_rename,commands::plan_delete,commands::execute_file_plan,commands::discard_file_plan,commands::discard_local_grant,commands::list_transfers,commands::cancel_transfer,commands::plan_retry_transfer,commands::get_update_state,commands::check_for_update,commands::download_announced_update,commands::install_verified_update])
+        .invoke_handler(tauri::generate_handler![commands::list_hosts,commands::save_host,commands::delete_host,commands::connect_host,commands::disconnect_host,commands::reconnect_host,commands::get_session,commands::get_host_ssh_trust,commands::trust_host_key,commands::plan_host_key_rotation,commands::execute_host_key_rotation,commands::refresh_host,commands::sample_host_monitor,commands::list_host_services,commands::plan_service_reset_failed,commands::discard_service_reset_failed,commands::execute_service_reset_failed,commands::plan_service_try_restart,commands::discard_service_try_restart,commands::execute_service_try_restart,commands::plan_service_reload,commands::discard_service_reload,commands::execute_service_reload,commands::plan_service_start,commands::discard_service_start,commands::execute_service_start,commands::list_host_network,commands::list_host_routes,commands::list_host_listening_ports,commands::list_host_dns_configuration,commands::list_host_logs,commands::list_host_containers,commands::list_terminals,commands::open_terminal,commands::poll_terminal,commands::write_terminal,commands::resize_terminal,commands::rename_terminal,commands::close_terminal,commands::open_sftp,commands::list_remote_directory,commands::remote_properties,commands::open_remote_text_file,commands::open_remote_readonly_document,commands::cancel_remote_readonly_open,commands::plan_remote_text_save,commands::discard_remote_text_document,commands::choose_upload_files,commands::choose_download_directory,commands::plan_upload,commands::plan_download,commands::plan_create_directory,commands::plan_rename,commands::plan_delete,commands::execute_file_plan,commands::discard_file_plan,commands::discard_local_grant,commands::list_transfers,commands::cancel_transfer,commands::plan_retry_transfer,commands::set_window_close_guard,commands::resolve_window_close,commands::get_update_state,commands::check_for_update,commands::download_announced_update,commands::install_verified_update])
         .build(tauri::generate_context!())?;
     application.run(|app, event| {
         if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            let main_open = app.get_webview_window("main").is_some();
+            match app
+                .state::<lifecycle::WindowCloseGuard>()
+                .on_app_exit_requested(main_open)
+            {
+                lifecycle::AppExitDecision::ProceedToExitCoordinator => {}
+                lifecycle::AppExitDecision::PreventFailClosed => {
+                    api.prevent_exit();
+                    return;
+                }
+                lifecycle::AppExitDecision::PreventAndEmitChallenge(challenge) => {
+                    api.prevent_exit();
+                    if let (Some(challenge), Some(main_window)) =
+                        (challenge, app.get_webview_window("main"))
+                    {
+                        let _ = main_window.emit_to(
+                            "main",
+                            lifecycle::WINDOW_CLOSE_REQUESTED_EVENT,
+                            challenge,
+                        );
+                    }
+                    return;
+                }
+            }
             match app.state::<lifecycle::ExitCoordinator>().request() {
                 lifecycle::ExitRequest::AllowExit => {}
                 lifecycle::ExitRequest::PreventExit => api.prevent_exit(),

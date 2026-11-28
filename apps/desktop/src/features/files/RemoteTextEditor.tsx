@@ -19,8 +19,8 @@ function displayPath(path: string) {
   }).join('');
 }
 
-export function RemoteTextEditor({ initial, host, session, connected, visible, transfers, onClose }:
-  { initial: RemoteTextDocument; host: Host; session: SftpSessionInfo | null; connected: boolean; visible: boolean; transfers: TransferJob[]; onClose: () => void }) {
+export function RemoteTextEditor({ initial, host, session, connected, visible, transfers, onClose, onDirtyChange }:
+  { initial: RemoteTextDocument; host: Host; session: SftpSessionInfo | null; connected: boolean; visible: boolean; transfers: TransferJob[]; onClose: () => void; onDirtyChange?: (dirty: boolean) => void }) {
   const [document, setDocument] = useState(initial);
   const [text, setText] = useState(initial.text);
   const [baseline, setBaseline] = useState(initial.text);
@@ -53,6 +53,9 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     if (visible && !confirmationRef.current && !approvalRef.current) textAreaRef.current?.focus();
   }, [visible]);
   const dirty = text !== baseline;
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
   const authorityLive = connected && owns(session, document);
   const stale = !authorityLive || revisionStale;
   const canPlan = visible && authorityLive && !revisionStale && dirty && !planning && !canceling && !approval && !jobId && !executing && !reloading && !confirm;

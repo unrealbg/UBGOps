@@ -1,4 +1,4 @@
-use crate::lifecycle::LifecycleCoordinator;
+use crate::lifecycle::{LifecycleCoordinator, WindowCloseGuard};
 use crate::local_access::LocalAccessService;
 use crate::update_install;
 use crate::updates::UpdateService;
@@ -867,4 +867,45 @@ pub async fn plan_retry_transfer(
     let _permit = lifecycle.admit()?;
     app.plan_retry_transfer(host_id, host_session_id, sftp_session_id, job_id)
         .await
+}
+
+#[tauri::command]
+pub fn set_window_close_guard(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    window: tauri::WebviewWindow,
+    guard: State<'_, WindowCloseGuard>,
+    renderer_session_id: String,
+    state_seq: u64,
+    protected_work: bool,
+    ready: bool,
+) -> Result<u64, AppError> {
+    let _permit = lifecycle.admit()?;
+    guard.update_guard_state(
+        window.label(),
+        renderer_session_id,
+        state_seq,
+        protected_work,
+        ready,
+    )
+}
+
+#[tauri::command]
+pub fn resolve_window_close(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    window: tauri::WebviewWindow,
+    guard: State<'_, WindowCloseGuard>,
+    request_id: u64,
+    renderer_generation: u64,
+    proceed: bool,
+) -> Result<bool, AppError> {
+    let _permit = lifecycle.admit()?;
+    let approved =
+        guard.resolve_close_request(window.label(), request_id, renderer_generation, proceed)?;
+    if approved {
+        let target_window = window.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = target_window.close();
+        });
+    }
+    Ok(approved)
 }

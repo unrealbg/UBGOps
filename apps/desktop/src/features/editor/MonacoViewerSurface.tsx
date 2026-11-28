@@ -27,6 +27,7 @@ const utf8Encoder = new TextEncoder();
 
 export interface MonacoViewerHandle {
   openFind: () => void;
+  openReplace: () => void;
   focusEditor: () => void;
   undo: () => boolean;
   redo: () => boolean;
@@ -52,6 +53,7 @@ export interface MonacoViewerSurfaceProps {
     alternativeVersionId: number,
     undoRedo: { canUndo: boolean; canRedo: boolean },
   ) => void;
+  onCursorChange?: (position: { lineNumber: number; column: number }) => void;
   onSaveShortcut?: () => void;
   onBufferGuardRejected?: (reason: string) => void;
   onUndoHistoryCompacted?: (reason: string) => void;
@@ -93,6 +95,7 @@ export default function MonacoViewerSurface({
   newline = 'lf',
   bom = false,
   onContentChange,
+  onCursorChange,
   onSaveShortcut,
   onBufferGuardRejected,
   onUndoHistoryCompacted,
@@ -112,6 +115,7 @@ export default function MonacoViewerSurface({
     newline,
     bom,
     onContentChange,
+    onCursorChange,
     onSaveShortcut,
     onBufferGuardRejected,
     onUndoHistoryCompacted,
@@ -123,6 +127,7 @@ export default function MonacoViewerSurface({
       newline,
       bom,
       onContentChange,
+      onCursorChange,
       onSaveShortcut,
       onBufferGuardRejected,
       onUndoHistoryCompacted,
@@ -437,6 +442,10 @@ export default function MonacoViewerSurface({
       openFind: () => {
         void editorRef.current?.getAction('actions.find')?.run();
       },
+      openReplace: () => {
+        if (!latestPropsRef.current.editable) return;
+        void editorRef.current?.getAction('editor.action.startFindReplaceAction')?.run();
+      },
       focusEditor: () => {
         editorRef.current?.focus();
       },
@@ -535,6 +544,17 @@ export default function MonacoViewerSurface({
     const keyDownDisposable = editor.onKeyDown((event) => {
       const currentProps = latestPropsRef.current;
       if (
+        !currentProps.editable &&
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.browserEvent.code === 'KeyH'
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (
         currentProps.editable &&
         (event.ctrlKey || event.metaKey) &&
         !event.altKey &&
@@ -546,6 +566,16 @@ export default function MonacoViewerSurface({
         currentProps.onSaveShortcut?.();
       }
     });
+
+    const cursorDisposable =
+      typeof (editor as { onDidChangeCursorPosition?: unknown }).onDidChangeCursorPosition === 'function'
+        ? editor.onDidChangeCursorPosition((event) => {
+            latestPropsRef.current.onCursorChange?.({
+              lineNumber: event.position.lineNumber,
+              column: event.position.column,
+            });
+          })
+        : { dispose: () => {} };
 
     const contentDisposable = editor.onDidChangeModelContent((event) => {
       const currentProps = latestPropsRef.current;
@@ -647,6 +677,7 @@ export default function MonacoViewerSurface({
       }
       container.removeEventListener('paste', handleCapturePaste, true);
       keyDownDisposable.dispose();
+      cursorDisposable.dispose();
       contentDisposable.dispose();
       observer.disconnect();
       editorRef.current = null;
@@ -726,6 +757,18 @@ export default function MonacoViewerSurface({
     activeDocumentIdRef.current = documentId;
     activeModelRef.current = model;
     activeModelGenerationRef.current = meta.modelGeneration;
+    const pos =
+      typeof (editor as { getPosition?: unknown }).getPosition === 'function'
+        ? editor.getPosition()
+        : null;
+    if (pos) {
+      latestPropsRef.current.onCursorChange?.({
+        lineNumber: pos.lineNumber,
+        column: pos.column,
+      });
+    } else {
+      latestPropsRef.current.onCursorChange?.({ lineNumber: 1, column: 1 });
+    }
   }, [documentId, modelRevision, text, languageId, editable, clearPendingDeferredActions]);
 
   useEffect(() => {

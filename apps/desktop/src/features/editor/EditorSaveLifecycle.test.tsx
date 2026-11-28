@@ -1787,4 +1787,239 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
       editState: 'saveConfirmed',
     });
   });
+
+  it('1A: rejects late open, reload, and post-save refresh completions after purgeHost including failed discard', async () => {
+    const session = makeSession('host-1a', 'hs-1a', 'sftp-1a');
+    let resolveLateOpen!: (doc: RemoteTextDocument) => void;
+    vi.mocked(filesApi.openText).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveLateOpen = resolve; }),
+    );
+    vi.mocked(filesApi.discardTextDocument).mockRejectedValueOnce(new Error('already disconnected'));
+
+    const { result } = renderHook(() => useReadOnlyEditor(), { wrapper });
+    await act(async () => {
+      result.current.syncHostConnection('host-1a', true, session.hostSessionId, session.id, 1);
+    });
+
+    let openPromise!: Promise<unknown>;
+    await act(async () => {
+      openPromise = result.current.openEditableDocument(session, '/etc/late-purge.conf');
+    });
+
+    await act(async () => {
+      result.current.purgeHost('host-1a');
+    });
+
+    await act(async () => {
+      resolveLateOpen(makeRemoteTextDoc('ed-late-1a', '/etc/late-purge.conf', 'stale\n', session));
+      await openPromise;
+    });
+
+    expect(result.current.documents).toHaveLength(0);
+    expect(filesApi.discardTextDocument).toHaveBeenCalledWith(
+      { hostId: 'host-1a', hostSessionId: 'hs-1a', id: 'sftp-1a' },
+      'ed-late-1a',
+    );
+    expect(result.current.getLifecycleDiagnostics().reservedAuthoritySlots).toBe(0);
+
+    // Also verify post-save refresh completing after purgeHost never resurrects or leaks slots
+    const hostB = makeSession('host-1a-2', 'hs-1a-2', 'sftp-1a-2');
+    await act(async () => {
+      result.current.syncHostConnection('host-1a-2', true, hostB.hostSessionId, hostB.id, 1);
+    });
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteTextDoc('ed-1a2-0', '/etc/refresh-purge.conf', 'a\n', hostB),
+    );
+    await act(async () => {
+      await result.current.openEditableDocument(hostB, '/etc/refresh-purge.conf');
+    });
+    const tabId = result.current.documents[0]!.id;
+    await act(async () => {
+      result.current.updateEditableBuffer(tabId, 'b\n');
+    });
+    vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
+      makePlan('plan-1a2', '/etc/refresh-purge.conf', hostB),
+    );
+    let resolveRefresh!: (doc: RemoteTextDocument) => void;
+    vi.mocked(filesApi.execute).mockResolvedValueOnce([
+      makeJob('job-1a2', 'completed', hostB),
+    ]);
+    vi.mocked(filesApi.openText).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveRefresh = resolve; }),
+    );
+    vi.mocked(filesApi.discardTextDocument).mockRejectedValueOnce(new Error('channel gone'));
+
+    await act(async () => {
+      await result.current.prepareSave(tabId, hostB);
+    });
+    let execPromise!: Promise<TransferJob | null>;
+    await act(async () => {
+      execPromise = result.current.executeSave(tabId, hostB);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      result.current.purgeHost('host-1a-2');
+    });
+    await act(async () => {
+      resolveRefresh(makeRemoteTextDoc('ed-1a2-refresh', '/etc/refresh-purge.conf', 'b\n', hostB));
+      await execPromise;
+    });
+    expect(result.current.documents).toHaveLength(0);
+    expect(result.current.getLifecycleDiagnostics().activeRefreshes).toBe(0);
+  });
+
+  it('1B: enforces monotonic sessionEpoch, prevents delayed disconnect override, and blocks retired session resurrection', async () => {
+    const s1 = makeSession('host-1b', 'hs-1b-1', 'sftp-1b-1');
+    const s2 = makeSession('host-1b', 'hs-1b-2', 'sftp-1b-2');
+    const { result } = renderHook(() => useReadOnlyEditor(), { wrapper });
+
+    await act(async () => {
+      result.current.syncHostConnection('host-1b', true, s1.hostSessionId, null, 2);
+      result.current.syncHostConnection('host-1b', true, s1.hostSessionId, s1.id, 2);
+    });
+
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteTextDoc('ed-1b-1', '/etc/epoch.conf', 'v1\n', s1),
+    );
+    await act(async () => {
+      await result.current.openEditableDocument(s1, '/etc/epoch.conf');
+    });
+    expect(result.current.documents[0]?.disconnected).toBe(false);
+
+    // Delayed out-of-order epoch 1 disconnect must be ignored while epoch 2 is live
+    await act(async () => {
+      result.current.syncHostConnection('host-1b', false, null, null, 1);
+    });
+    expect(result.current.documents[0]?.disconnected).toBe(false);
+
+    // Epoch 3 replaces channel -> retires s1 and transitions tab disconnected cleanly
+    await act(async () => {
+      result.current.syncHostConnection('host-1b', true, s2.hostSessionId, s2.id, 3);
+    });
+    expect(result.current.documents[0]?.disconnected).toBe(true);
+
+    // Attempting to resurrect retired s1 session must be ignored and rejected
+    await act(async () => {
+      result.current.syncHostConnection('host-1b', true, s1.hostSessionId, s1.id, 4);
+    });
+    await act(async () => {
+      expect(await result.current.openEditableDocument(s1, '/etc/rebind.conf')).toBeNull();
+    });
+  });
+
+  it('1C: serializes reloadDocument, rejects overlapping reloads, and preserves dirty draft on failed reload', async () => {
+    const session = makeSession('host-1c', 'hs-1c', 'sftp-1c');
+    const { result } = renderHook(() => useReadOnlyEditor(), { wrapper });
+    await act(async () => {
+      result.current.syncHostConnection('host-1c', true, session.hostSessionId, session.id, 1);
+    });
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteTextDoc('ed-1c-1', '/etc/reload.conf', 'orig\n', session),
+    );
+    await act(async () => {
+      await result.current.openEditableDocument(session, '/etc/reload.conf');
+    });
+    const tabId = result.current.documents[0]!.id;
+    await act(async () => {
+      result.current.updateEditableBuffer(tabId, 'local-unsaved\n');
+    });
+
+    let rejectFirstReload!: (reason: unknown) => void;
+    vi.mocked(filesApi.openText).mockImplementationOnce(
+      () => new Promise((_, reject) => { rejectFirstReload = reject; }),
+    );
+    let firstReload!: Promise<unknown>;
+    await act(async () => {
+      firstReload = result.current.reloadDocument(tabId, session, { allowDirtyDiscard: true });
+    });
+
+    expect(result.current.documents[0]?.reloadPending).toBe(true);
+    expect(result.current.documents[0]?.editState).toBe('reloading');
+    expect(result.current.closeDocument(tabId, { confirmDiscard: true })).toBe(false);
+
+    // Overlapping second reload is blocked
+    await act(async () => {
+      expect(await result.current.reloadDocument(tabId, session, { allowDirtyDiscard: true })).toBeNull();
+    });
+
+    await act(async () => {
+      rejectFirstReload(new Error('network blip'));
+      await firstReload;
+    });
+
+    // Draft and dirty state preserved after reload failure
+    expect(result.current.documents[0]?.reloadPending).toBe(false);
+    expect(result.current.documents[0]?.draftText).toBe('local-unsaved\n');
+    expect(result.current.documents[0]?.dirty).toBe(true);
+
+    // Subsequent clean discard reload succeeds
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteTextDoc('ed-1c-2', '/etc/reload.conf', 'remote-v2\n', session),
+    );
+    await act(async () => {
+      await result.current.reloadDocument(tabId, session, { allowDirtyDiscard: true });
+    });
+    expect(result.current.documents[0]?.dirty).toBe(false);
+    expect(result.current.documents[0]?.draftText).toBe('remote-v2\n');
+    expect(result.current.documents[0]?.editState).toBe('editableClean');
+  });
+
+  it('1D: enforces strict 64-slot capacity ceiling across unresolved fences, concurrent opens, and external edits', async () => {
+    const session = makeSession('host-1d', 'hs-1d', 'sftp-1d');
+    const { result } = renderHook(() => useReadOnlyEditor(), { wrapper });
+    await act(async () => {
+      result.current.syncHostConnection('host-1d', true, session.hostSessionId, session.id, 1);
+    });
+
+    // Create 63 unresolved fences by closing tabs whose discard stays unresolved
+    let seq = 0;
+    vi.mocked(filesApi.discardTextDocument).mockImplementation(
+      () => new Promise<void>(() => {}),
+    );
+    for (let i = 0; i < 63; i += 1) {
+      const path = `/etc/fence-${i}.conf`;
+      vi.mocked(filesApi.openText).mockResolvedValueOnce(
+        makeRemoteTextDoc(`ed-fence-${++seq}`, path, 'x\n', session),
+      );
+      await act(async () => {
+        await result.current.openEditableDocument(session, path);
+      });
+      const tab = result.current.documents[0]!;
+      await act(async () => {
+        result.current.closeDocument(tab.id, { confirmDiscard: true });
+      });
+    }
+
+    const beforeDiag = result.current.getLifecycleDiagnostics();
+    expect(beforeDiag.unresolvedAuthorityFences).toBe(63);
+    expect(beforeDiag.reservedAuthoritySlots).toBe(63);
+
+    // Fan out 4 concurrent opens: at most 1 slot remains (total <= 64), excess opens fail-closed without evicting fences
+    const resolvers: Array<(d: RemoteTextDocument) => void> = [];
+    vi.mocked(filesApi.openText).mockImplementation(
+      () => new Promise((resolve) => { resolvers.push(resolve); }),
+    );
+    let p1!: Promise<unknown>;
+    let p2!: Promise<unknown>;
+    let p3!: Promise<unknown>;
+    await act(async () => {
+      p1 = result.current.openEditableDocument(session, '/etc/c-1.conf');
+      p2 = result.current.openEditableDocument(session, '/etc/c-2.conf');
+      p3 = result.current.openEditableDocument(session, '/etc/c-3.conf');
+    });
+
+    // Also reserveExternalEdit must fail closed once capacity 64 is reached
+    expect(result.current.reserveExternalEdit(session, '/etc/c-ext.conf')).toBeNull();
+
+    const midDiag = result.current.getLifecycleDiagnostics();
+    expect(midDiag.reservedAuthoritySlots).toBeLessThanOrEqual(64);
+    expect(midDiag.unresolvedAuthorityFences).toBe(63);
+
+    await act(async () => {
+      if (resolvers[0]) resolvers[0](makeRemoteTextDoc('ed-c-1', '/etc/c-1.conf', 'ok\n', session));
+      await Promise.all([p1, p2, p3]);
+    });
+    expect(result.current.getLifecycleDiagnostics().reservedAuthoritySlots).toBeLessThanOrEqual(64);
+    expect(result.current.getLifecycleDiagnostics().unresolvedAuthorityFences).toBe(63);
+  });
 });

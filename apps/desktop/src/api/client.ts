@@ -280,3 +280,31 @@ export const filesApi = {
   cancel: (session: SftpOwnership, jobId: string) => request<void>('cancel_transfer', { ...sftpArgs(session), jobId }),
   planRetry: (session: SftpOwnership, jobId: string) => request<FileOperationPlan>('plan_retry_transfer', { ...sftpArgs(session), jobId }),
 };
+
+/** Challenge emitted by the native window-close guard when closing the main desktop window. */
+export interface WindowCloseChallenge {
+  readonly requestId: number;
+  readonly rendererGeneration: number;
+}
+
+/** Narrow non-mutating native window-close guard coordination for dirty-buffer protection. */
+export const windowCloseApi = {
+  setGuard: (
+    rendererSessionId: string,
+    stateSeq: number,
+    protectedWork: boolean,
+    ready: boolean,
+  ) =>
+    request<number>('set_window_close_guard', {
+      rendererSessionId,
+      stateSeq,
+      protectedWork,
+      ready,
+    }),
+  resolve: (requestId: number, rendererGeneration: number, proceed: boolean) =>
+    request<boolean>('resolve_window_close', {
+      requestId,
+      rendererGeneration,
+      proceed,
+    }),
+};

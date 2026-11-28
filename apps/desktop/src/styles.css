@@ -4125,6 +4125,134 @@ input[type='checkbox'] {
   min-height: 180px;
 }
 
+.readonly-badge--editable {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+  background: rgba(14, 116, 144, 0.2);
+}
+
+.readonly-tab-dirty {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn, #f59e0b);
+  flex-shrink: 0;
+}
+
+.readonly-toolbar--editing {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.readonly-toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.readonly-meta--unified {
+  gap: 10px;
+}
+
+.readonly-cursor-pos {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.editor-state-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid var(--border);
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--text);
+}
+
+.editor-state-pill--neutral {
+  border-color: var(--border);
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--muted);
+}
+
+.editor-state-pill--accent {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+}
+
+.editor-state-pill--success {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.14);
+  color: #86efac;
+}
+
+.editor-state-pill--warning {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.15);
+  color: #fcd34d;
+}
+
+.editor-state-pill--danger {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+}
+
+.editor-conn-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  border: 1px solid var(--border);
+}
+
+.editor-conn-pill--connected {
+  border-color: rgba(34, 197, 94, 0.4);
+  background: rgba(34, 197, 94, 0.12);
+  color: #86efac;
+}
+
+.editor-conn-pill--disconnected {
+  border-color: rgba(248, 113, 113, 0.5);
+  background: rgba(239, 68, 68, 0.15);
+  color: #fca5a5;
+}
+
+.editor-save-plan-card {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.65);
+}
+
+.editor-save-plan-dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 5px 14px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.editor-save-plan-dl dt {
+  color: var(--muted);
+}
+
+.editor-save-plan-dl dd {
+  margin: 0;
+  color: var(--text);
+  word-break: break-word;
+}
+
 @media (max-width: 980px) {
   .main-content--files {
     padding: 10px 12px 8px;

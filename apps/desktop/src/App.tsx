@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import type { CredentialInput, Host, HostInput } from '@ubgops/protocol';
 import { SecurityWorkspace } from './features/security/SecurityWorkspace';
 import { Button, Modal, Notice, Spinner } from '@ubgops/ui';
-import { hostApi, applicationError } from './api/client';
+import { hostApi, applicationError, windowCloseApi, type WindowCloseChallenge } from './api/client';
 import { hostKeys, useHosts, useHostSession } from './api/queries';
 import { useSelection } from './state/selection';
 import { CommandPalette } from './components/CommandPalette';
@@ -17,6 +19,7 @@ import { HostOverview } from './features/overview/HostOverview';
 import { LiveMonitoring } from './features/overview/LiveMonitoring';
 import { TerminalWorkspace, type TerminalWorkspaceHandle } from './features/terminal/TerminalWorkspace';
 import { FilesWorkspace } from './features/files/FilesWorkspace';
+import type { ProtectedWorkSnapshot } from './features/editor/editorLifecycle';
 import { ReadOnlyEditorProvider, useReadOnlyEditor } from './features/editor/ReadOnlyEditorRegistry';
 import { ServicesWorkspace } from './features/services/ServicesWorkspace';
 import { LogsWorkspace } from './features/logs/LogsWorkspace';
@@ -330,7 +333,15 @@ function AppShellContent({
   initialSection?: WorkspaceSection;
   initialTerminalMonitoring?: boolean;
 }) {
-  const { documents, canPurgeHost, purgeHost } = useReadOnlyEditor();
+  const {
+    documents,
+    pendingOpens,
+    protectedWorkVersion,
+    canPurgeHost,
+    purgeHost,
+    getProtectedWorkSnapshot,
+    setCloseAdmissionFrozen,
+  } = useReadOnlyEditor();
   const hostsQuery = useHosts();
   const queryClient = useQueryClient();
   const { hostId, select } = useSelection();
@@ -350,6 +361,24 @@ function AppShellContent({
   const [textEditorOpenByHost, setTextEditorOpenByHost] = useState<Record<string, boolean>>({});
   const [systemInfoOpen, setSystemInfoOpen] = useState(false);
   const [terminalMonitoringOpen, setTerminalMonitoringOpen] = useState(initialTerminalMonitoring);
+  const [closeListenerReady, setCloseListenerReady] = useState(false);
+  const [closePrompt, setClosePrompt] = useState<{
+    challenge: WindowCloseChallenge;
+    snapshot: ProtectedWorkSnapshot;
+  } | null>(null);
+  const [resolvingClose, setResolvingClose] = useState(false);
+  const rendererSessionIdRef = useRef<string | null>(null);
+  function getRendererSessionId(): string {
+    if (!rendererSessionIdRef.current) {
+      rendererSessionIdRef.current =
+        typeof globalThis.crypto?.randomUUID === 'function'
+          ? globalThis.crypto.randomUUID()
+          : `renderer-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    }
+    return rendererSessionIdRef.current;
+  }
+  const guardSeqRef = useRef(0);
+  const latestCloseRequestIdRef = useRef(0);
 
   const hosts = hostsQuery.data ?? [];
   const selectedHost = hosts.find((host) => host.id === hostId) ?? null;
@@ -392,6 +421,86 @@ function AppShellContent({
       return true;
     });
   }, [canEditorFocus]);
+
+  useEffect(() => {
+    if (!isTauri() || !closeListenerReady) return;
+    const snapshot = getProtectedWorkSnapshot();
+    guardSeqRef.current += 1;
+    void windowCloseApi
+      .setGuard(
+        getRendererSessionId(),
+        guardSeqRef.current,
+        snapshot.hasAnyProtectedWork,
+        true,
+      )
+      .catch(() => undefined);
+  }, [closeListenerReady, documents, pendingOpens, protectedWorkVersion, getProtectedWorkSnapshot]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlistenFn: (() => void) | null = null;
+    void listen<WindowCloseChallenge>('ubgops://window-close-requested', async (event) => {
+      if (disposed) return;
+      const challenge = event.payload;
+      if (challenge.requestId < latestCloseRequestIdRef.current) return;
+      latestCloseRequestIdRef.current = challenge.requestId;
+
+      const snapshot = getProtectedWorkSnapshot();
+      guardSeqRef.current += 1;
+      const syncPromise = windowCloseApi
+        .setGuard(
+          getRendererSessionId(),
+          guardSeqRef.current,
+          snapshot.hasAnyProtectedWork,
+          true,
+        )
+        .catch(() => undefined);
+
+      if (!snapshot.hasAnyProtectedWork) {
+        setCloseAdmissionFrozen(true);
+        try {
+          await syncPromise;
+          const approved = await windowCloseApi.resolve(
+            challenge.requestId,
+            challenge.rendererGeneration,
+            true,
+          );
+          if (!approved && !disposed) {
+            setCloseAdmissionFrozen(false);
+            const refreshed = getProtectedWorkSnapshot();
+            if (refreshed.hasAnyProtectedWork) {
+              setClosePrompt({ challenge, snapshot: refreshed });
+            }
+          }
+        } catch {
+          if (!disposed) {
+            setCloseAdmissionFrozen(false);
+          }
+        }
+        return;
+      }
+
+      setCloseAdmissionFrozen(false);
+      void syncPromise;
+      setClosePrompt({ challenge, snapshot });
+    })
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          unlistenFn = unlisten;
+          setCloseListenerReady(true);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      disposed = true;
+      setCloseListenerReady(false);
+      if (unlistenFn) unlistenFn();
+    };
+  }, [getProtectedWorkSnapshot, setCloseAdmissionFrozen]);
 
   useEffect(() => {
     const handleGlobalKey = (event: KeyboardEvent) => {
@@ -787,6 +896,134 @@ function AppShellContent({
           </div>
         </Modal>
       )}
+      {closePrompt && (() => {
+        const liveSnapshot = getProtectedWorkSnapshot();
+        const blockedByActiveOp = liveSnapshot.unbypassableActiveCount > 0;
+        const hasOutcomeUnknown =
+          liveSnapshot.outcomeUnknownCount > 0 || liveSnapshot.unresolvedFenceCount > 0;
+        const totalDirty = liveSnapshot.dirtyTabCount + liveSnapshot.dirtyExternalCount;
+        return (
+          <Modal
+            title="Confirm closing UBGOps"
+            onClose={() => {
+              if (resolvingClose) return;
+              const pendingChallenge = closePrompt.challenge;
+              setCloseAdmissionFrozen(false);
+              setClosePrompt(null);
+              void windowCloseApi
+                .resolve(pendingChallenge.requestId, pendingChallenge.rendererGeneration, false)
+                .catch(() => undefined);
+            }}
+          >
+            {blockedByActiveOp ? (
+              <Notice>
+                <strong>Cannot close right now:</strong> A remote editor operation is still active (
+                {liveSnapshot.inFlightSaveCount > 0 ? `${liveSnapshot.inFlightSaveCount} saving` : ''}
+                {liveSnapshot.pendingRefreshCount > 0
+                  ? `${liveSnapshot.inFlightSaveCount > 0 ? ', ' : ''}${liveSnapshot.pendingRefreshCount} refreshing`
+                  : ''}
+                {liveSnapshot.pendingReloadCount > 0
+                  ? `${liveSnapshot.inFlightSaveCount + liveSnapshot.pendingRefreshCount > 0 ? ', ' : ''}${liveSnapshot.pendingReloadCount} reloading`
+                  : ''}
+                {liveSnapshot.pendingOpenCount > 0
+                  ? `${liveSnapshot.inFlightSaveCount + liveSnapshot.pendingRefreshCount + liveSnapshot.pendingReloadCount > 0 ? ', ' : ''}${liveSnapshot.pendingOpenCount} opening`
+                  : ''}
+                ). Return to the editor and wait for the operation to settle before quitting.
+              </Notice>
+            ) : (
+              <>
+                {hasOutcomeUnknown && (
+                  <Notice>
+                    <strong>Unconfirmed remote save or unsettled write authority:</strong>{' '}
+                    {liveSnapshot.outcomeUnknownCount} file
+                    {liveSnapshot.outcomeUnknownCount === 1 ? ' has' : 's have'} an unconfirmed save
+                    outcome
+                    {liveSnapshot.unresolvedFenceCount > 0
+                      ? ` and ${liveSnapshot.unresolvedFenceCount} unsettled write lock${liveSnapshot.unresolvedFenceCount === 1 ? '' : 's'}`
+                      : ''}
+                    . Verify the remote file before quitting, or discard and close anyway.
+                  </Notice>
+                )}
+                {totalDirty > 0 && (
+                  <p className="dialog-description">
+                    You have <strong>{totalDirty}</strong> unsaved edited file
+                    {totalDirty === 1 ? '' : 's'}
+                    {liveSnapshot.dirtyTabCount > 0 && liveSnapshot.dirtyExternalCount > 0
+                      ? ` (${liveSnapshot.dirtyTabCount} in Monaco, ${liveSnapshot.dirtyExternalCount} in the quick editor)`
+                      : ''}
+                    . Closing now will discard those local edits.
+                  </p>
+                )}
+                {!hasOutcomeUnknown && totalDirty === 0 && (
+                  <p className="dialog-description">
+                    Protected editor work has settled. You can safely close or return to the editor.
+                  </p>
+                )}
+              </>
+            )}
+            <div className="modal-actions">
+              <Button
+                disabled={resolvingClose}
+                onClick={() => {
+                  const pendingChallenge = closePrompt.challenge;
+                  setCloseAdmissionFrozen(false);
+                  setClosePrompt(null);
+                  void windowCloseApi
+                    .resolve(pendingChallenge.requestId, pendingChallenge.rendererGeneration, false)
+                    .catch(() => undefined);
+                }}
+              >
+                Return to editor
+              </Button>
+              {!blockedByActiveOp && (
+                <Button
+                  variant="danger"
+                  disabled={resolvingClose}
+                  onClick={() => {
+                    const finalSnap = getProtectedWorkSnapshot();
+                    if (finalSnap.unbypassableActiveCount > 0) {
+                      setClosePrompt({ challenge: closePrompt.challenge, snapshot: finalSnap });
+                      return;
+                    }
+                    setResolvingClose(true);
+                    setCloseAdmissionFrozen(true);
+                    const pendingChallenge = closePrompt.challenge;
+                    void windowCloseApi
+                      .resolve(
+                        pendingChallenge.requestId,
+                        pendingChallenge.rendererGeneration,
+                        true,
+                      )
+                      .then((approved) => {
+                        if (!approved) {
+                          setCloseAdmissionFrozen(false);
+                          const nextSnap = getProtectedWorkSnapshot();
+                          if (nextSnap.hasAnyProtectedWork) {
+                            setClosePrompt({ challenge: pendingChallenge, snapshot: nextSnap });
+                          } else {
+                            setClosePrompt(null);
+                          }
+                        }
+                      })
+                      .catch(() => {
+                        setCloseAdmissionFrozen(false);
+                      })
+                      .finally(() => {
+                        setResolvingClose(false);
+                      });
+                  }}
+                >
+                  {hasOutcomeUnknown
+                    ? 'Discard and close anyway'
+                    : totalDirty > 0
+                      ? 'Discard unsaved edits and close'
+                      : 'Close UBGOps'}
+                </Button>
+              )}
+            </div>
+          </Modal>
+        );
+      })()}
     </div>
   );
 }

@@ -1,3 +1,4 @@
+use serde::Serialize;
 use std::{
     future::Future,
     sync::{Arc, Mutex},
@@ -8,6 +9,10 @@ use tokio::sync::Notify;
 use tracing_appender::non_blocking::WorkerGuard;
 use ubgops_core::Application;
 use ubgops_model::{AppError, ErrorCode};
+
+const MAX_JS_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+const MAIN_WINDOW_LABEL: &str = "main";
+pub const WINDOW_CLOSE_REQUESTED_EVENT: &str = "ubgops://window-close-requested";
 
 const COMMAND_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const CLOSING_MESSAGE: &str = "UBGOps is closing. Restart the application to continue.";
@@ -200,6 +205,193 @@ impl ExitCoordinator {
     pub fn failed(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.attempt_running = false;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowCloseChallenge {
+    pub request_id: u64,
+    pub renderer_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseGateDecision {
+    AllowNonMain,
+    AllowApprovedClose,
+    PreventFailClosed,
+    PreventDuplicate { request_id: u64 },
+    PreventAndEmitChallenge(WindowCloseChallenge),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppExitDecision {
+    ProceedToExitCoordinator,
+    PreventFailClosed,
+    PreventAndEmitChallenge(Option<WindowCloseChallenge>),
+}
+
+#[derive(Default)]
+struct WindowCloseGuardState {
+    renderer_session_id: Option<String>,
+    renderer_generation: u64,
+    renderer_ready: bool,
+    last_state_seq: Option<u64>,
+    protected_work: bool,
+    next_request_id: u64,
+    pending_request_id: Option<u64>,
+    pending_request_generation: Option<u64>,
+    one_shot_approved_request_id: Option<u64>,
+    exit_armed: bool,
+}
+
+#[derive(Default)]
+pub struct WindowCloseGuard {
+    state: Mutex<WindowCloseGuardState>,
+}
+
+impl WindowCloseGuard {
+    pub fn update_guard_state(
+        &self,
+        window_label: &str,
+        renderer_session_id: String,
+        state_seq: u64,
+        protected_work: bool,
+        ready: bool,
+    ) -> Result<u64, AppError> {
+        if window_label != MAIN_WINDOW_LABEL {
+            return Err(AppError::new(
+                ErrorCode::Policy,
+                "Only the main desktop window may manage close protection.",
+            ));
+        }
+        if renderer_session_id.is_empty() || renderer_session_id.len() > 128 {
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "Close protection requires a valid renderer session identifier.",
+            ));
+        }
+        let mut state = self.state.lock().map_err(|_| closing_error())?;
+        if state.renderer_session_id.as_deref() != Some(&renderer_session_id) {
+            state.renderer_generation = state
+                .renderer_generation
+                .checked_add(1)
+                .ok_or_else(closing_error)?;
+            state.renderer_session_id = Some(renderer_session_id);
+            state.last_state_seq = Some(state_seq);
+            state.renderer_ready = ready;
+            state.protected_work = protected_work;
+            state.pending_request_id = None;
+            state.pending_request_generation = None;
+            state.one_shot_approved_request_id = None;
+            state.exit_armed = false;
+            return Ok(state.renderer_generation);
+        }
+        if state.last_state_seq.is_some_and(|prev| state_seq <= prev) {
+            return Ok(state.renderer_generation);
+        }
+        state.last_state_seq = Some(state_seq);
+        state.renderer_ready = ready;
+        state.protected_work = protected_work;
+        if protected_work || !ready {
+            state.one_shot_approved_request_id = None;
+            state.exit_armed = false;
+        }
+        Ok(state.renderer_generation)
+    }
+
+    pub fn on_window_close_requested(&self, window_label: &str) -> CloseGateDecision {
+        if window_label != MAIN_WINDOW_LABEL {
+            return CloseGateDecision::AllowNonMain;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return CloseGateDecision::PreventFailClosed;
+        };
+        if state.one_shot_approved_request_id.take().is_some() {
+            state.pending_request_id = None;
+            state.pending_request_generation = None;
+            state.exit_armed = true;
+            return CloseGateDecision::AllowApprovedClose;
+        }
+        if !state.renderer_ready {
+            return CloseGateDecision::PreventFailClosed;
+        }
+        if let Some(request_id) = state.pending_request_id {
+            return CloseGateDecision::PreventDuplicate { request_id };
+        }
+        let Some(next_id) = state
+            .next_request_id
+            .checked_add(1)
+            .filter(|&id| id <= MAX_JS_SAFE_INTEGER)
+        else {
+            return CloseGateDecision::PreventFailClosed;
+        };
+        state.next_request_id = next_id;
+        state.pending_request_id = Some(next_id);
+        state.pending_request_generation = Some(state.renderer_generation);
+        CloseGateDecision::PreventAndEmitChallenge(WindowCloseChallenge {
+            request_id: next_id,
+            renderer_generation: state.renderer_generation,
+        })
+    }
+
+    pub fn resolve_close_request(
+        &self,
+        window_label: &str,
+        request_id: u64,
+        renderer_generation: u64,
+        proceed: bool,
+    ) -> Result<bool, AppError> {
+        if window_label != MAIN_WINDOW_LABEL {
+            return Err(AppError::new(
+                ErrorCode::Policy,
+                "Only the main desktop window may resolve close requests.",
+            ));
+        }
+        let mut state = self.state.lock().map_err(|_| closing_error())?;
+        if state.pending_request_id != Some(request_id)
+            || state.pending_request_generation != Some(renderer_generation)
+        {
+            return Ok(false);
+        }
+        state.pending_request_id = None;
+        state.pending_request_generation = None;
+        if !proceed || !state.renderer_ready {
+            state.one_shot_approved_request_id = None;
+            state.exit_armed = false;
+            return Ok(false);
+        }
+        state.one_shot_approved_request_id = Some(request_id);
+        Ok(true)
+    }
+
+    pub fn on_app_exit_requested(&self, main_window_open: bool) -> AppExitDecision {
+        let Ok(mut state) = self.state.lock() else {
+            return AppExitDecision::PreventFailClosed;
+        };
+        if state.exit_armed {
+            return AppExitDecision::ProceedToExitCoordinator;
+        }
+        if state.one_shot_approved_request_id.take().is_some() {
+            state.exit_armed = true;
+            return AppExitDecision::ProceedToExitCoordinator;
+        }
+        drop(state);
+        if !main_window_open {
+            return AppExitDecision::PreventFailClosed;
+        }
+        match self.on_window_close_requested(MAIN_WINDOW_LABEL) {
+            CloseGateDecision::PreventFailClosed => AppExitDecision::PreventFailClosed,
+            CloseGateDecision::PreventDuplicate { .. } => {
+                AppExitDecision::PreventAndEmitChallenge(None)
+            }
+            CloseGateDecision::PreventAndEmitChallenge(challenge) => {
+                AppExitDecision::PreventAndEmitChallenge(Some(challenge))
+            }
+            CloseGateDecision::AllowApprovedClose | CloseGateDecision::AllowNonMain => {
+                AppExitDecision::ProceedToExitCoordinator
+            }
         }
     }
 }
@@ -685,6 +877,134 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(exit_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(coordinator.request(), ExitRequest::AllowExit);
+    }
+
+    #[tokio::test]
+    async fn window_close_guard_protects_clean_dirty_races_reloads_and_direct_exit() {
+        let guard = WindowCloseGuard::default();
+
+        // Fail closed during startup before renderer listener is ready
+        assert_eq!(
+            guard.on_window_close_requested("main"),
+            CloseGateDecision::PreventFailClosed
+        );
+        assert_eq!(
+            guard.on_app_exit_requested(true),
+            AppExitDecision::PreventFailClosed
+        );
+
+        // Clean startup ready handshake + clean auto-approved close -> one-shot token consumed
+        let gen1 = guard
+            .update_guard_state("main", "sess-a".into(), 1, false, true)
+            .unwrap();
+        assert_eq!(gen1, 1);
+        let challenge1 = match guard.on_window_close_requested("main") {
+            CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
+            other => panic!("expected challenge, got {other:?}"),
+        };
+        // Repeated Alt+F4 / WM_CLOSE deduplicates cleanly
+        assert_eq!(
+            guard.on_window_close_requested("main"),
+            CloseGateDecision::PreventDuplicate {
+                request_id: challenge1.request_id
+            }
+        );
+        // Stale or wrong-generation resolution is rejected
+        assert!(
+            !guard
+                .resolve_close_request("main", challenge1.request_id + 99, gen1, true)
+                .unwrap()
+        );
+        assert!(
+            !guard
+                .resolve_close_request("main", challenge1.request_id, gen1 + 1, true)
+                .unwrap()
+        );
+        // Valid resolution approves one-shot close
+        assert!(
+            guard
+                .resolve_close_request("main", challenge1.request_id, gen1, true)
+                .unwrap()
+        );
+        // Duplicate resolution is rejected
+        assert!(
+            !guard
+                .resolve_close_request("main", challenge1.request_id, gen1, true)
+                .unwrap()
+        );
+        // New protected work arriving AFTER approval revokes the one-shot close token!
+        guard
+            .update_guard_state("main", "sess-a".into(), 2, true, true)
+            .unwrap();
+        let challenge2 = match guard.on_window_close_requested("main") {
+            CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
+            other => panic!("new protected work must re-challenge, got {other:?}"),
+        };
+        // Stale protected=false with older seq must be ignored
+        guard
+            .update_guard_state("main", "sess-a".into(), 1, false, true)
+            .unwrap();
+        // Cancel restores normal operation without arming exit
+        assert!(
+            !guard
+                .resolve_close_request("main", challenge2.request_id, gen1, false)
+                .unwrap()
+        );
+        assert_eq!(
+            guard.on_app_exit_requested(true),
+            AppExitDecision::PreventAndEmitChallenge(Some(WindowCloseChallenge {
+                request_id: 3,
+                renderer_generation: gen1,
+            }))
+        );
+        // Renderer reload invalidates prior session and bumps generation (fail closed until ready)
+        let gen2 = guard
+            .update_guard_state("main", "sess-b".into(), 1, false, false)
+            .unwrap();
+        assert_eq!(gen2, 2);
+        assert_eq!(
+            guard.on_window_close_requested("main"),
+            CloseGateDecision::PreventFailClosed
+        );
+        assert!(!guard.resolve_close_request("main", 3, gen1, true).unwrap());
+        // Ready on new generation -> direct exit challenged, approved, consumed -> single ExitCoordinator run
+        guard
+            .update_guard_state("main", "sess-b".into(), 2, false, true)
+            .unwrap();
+        let challenge4 = match guard.on_app_exit_requested(true) {
+            AppExitDecision::PreventAndEmitChallenge(Some(ch)) => ch,
+            other => panic!("expected direct exit challenge, got {other:?}"),
+        };
+        assert_eq!(challenge4.renderer_generation, gen2);
+        assert!(
+            guard
+                .resolve_close_request("main", challenge4.request_id, gen2, true)
+                .unwrap()
+        );
+        assert_eq!(
+            guard.on_window_close_requested("main"),
+            CloseGateDecision::AllowApprovedClose
+        );
+        assert_eq!(
+            guard.on_app_exit_requested(false),
+            AppExitDecision::ProceedToExitCoordinator
+        );
+
+        let coordinator = ExitCoordinator::default();
+        assert_eq!(coordinator.request(), ExitRequest::StartCleanup);
+        assert_eq!(coordinator.request(), ExitRequest::PreventExit);
+        let exit_calls = AtomicUsize::new(0);
+        let steps = RecordedSteps {
+            calls: Mutex::new(vec![]),
+            fail_at: None,
+        };
+        run_exit_attempt(&coordinator, &steps, || {
+            exit_calls.fetch_add(1, Ordering::SeqCst);
+        })
+        .await
+        .unwrap();
+        assert_eq!(exit_calls.load(Ordering::SeqCst), 1);
         assert_eq!(coordinator.request(), ExitRequest::AllowExit);
     }
 }

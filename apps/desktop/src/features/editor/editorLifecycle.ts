@@ -2,6 +2,8 @@ import type { SftpSessionInfo, TextNewline } from '@ubgops/protocol';
 
 export const MAX_SETTLED_JOB_HISTORY = 256;
 export const MAX_UNRESOLVED_AUTHORITY_FENCES = 64;
+export const MAX_TRACKED_RETIRED_HOSTS = 64;
+export const MAX_RETIRED_SESSION_KEYS = 256;
 
 export type SessionOwnerTuple = Pick<SftpSessionInfo, 'hostId' | 'hostSessionId' | 'id'>;
 
@@ -56,6 +58,14 @@ export interface PostSaveRefreshRecord {
   superseded: boolean;
 }
 
+export interface ReloadOperationRecord {
+  readonly reloadOpId: number;
+  readonly tabId: string;
+  readonly session: SessionOwnerTuple;
+  readonly path: string;
+  superseded: boolean;
+}
+
 export interface AuthorityFenceRecord {
   readonly key: string;
   readonly authority: EditorAuthorityHandle;
@@ -63,13 +73,32 @@ export interface AuthorityFenceRecord {
   cleanupInFlight: boolean;
 }
 
+export interface ProtectedWorkSnapshot {
+  readonly dirtyTabCount: number;
+  readonly dirtyExternalCount: number;
+  readonly pendingOpenCount: number;
+  readonly inFlightSaveCount: number;
+  readonly pendingRefreshCount: number;
+  readonly pendingReloadCount: number;
+  readonly outcomeUnknownCount: number;
+  readonly unresolvedFenceCount: number;
+  readonly unbypassableActiveCount: number;
+  readonly hostIdsWithProtectedWork: readonly string[];
+  readonly hasAnyProtectedWork: boolean;
+}
+
 export interface EditorLifecycleDiagnostics {
   readonly activeSaveAttempts: number;
   readonly activeRefreshes: number;
+  readonly activeReloads: number;
   readonly unresolvedAuthorityFences: number;
+  readonly reservedAuthoritySlots: number;
+  readonly authorityCapacityCeiling: number;
   readonly settledJobHistorySize: number;
   readonly peakSettledJobHistorySize: number;
   readonly peakUnresolvedFences: number;
+  readonly trackedRetiredHosts: number;
+  readonly trackedRetiredSessions: number;
 }
 
 export class BoundedSettledJobHistory {
@@ -111,6 +140,55 @@ export class BoundedSettledJobHistory {
   get peakSize(): number {
     return this.peak;
   }
+}
+
+export class BoundedFifoSet<T> {
+  private readonly items = new Set<T>();
+  private readonly maxSize: number;
+
+  constructor(maxSize: number) {
+    this.maxSize = maxSize;
+  }
+
+  has(value: T): boolean {
+    return this.items.has(value);
+  }
+
+  add(value: T): void {
+    if (this.items.has(value)) {
+      this.items.delete(value);
+    } else if (this.items.size >= this.maxSize) {
+      const oldest = this.items.values().next().value;
+      if (oldest !== undefined) {
+        this.items.delete(oldest);
+      }
+    }
+    this.items.add(value);
+  }
+
+  delete(value: T): boolean {
+    return this.items.delete(value);
+  }
+
+  clear(): void {
+    this.items.clear();
+  }
+
+  get size(): number {
+    return this.items.size;
+  }
+}
+
+export function retiredHostSessionKey(hostId: string, hostSessionId: string): string {
+  return `${hostId}:hs:${hostSessionId}`;
+}
+
+export function retiredSftpSessionKey(
+  hostId: string,
+  hostSessionId: string,
+  sftpSessionId: string,
+): string {
+  return `${hostId}:sftp:${hostSessionId}:${sftpSessionId}`;
 }
 
 export function sameSessionOwnerTuple(left: SessionOwnerTuple, right: SessionOwnerTuple): boolean {

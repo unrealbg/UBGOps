@@ -18,17 +18,24 @@ import { applicationError, filesApi } from '../../api/client';
 import {
   type AuthorityFenceRecord,
   type AuthorityOwnershipState,
+  BoundedFifoSet,
   BoundedSettledJobHistory,
   type EditorAuthorityHandle,
   type EditorLifecycleDiagnostics,
+  MAX_RETIRED_SESSION_KEYS,
   MAX_SETTLED_JOB_HISTORY,
+  MAX_TRACKED_RETIRED_HOSTS,
   MAX_UNRESOLVED_AUTHORITY_FENCES,
   type PostSaveRefreshRecord,
+  type ProtectedWorkSnapshot,
+  type ReloadOperationRecord,
   type SaveAttemptOutcome,
   type SaveAttemptRecord,
   type SessionOwnerTuple,
   authorityFenceKey,
   isSessionOwnerMatching,
+  retiredHostSessionKey,
+  retiredSftpSessionKey,
 } from './editorLifecycle';
 import { detectRemoteFileLanguage, getLanguageById } from './languageDetection';
 import { MAX_EDITOR_PAYLOAD_BYTES, validateEditableText } from './textCodec';
@@ -45,6 +52,7 @@ export type {
   AuthorityOwnershipState,
   EditorAuthorityHandle,
   EditorLifecycleDiagnostics,
+  ProtectedWorkSnapshot,
   SessionOwnerTuple,
 };
 
@@ -57,6 +65,7 @@ export type DocumentEditState =
   | 'cancellingSave'
   | 'saving'
   | 'saveConfirmed'
+  | 'reloading'
   | 'conflictDetected'
   | 'saveFailed'
   | 'outcomeUnknown'
@@ -100,6 +109,7 @@ export interface ReadOnlyDocumentTab {
   readonly lastSaveOutcome: SaveOutcomeStatus;
   readonly activeSaveOpId: number | null;
   readonly refreshPending: boolean;
+  readonly reloadPending: boolean;
   readonly editDocumentId: string | null;
   readonly retainedAuthority: EditorAuthorityHandle | null;
   readonly baselineText: string;
@@ -200,6 +210,18 @@ interface RegistryApi {
   readonly canCloseTab: (documentId: string) => { allowed: boolean; reason: string | null };
   readonly canPurgeHost: (hostId: string) => { allowed: boolean; reason: string | null };
   readonly getUnsavedWorkSummary: () => UnsavedWorkSummary;
+  readonly getProtectedWorkSnapshot: () => ProtectedWorkSnapshot;
+  readonly getHostProtectedWork: (hostId: string) => {
+    readonly allowedImmediate: boolean;
+    readonly blockingReason: string | null;
+    readonly requiresConfirmation: boolean;
+    readonly dirtyCount: number;
+    readonly outcomeUnknownCount: number;
+    readonly externalDirtyCount: number;
+  };
+  readonly setExternalEditDirty: (externalDocumentId: string, dirty: boolean) => void;
+  readonly protectedWorkVersion: number;
+  readonly setCloseAdmissionFrozen: (frozen: boolean) => void;
   readonly getLifecycleDiagnostics: () => EditorLifecycleDiagnostics;
   readonly cancelOpen: (hostId: string, requestId: string) => Promise<void>;
   readonly selectDocument: (hostId: string, documentId: string) => void;
@@ -212,6 +234,7 @@ interface RegistryApi {
     connected: boolean,
     hostSessionId: string | null,
     sftpSessionId: string | null,
+    sessionEpoch?: number,
   ) => void;
   readonly purgeHost: (hostId: string) => void;
 }
@@ -294,6 +317,9 @@ function unbypassableCloseReason(doc: ReadOnlyDocumentTab): string | null {
   if (doc.refreshPending) {
     return 'Wait for post-save authority refresh to complete before closing this tab.';
   }
+  if (doc.reloadPending || doc.editState === 'reloading') {
+    return 'Wait for remote file reload to complete before closing this tab.';
+  }
   return null;
 }
 
@@ -318,11 +344,13 @@ function isWriteAuthorityActiveOnTab(doc: ReadOnlyDocumentTab): boolean {
     (doc.editDocumentId !== null ||
       doc.editable ||
       doc.refreshPending ||
+      doc.reloadPending ||
       doc.activeSaveOpId !== null ||
       doc.editState === 'openingForEdit' ||
       doc.editState === 'savePreparation' ||
       doc.editState === 'cancellingSave' ||
       doc.editState === 'saving' ||
+      doc.editState === 'reloading' ||
       doc.editState === 'outcomeUnknown')
   );
 }
@@ -396,12 +424,14 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const [pendingOpens, setPendingOpens] = useState<PendingReadOnlyOpen[]>([]);
   const [activeByHost, setActiveByHost] = useState<Record<string, string | null>>({});
   const [errorsByHost, setErrorsByHost] = useState<Record<string, string | null>>({});
+  const [protectedWorkVersion, setProtectedWorkVersion] = useState(0);
 
   const documentsRef = useRef<ReadOnlyDocumentTab[]>([]);
   const pendingRef = useRef<Map<string, InternalPendingOpen>>(new Map());
   const pendingEditOpenRef = useRef<Map<string, InternalPendingEditOpen>>(new Map());
   const activeSaveAttemptByTabRef = useRef<Map<string, SaveAttemptRecord>>(new Map());
   const activeRefreshByTabRef = useRef<Map<string, PostSaveRefreshRecord>>(new Map());
+  const activeReloadByTabRef = useRef<Map<string, ReloadOperationRecord>>(new Map());
   const settledJobHistoryRef = useRef<BoundedSettledJobHistory>(
     new BoundedSettledJobHistory(MAX_SETTLED_JOB_HISTORY),
   );
@@ -412,6 +442,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const nextAuthorityGenRef = useRef<number>(0);
   const nextSaveOpIdRef = useRef<number>(0);
   const nextRefreshOpIdRef = useRef<number>(0);
+  const nextReloadOpIdRef = useRef<number>(0);
   const pollSeqRef = useRef<number>(0);
   const lastAppliedPollSeqRef = useRef<number>(0);
 
@@ -421,9 +452,25 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const externalEditsRef = useRef<
     Map<string, { hostId: string; hostSessionId: string; sftpSessionId: string; path: string }>
   >(new Map());
+  const externalDirtyIdsRef = useRef<Set<string>>(new Set());
   const sessionByHostRef = useRef<
-    Map<string, { connected: boolean; hostSessionId: string | null; sftpSessionId: string | null }>
+    Map<
+      string,
+      {
+        connected: boolean;
+        hostSessionId: string | null;
+        sftpSessionId: string | null;
+        lastEpoch?: number;
+      }
+    >
   >(new Map());
+  const purgedHostIdsRef = useRef<BoundedFifoSet<string>>(
+    new BoundedFifoSet(MAX_TRACKED_RETIRED_HOSTS),
+  );
+  const retiredSessionKeysRef = useRef<BoundedFifoSet<string>>(
+    new BoundedFifoSet(MAX_RETIRED_SESSION_KEYS),
+  );
+  const closeAdmissionFrozenRef = useRef<boolean>(false);
   const mountedRef = useRef(true);
 
   const allocateAuthority = useCallback(
@@ -475,7 +522,30 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     [commitDocuments],
   );
 
+  const retireHostSessionKeys = useCallback(
+    (hostId: string, hostSessionId: string | null, sftpSessionId: string | null) => {
+      if (hostSessionId) {
+        retiredSessionKeysRef.current.add(retiredHostSessionKey(hostId, hostSessionId));
+      }
+      if (hostSessionId && sftpSessionId) {
+        retiredSessionKeysRef.current.add(
+          retiredSftpSessionKey(hostId, hostSessionId, sftpSessionId),
+        );
+      }
+    },
+    [],
+  );
+
   const isSessionLive = useCallback((session: SessionOwnerTuple): boolean => {
+    if (
+      purgedHostIdsRef.current.has(session.hostId) ||
+      retiredSessionKeysRef.current.has(retiredHostSessionKey(session.hostId, session.hostSessionId)) ||
+      retiredSessionKeysRef.current.has(
+        retiredSftpSessionKey(session.hostId, session.hostSessionId, session.id),
+      )
+    ) {
+      return false;
+    }
     const tracked = sessionByHostRef.current.get(session.hostId);
     if (!tracked) return true;
     return (
@@ -485,15 +555,54 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     );
   }, []);
 
-  const isFenceBudgetExhausted = useCallback((): boolean => {
-    let liveCount = 0;
-    for (const rec of unreleasedAuthoritiesRef.current.values()) {
+  const getReservedAuthoritySlots = useCallback((): number => {
+    const liveFenceKeys = new Set<string>();
+    for (const [key, rec] of unreleasedAuthoritiesRef.current.entries()) {
       if (isSessionLive(rec.authority.session)) {
-        liveCount += 1;
+        liveFenceKeys.add(key);
       }
     }
-    return liveCount >= MAX_UNRESOLVED_AUTHORITY_FENCES;
+    let tabSlots = 0;
+    for (const doc of documentsRef.current) {
+      if (doc.disconnected) continue;
+      const auth = effectiveTabAuthority(doc);
+      const holdsListedFence = auth !== null && liveFenceKeys.has(authorityFenceKey(auth));
+      if (
+        !holdsListedFence &&
+        (doc.editable ||
+          doc.editDocumentId !== null ||
+          doc.retainedAuthority !== null ||
+          doc.activeSaveOpId !== null ||
+          doc.refreshPending ||
+          doc.reloadPending ||
+          doc.editState === 'openingForEdit' ||
+          doc.editState === 'savePreparation' ||
+          doc.editState === 'cancellingSave' ||
+          doc.editState === 'saving' ||
+          doc.editState === 'reloading' ||
+          doc.editState === 'outcomeUnknown')
+      ) {
+        tabSlots += 1;
+      }
+    }
+    let newPendingOpens = 0;
+    for (const item of pendingEditOpenRef.current.values()) {
+      if (!item.cancelled && item.targetTabId === null && isSessionLive(item.session)) {
+        newPendingOpens += 1;
+      }
+    }
+    return (
+      liveFenceKeys.size +
+      tabSlots +
+      newPendingOpens +
+      externalEditsRef.current.size +
+      externalReservationsRef.current.size
+    );
   }, [isSessionLive]);
+
+  const isFenceBudgetExhausted = useCallback((): boolean => {
+    return getReservedAuthoritySlots() >= MAX_UNRESOLVED_AUTHORITY_FENCES;
+  }, [getReservedAuthoritySlots]);
 
   const recordAuthorityFence = useCallback(
     (authority: EditorAuthorityHandle, cleanupInFlight: boolean): string => {
@@ -570,13 +679,18 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     const pendingEditMap = pendingEditOpenRef.current;
     const activeSaveMap = activeSaveAttemptByTabRef.current;
     const activeRefreshMap = activeRefreshByTabRef.current;
+    const activeReloadMap = activeReloadByTabRef.current;
     const settledHistory = settledJobHistoryRef.current;
     const opGenMap = opGenByTabRef.current;
     const unreleasedMap = unreleasedAuthoritiesRef.current;
     const externalReservationsMap = externalReservationsRef.current;
     const externalMap = externalEditsRef.current;
+    const externalDirtyMap = externalDirtyIdsRef.current;
+    const purgedSet = purgedHostIdsRef.current;
+    const retiredSet = retiredSessionKeysRef.current;
     return () => {
       mountedRef.current = false;
+      closeAdmissionFrozenRef.current = false;
       for (const item of pendingMap.values()) {
         item.cancelled = true;
       }
@@ -589,6 +703,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         refresh.superseded = true;
       }
       activeRefreshMap.clear();
+      for (const reload of activeReloadMap.values()) {
+        reload.superseded = true;
+      }
+      activeReloadMap.clear();
       activeSaveMap.clear();
       for (const doc of documentsRef.current) {
         if (doc.savePlan && doc.editState !== 'outcomeUnknown') {
@@ -607,6 +725,9 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       unreleasedMap.clear();
       externalReservationsMap.clear();
       externalMap.clear();
+      externalDirtyMap.clear();
+      purgedSet.clear();
+      retiredSet.clear();
       documentsRef.current = [];
     };
   }, []);
@@ -713,6 +834,23 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           return true;
         }
       }
+      for (const reload of activeReloadByTabRef.current.values()) {
+        if (
+          !reload.superseded &&
+          isSessionLive(reload.session) &&
+          sameSessionTuple(
+            {
+              hostId: reload.session.hostId,
+              hostSessionId: reload.session.hostSessionId,
+              sftpSessionId: reload.session.id,
+            },
+            targetTuple,
+          ) &&
+          reload.path === path
+        ) {
+          return true;
+        }
+      }
       for (const rec of unreleasedAuthoritiesRef.current.values()) {
         if (
           isSessionLive(rec.authority.session) &&
@@ -742,6 +880,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const reserveExternalEdit = useCallback(
     (owner: SessionOwnerTuple, path: string): string | null => {
       if (
+        closeAdmissionFrozenRef.current ||
         !isSessionLive(owner) ||
         hasActiveEditAuthority(owner, path) ||
         isFenceBudgetExhausted()
@@ -772,6 +911,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         id: reserved.sftpSessionId,
       };
       if (
+        closeAdmissionFrozenRef.current ||
         !isSessionLive(owner) ||
         hasActiveEditAuthority(owner, reserved.path) ||
         isFenceBudgetExhausted()
@@ -787,6 +927,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const releaseExternalEdit = useCallback((id: string) => {
     externalReservationsRef.current.delete(id);
     externalEditsRef.current.delete(id);
+    const removedDirty = externalDirtyIdsRef.current.delete(id);
+    if (removedDirty && mountedRef.current) {
+      setProtectedWorkVersion((version) => version + 1);
+    }
   }, []);
 
   const registerExternalEdit = useCallback(
@@ -803,7 +947,12 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       ) {
         return true;
       }
-      if (hasActiveEditAuthority(owner, path) || isFenceBudgetExhausted()) {
+      if (
+        closeAdmissionFrozenRef.current ||
+        !isSessionLive(owner) ||
+        hasActiveEditAuthority(owner, path) ||
+        isFenceBudgetExhausted()
+      ) {
         return false;
       }
       externalEditsRef.current.set(externalDocumentId, {
@@ -814,12 +963,35 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       });
       return true;
     },
-    [hasActiveEditAuthority, isFenceBudgetExhausted],
+    [hasActiveEditAuthority, isFenceBudgetExhausted, isSessionLive],
   );
 
   const unregisterExternalEdit = useCallback((externalDocumentId: string) => {
     externalReservationsRef.current.delete(externalDocumentId);
     externalEditsRef.current.delete(externalDocumentId);
+    const removedDirty = externalDirtyIdsRef.current.delete(externalDocumentId);
+    if (removedDirty && mountedRef.current) {
+      setProtectedWorkVersion((version) => version + 1);
+    }
+  }, []);
+
+  const setExternalEditDirty = useCallback((externalDocumentId: string, dirty: boolean) => {
+    let changed = false;
+    if (dirty && externalEditsRef.current.has(externalDocumentId)) {
+      if (!externalDirtyIdsRef.current.has(externalDocumentId)) {
+        externalDirtyIdsRef.current.add(externalDocumentId);
+        changed = true;
+      }
+    } else if (externalDirtyIdsRef.current.delete(externalDocumentId)) {
+      changed = true;
+    }
+    if (changed && mountedRef.current) {
+      setProtectedWorkVersion((version) => version + 1);
+    }
+  }, []);
+
+  const setCloseAdmissionFrozen = useCallback((frozen: boolean) => {
+    closeAdmissionFrozenRef.current = frozen;
   }, []);
 
   const selectDocument = useCallback((hostId: string, documentId: string) => {
@@ -858,9 +1030,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       if (
         doc.activeSaveOpId !== null ||
         doc.refreshPending ||
+        doc.reloadPending ||
         doc.editState === 'saving' ||
         doc.editState === 'cancellingSave' ||
         doc.editState === 'savePreparation' ||
+        doc.editState === 'reloading' ||
         doc.editState === 'openingForEdit'
       ) {
         inFlightSaveCount += 1;
@@ -882,16 +1056,171 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const getProtectedWorkSnapshot = useCallback((): ProtectedWorkSnapshot => {
+    let dirtyTabCount = 0;
+    let dirtyExternalCount = 0;
+    let pendingOpenCount = 0;
+    let inFlightSaveCount = 0;
+    let pendingRefreshCount = 0;
+    let pendingReloadCount = 0;
+    let outcomeUnknownCount = 0;
+    let unresolvedFenceCount = 0;
+    const hosts = new Set<string>();
+
+    for (const pending of pendingRef.current.values()) {
+      if (!pending.cancelled) {
+        pendingOpenCount += 1;
+        hosts.add(pending.hostId);
+      }
+    }
+    for (const pendingEdit of pendingEditOpenRef.current.values()) {
+      if (!pendingEdit.cancelled) {
+        pendingOpenCount += 1;
+        hosts.add(pendingEdit.session.hostId);
+      }
+    }
+    for (const doc of documentsRef.current) {
+      if (doc.dirty) {
+        dirtyTabCount += 1;
+        hosts.add(doc.hostId);
+      }
+      if (
+        doc.activeSaveOpId !== null ||
+        doc.editState === 'saving' ||
+        doc.editState === 'cancellingSave' ||
+        doc.editState === 'savePreparation'
+      ) {
+        inFlightSaveCount += 1;
+        hosts.add(doc.hostId);
+      }
+      if (doc.refreshPending) {
+        pendingRefreshCount += 1;
+        hosts.add(doc.hostId);
+      }
+      if (doc.reloadPending || doc.editState === 'reloading') {
+        pendingReloadCount += 1;
+        hosts.add(doc.hostId);
+      }
+      if (doc.editState === 'openingForEdit') {
+        pendingOpenCount += 1;
+        hosts.add(doc.hostId);
+      }
+      if (doc.editState === 'outcomeUnknown' || doc.lastSaveOutcome === 'outcomeUnknown') {
+        outcomeUnknownCount += 1;
+        hosts.add(doc.hostId);
+      }
+    }
+    for (const [extId, ext] of externalEditsRef.current.entries()) {
+      if (externalDirtyIdsRef.current.has(extId)) {
+        dirtyExternalCount += 1;
+        hosts.add(ext.hostId);
+      }
+    }
+    for (const rec of unreleasedAuthoritiesRef.current.values()) {
+      if (isSessionLive(rec.authority.session)) {
+        unresolvedFenceCount += 1;
+        hosts.add(rec.authority.session.hostId);
+      }
+    }
+    const unbypassableActiveCount =
+      inFlightSaveCount + pendingRefreshCount + pendingReloadCount + pendingOpenCount;
+    const hasAnyProtectedWork =
+      dirtyTabCount > 0 ||
+      dirtyExternalCount > 0 ||
+      outcomeUnknownCount > 0 ||
+      unresolvedFenceCount > 0 ||
+      unbypassableActiveCount > 0;
+    return {
+      dirtyTabCount,
+      dirtyExternalCount,
+      pendingOpenCount,
+      inFlightSaveCount,
+      pendingRefreshCount,
+      pendingReloadCount,
+      outcomeUnknownCount,
+      unresolvedFenceCount,
+      unbypassableActiveCount,
+      hostIdsWithProtectedWork: Array.from(hosts),
+      hasAnyProtectedWork,
+    };
+  }, [isSessionLive]);
+
+  const getHostProtectedWork = useCallback(
+    (hostId: string) => {
+      let dirtyCount = 0;
+      let outcomeUnknownCount = 0;
+      let externalDirtyCount = 0;
+      for (const doc of documentsRef.current) {
+        if (doc.hostId !== hostId) continue;
+        const blocking = unbypassableCloseReason(doc);
+        if (blocking) {
+          return {
+            allowedImmediate: false,
+            blockingReason: blocking,
+            requiresConfirmation: false,
+            dirtyCount,
+            outcomeUnknownCount,
+            externalDirtyCount,
+          };
+        }
+        if (doc.editState === 'outcomeUnknown' || doc.lastSaveOutcome === 'outcomeUnknown') {
+          outcomeUnknownCount += 1;
+        }
+        if (doc.dirty) {
+          dirtyCount += 1;
+        }
+      }
+      for (const [extId, ext] of externalEditsRef.current.entries()) {
+        if (ext.hostId === hostId && externalDirtyIdsRef.current.has(extId)) {
+          externalDirtyCount += 1;
+        }
+      }
+      for (const rec of unreleasedAuthoritiesRef.current.values()) {
+        if (rec.authority.session.hostId === hostId && isSessionLive(rec.authority.session)) {
+          if (rec.authority.ownershipState === 'executionAmbiguous') {
+            outcomeUnknownCount += 1;
+          } else if (rec.cleanupInFlight) {
+            return {
+              allowedImmediate: false,
+              blockingReason:
+                'Wait for active editor cleanup on this host to finish before disconnecting.',
+              requiresConfirmation: false,
+              dirtyCount,
+              outcomeUnknownCount,
+              externalDirtyCount,
+            };
+          }
+        }
+      }
+      const requiresConfirmation =
+        dirtyCount > 0 || outcomeUnknownCount > 0 || externalDirtyCount > 0;
+      return {
+        allowedImmediate: !requiresConfirmation,
+        blockingReason: null,
+        requiresConfirmation,
+        dirtyCount,
+        outcomeUnknownCount,
+        externalDirtyCount,
+      };
+    },
+    [isSessionLive],
+  );
+
   const getLifecycleDiagnostics = useCallback((): EditorLifecycleDiagnostics => {
     return {
       activeSaveAttempts: activeSaveAttemptByTabRef.current.size,
       activeRefreshes: activeRefreshByTabRef.current.size,
+      activeReloads: activeReloadByTabRef.current.size,
       unresolvedAuthorityFences: unreleasedAuthoritiesRef.current.size,
+      reservedAuthoritySlots: getReservedAuthoritySlots(),
+      authorityCapacityCeiling: MAX_UNRESOLVED_AUTHORITY_FENCES,
       settledJobHistorySize: settledJobHistoryRef.current.size,
       peakSettledJobHistorySize: settledJobHistoryRef.current.peakSize,
       peakUnresolvedFences: peakUnresolvedFencesRef.current,
+      trackedRetiredHosts: purgedHostIdsRef.current.size,
+      trackedRetiredSessions: retiredSessionKeysRef.current.size,
     };
-  }, []);
+  }, [getReservedAuthoritySlots]);
 
   const canPurgeHost = useCallback(
     (hostId: string): { allowed: boolean; reason: string | null } => {
@@ -924,6 +1253,14 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           return {
             allowed: false,
             reason: 'Wait for post-save authority refresh on this host to complete before deleting it.',
+          };
+        }
+      }
+      for (const reload of activeReloadByTabRef.current.values()) {
+        if (reload.session.hostId === hostId && !reload.superseded) {
+          return {
+            allowed: false,
+            reason: 'Wait for remote file reload on this host to complete before deleting it.',
           };
         }
       }
@@ -975,6 +1312,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       if (activeRefresh) {
         activeRefresh.superseded = true;
         activeRefreshByTabRef.current.delete(target.id);
+      }
+      const activeReload = activeReloadByTabRef.current.get(target.id);
+      if (activeReload) {
+        activeReload.superseded = true;
+        activeReloadByTabRef.current.delete(target.id);
       }
       const activeAttempt = activeSaveAttemptByTabRef.current.get(target.id);
       if (activeAttempt) {
@@ -1103,10 +1445,21 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
 
   const purgeHost = useCallback(
     (hostId: string) => {
+      purgedHostIdsRef.current.add(hostId);
+      const tracked = sessionByHostRef.current.get(hostId);
+      if (tracked) {
+        retireHostSessionKeys(hostId, tracked.hostSessionId, tracked.sftpSessionId);
+      }
+      for (const doc of documentsRef.current) {
+        if (doc.hostId === hostId) {
+          retireHostSessionKeys(hostId, doc.hostSessionId, doc.sftpSessionId);
+        }
+      }
       let changedPending = false;
       for (const [id, pending] of pendingRef.current.entries()) {
         if (pending.hostId === hostId) {
           pending.cancelled = true;
+          retireHostSessionKeys(hostId, pending.hostSessionId, pending.sftpSessionId);
           pendingRef.current.delete(id);
           changedPending = true;
           void filesApi.cancelReadOnlyOpen(pending.session, id).catch(() => undefined);
@@ -1115,18 +1468,28 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       for (const pendingEdit of pendingEditOpenRef.current.values()) {
         if (pendingEdit.session.hostId === hostId) {
           pendingEdit.cancelled = true;
+          retireHostSessionKeys(hostId, pendingEdit.session.hostSessionId, pendingEdit.session.id);
         }
       }
       for (const [tabId, attempt] of activeSaveAttemptByTabRef.current.entries()) {
         if (attempt.session.hostId === hostId) {
           attempt.phase = 'settled';
+          retireHostSessionKeys(hostId, attempt.session.hostSessionId, attempt.session.id);
           activeSaveAttemptByTabRef.current.delete(tabId);
         }
       }
       for (const [tabId, refresh] of activeRefreshByTabRef.current.entries()) {
         if (refresh.session.hostId === hostId) {
           refresh.superseded = true;
+          retireHostSessionKeys(hostId, refresh.session.hostSessionId, refresh.session.id);
           activeRefreshByTabRef.current.delete(tabId);
+        }
+      }
+      for (const [tabId, reload] of activeReloadByTabRef.current.entries()) {
+        if (reload.session.hostId === hostId) {
+          reload.superseded = true;
+          retireHostSessionKeys(hostId, reload.session.hostSessionId, reload.session.id);
+          activeReloadByTabRef.current.delete(tabId);
         }
       }
       for (const [resId, res] of externalReservationsRef.current.entries()) {
@@ -1137,10 +1500,16 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       for (const [extId, ext] of externalEditsRef.current.entries()) {
         if (ext.hostId === hostId) {
           externalEditsRef.current.delete(extId);
+          externalDirtyIdsRef.current.delete(extId);
         }
       }
       for (const [key, rec] of unreleasedAuthoritiesRef.current.entries()) {
         if (rec.authority.session.hostId === hostId) {
+          retireHostSessionKeys(
+            hostId,
+            rec.authority.session.hostSessionId,
+            rec.authority.session.id,
+          );
           unreleasedAuthoritiesRef.current.delete(key);
         }
       }
@@ -1156,7 +1525,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         });
       }
     },
-    [removeHostDocumentsInternal, syncPendingState],
+    [removeHostDocumentsInternal, retireHostSessionKeys, syncPendingState],
   );
 
   const runPostSaveRefresh = useCallback(
@@ -1631,8 +2000,80 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       connected: boolean,
       hostSessionId: string | null,
       sftpSessionId: string | null,
+      sessionEpoch?: number,
     ) => {
-      sessionByHostRef.current.set(hostId, { connected, hostSessionId, sftpSessionId });
+      const previous = sessionByHostRef.current.get(hostId);
+      if (
+        sessionEpoch !== undefined &&
+        previous?.lastEpoch !== undefined &&
+        sessionEpoch < previous.lastEpoch
+      ) {
+        return;
+      }
+
+      if (connected && hostSessionId !== null) {
+        if (retiredSessionKeysRef.current.has(retiredHostSessionKey(hostId, hostSessionId))) {
+          return;
+        }
+        if (
+          sftpSessionId !== null &&
+          retiredSessionKeysRef.current.has(
+            retiredSftpSessionKey(hostId, hostSessionId, sftpSessionId),
+          )
+        ) {
+          return;
+        }
+        // Preserve already-live SFTP channel when an earlier same-epoch notification carries sftpSessionId=null.
+        if (
+          sftpSessionId === null &&
+          previous?.connected &&
+          previous.hostSessionId === hostSessionId &&
+          previous.sftpSessionId !== null &&
+          (sessionEpoch === undefined || sessionEpoch <= (previous.lastEpoch ?? 0))
+        ) {
+          return;
+        }
+      }
+
+      if (previous) {
+        const hostChanged =
+          !connected || (hostSessionId !== null && previous.hostSessionId !== hostSessionId);
+        const sftpReplaced =
+          sftpSessionId !== null &&
+          previous.sftpSessionId !== null &&
+          previous.sftpSessionId !== sftpSessionId;
+        const sftpExplicitlyCleared =
+          sftpSessionId === null &&
+          previous.sftpSessionId !== null &&
+          sessionEpoch !== undefined &&
+          sessionEpoch > (previous.lastEpoch ?? 0);
+        if (hostChanged) {
+          retireHostSessionKeys(hostId, previous.hostSessionId, previous.sftpSessionId);
+        } else if ((sftpReplaced || sftpExplicitlyCleared) && previous.hostSessionId) {
+          retireHostSessionKeys(hostId, null, null);
+          if (previous.sftpSessionId) {
+            retiredSessionKeysRef.current.add(
+              retiredSftpSessionKey(hostId, previous.hostSessionId, previous.sftpSessionId),
+            );
+          }
+        }
+      }
+
+      if (connected && hostSessionId !== null) {
+        purgedHostIdsRef.current.delete(hostId);
+      }
+
+      const nextEpoch =
+        sessionEpoch !== undefined
+          ? Math.max(sessionEpoch, previous?.lastEpoch ?? sessionEpoch)
+          : (previous?.lastEpoch ?? 0);
+
+      sessionByHostRef.current.set(hostId, {
+        connected,
+        hostSessionId,
+        sftpSessionId,
+        lastEpoch: nextEpoch,
+      });
 
       // Idempotent fence pruning: ONLY delete fences whose exact bound session generation retired.
       for (const [key, rec] of unreleasedAuthoritiesRef.current.entries()) {
@@ -1683,6 +2124,15 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         }
       }
 
+      for (const [tabId, reload] of activeReloadByTabRef.current.entries()) {
+        if (
+          !isSessionOwnerMatching(reload.session, hostId, connected, hostSessionId, sftpSessionId)
+        ) {
+          reload.superseded = true;
+          activeReloadByTabRef.current.delete(tabId);
+        }
+      }
+
       for (const [tabId, attempt] of activeSaveAttemptByTabRef.current.entries()) {
         if (
           !isSessionOwnerMatching(attempt.session, hostId, connected, hostSessionId, sftpSessionId)
@@ -1715,6 +2165,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           ext.sftpSessionId === sftpSessionId;
         if (!stillLive) {
           externalEditsRef.current.delete(extId);
+          externalDirtyIdsRef.current.delete(extId);
         }
       }
 
@@ -1749,6 +2200,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             doc.activeSaveOpId !== null ||
             doc.activeTransferJobId !== null ||
             doc.refreshPending ||
+            doc.reloadPending ||
             doc.editState !== nextState ||
             doc.lastSaveOutcome !== nextOutcome
           ) {
@@ -1758,6 +2210,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               disconnected: true,
               activeSaveOpId: null,
               refreshPending: false,
+              reloadPending: false,
               activeTransferJobId: null,
               editDocumentId: null,
               retainedAuthority: null,
@@ -1777,7 +2230,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         commitDocuments(nextDocs);
       }
     },
-    [bumpTabGen, commitDocuments, syncPendingState],
+    [bumpTabGen, commitDocuments, retireHostSessionKeys, syncPendingState],
   );
 
   const openDocument = useCallback(
@@ -1922,6 +2375,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           lastSaveOutcome: 'none',
           activeSaveOpId: null,
           refreshPending: false,
+          reloadPending: false,
           editDocumentId: null,
           retainedAuthority: null,
           baselineText: result.text,
@@ -1959,12 +2413,13 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
 
   const promoteToEditable = useCallback(
     async (documentId: string, session: SftpSessionInfo): Promise<ReadOnlyDocumentTab | null> => {
+      if (closeAdmissionFrozenRef.current) return null;
       const target = documentsRef.current.find((doc) => doc.id === documentId);
       if (!target) return null;
       if (target.editable && target.editDocumentId && !target.disconnected) {
         return target;
       }
-      if (target.editState !== 'readOnly' || target.disconnected) {
+      if (target.editState !== 'readOnly' || target.disconnected || target.reloadPending) {
         return null;
       }
       if (
@@ -2083,6 +2538,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             lastSaveOutcome: 'none',
             activeSaveOpId: null,
             refreshPending: false,
+            reloadPending: false,
             editDocumentId: result.id,
             retainedAuthority: authority,
             baselineText: result.text,
@@ -2131,6 +2587,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
 
   const openEditableDocument = useCallback(
     async (session: SftpSessionInfo, path: string): Promise<ReadOnlyDocumentTab | null> => {
+      if (closeAdmissionFrozenRef.current) return null;
       clearHostError(session.hostId);
       if (!isSessionLive(session)) {
         if (mountedRef.current) {
@@ -2309,6 +2766,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           lastSaveOutcome: 'none',
           activeSaveOpId: null,
           refreshPending: false,
+          reloadPending: false,
           editDocumentId: result.id,
           retainedAuthority: authority,
           baselineText: result.text,
@@ -2360,8 +2818,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       nextLfText: string,
       undoRedo?: { canUndo: boolean; canRedo: boolean },
     ) => {
+      if (closeAdmissionFrozenRef.current) return;
       const target = documentsRef.current.find((doc) => doc.id === documentId);
-      if (!target || !target.editable) return;
+      if (!target || !target.editable || target.reloadPending || target.editState === 'reloading') {
+        return;
+      }
 
       if (target.savePlan && nextLfText === target.savePlan.snapshotText) {
         if (
@@ -2478,21 +2939,25 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
 
   const prepareSave = useCallback(
     async (documentId: string, session: SftpSessionInfo): Promise<FileOperationPlan | null> => {
+      if (closeAdmissionFrozenRef.current) return null;
       const target = documentsRef.current.find((doc) => doc.id === documentId);
       if (
         !target ||
         !target.editable ||
         target.disconnected ||
         target.refreshPending ||
+        target.reloadPending ||
         target.activeSaveOpId !== null ||
         activeSaveAttemptByTabRef.current.has(documentId) ||
         activeRefreshByTabRef.current.has(documentId) ||
+        activeReloadByTabRef.current.has(documentId) ||
         !target.editDocumentId ||
         target.staleRevision ||
         target.editState === 'openingForEdit' ||
         target.editState === 'savePreparation' ||
         target.editState === 'cancellingSave' ||
         target.editState === 'saving' ||
+        target.editState === 'reloading' ||
         target.editState === 'conflictDetected' ||
         target.editState === 'outcomeUnknown'
       ) {
@@ -2715,6 +3180,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
 
   const executeSave = useCallback(
     async (documentId: string, session: SftpSessionInfo): Promise<TransferJob | null> => {
+      if (closeAdmissionFrozenRef.current) return null;
       const target = documentsRef.current.find((doc) => doc.id === documentId);
       const pending = target?.savePlan ?? null;
       if (
@@ -2722,10 +3188,12 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         !pending ||
         target.disconnected ||
         target.refreshPending ||
+        target.reloadPending ||
         target.activeSaveOpId !== null ||
         target.editState !== 'savePreparation' ||
         activeSaveAttemptByTabRef.current.has(documentId) ||
-        activeRefreshByTabRef.current.has(documentId)
+        activeRefreshByTabRef.current.has(documentId) ||
+        activeReloadByTabRef.current.has(documentId)
       ) {
         return null;
       }
@@ -2890,16 +3358,20 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       session: SftpSessionInfo,
       options?: { allowDirtyDiscard?: boolean },
     ): Promise<ReadOnlyDocumentTab | null> => {
+      if (closeAdmissionFrozenRef.current) return null;
       const target = documentsRef.current.find((doc) => doc.id === documentId);
       if (!target) return null;
       if (
         target.refreshPending ||
+        target.reloadPending ||
         target.activeSaveOpId !== null ||
         activeSaveAttemptByTabRef.current.has(documentId) ||
         activeRefreshByTabRef.current.has(documentId) ||
+        activeReloadByTabRef.current.has(documentId) ||
         target.editState === 'saving' ||
         target.editState === 'cancellingSave' ||
-        target.editState === 'openingForEdit'
+        target.editState === 'openingForEdit' ||
+        target.editState === 'reloading'
       ) {
         return null;
       }
@@ -2919,19 +3391,78 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return null;
       }
 
+      const owner = ownerTuple(session);
+      const isEditableReload =
+        target.editable ||
+        target.editDocumentId !== null ||
+        target.retainedAuthority !== null ||
+        target.editState === 'conflictDetected' ||
+        target.editState === 'outcomeUnknown' ||
+        target.editState === 'saveFailed' ||
+        target.editState === 'saveConfirmed' ||
+        target.lastSaveOutcome !== 'none';
+      const existingSlotAlreadyReserved =
+        !target.disconnected &&
+        (target.editable ||
+          target.editDocumentId !== null ||
+          target.retainedAuthority !== null ||
+          target.editState === 'outcomeUnknown');
+      if (isEditableReload && !existingSlotAlreadyReserved && isFenceBudgetExhausted()) {
+        updateTab(documentId, (doc) => ({
+          ...doc,
+          editError: `Cannot reopen editable authority while ${MAX_UNRESOLVED_AUTHORITY_FENCES} authority slots are already in use.`,
+        }));
+        return null;
+      }
+
       const reloadGen = bumpTabGen(documentId);
+      const reloadOp: ReloadOperationRecord = {
+        reloadOpId: ++nextReloadOpIdRef.current,
+        tabId: documentId,
+        session: owner,
+        path: target.path,
+        superseded: false,
+      };
+      activeReloadByTabRef.current.set(documentId, reloadOp);
+      const fallbackRestoreState = (doc: ReadOnlyDocumentTab): DocumentEditState =>
+        doc.disconnected
+          ? 'disconnected'
+          : doc.lastSaveOutcome === 'outcomeUnknown'
+            ? 'outcomeUnknown'
+            : !doc.editable
+              ? 'readOnly'
+              : doc.dirty
+                ? 'editableModified'
+                : 'editableClean';
+
+      updateTab(documentId, (doc) => ({
+        ...doc,
+        reloadPending: true,
+        editState: 'reloading',
+        editError: null,
+      }));
+
+      const releaseReloadRecord = () => {
+        const currentRec = activeReloadByTabRef.current.get(documentId);
+        if (currentRec?.reloadOpId === reloadOp.reloadOpId) {
+          activeReloadByTabRef.current.delete(documentId);
+        }
+      };
 
       if (target.savePlan && isSessionLive(target.savePlan.session)) {
         try {
           await filesApi.discardEditorPlan(target.savePlan.session, target.savePlan.plan.id);
         } catch (reason) {
+          releaseReloadRecord();
           const message = applicationError(reason).message;
           updateTab(documentId, (doc) =>
             opGenByTabRef.current.get(documentId) === reloadGen
               ? {
                   ...doc,
+                  reloadPending: false,
                   staleRevision: true,
                   editDocumentId: null,
+                  editState: doc.disconnected ? 'disconnected' : 'conflictDetected',
                   editError: `Could not discard pending save plan (${message}). Check connection or disconnect before reloading.`,
                 }
               : doc,
@@ -2967,13 +3498,20 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             };
           });
         } catch (reason) {
+          releaseReloadRecord();
           const message = applicationError(reason).message;
           updateTab(documentId, (doc) =>
             opGenByTabRef.current.get(documentId) === reloadGen
               ? {
                   ...doc,
+                  reloadPending: false,
                   staleRevision: true,
                   editDocumentId: null,
+                  editState: doc.disconnected
+                    ? 'disconnected'
+                    : authorityToDiscard.ownershipState === 'executionAmbiguous'
+                      ? 'outcomeUnknown'
+                      : 'conflictDetected',
                   retainedAuthority: doc.retainedAuthority
                     ? {
                         ...doc.retainedAuthority,
@@ -2994,37 +3532,26 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       const afterDiscardTab = documentsRef.current.find((doc) => doc.id === documentId);
       if (
         !mountedRef.current ||
+        reloadOp.superseded ||
         !afterDiscardTab ||
         opGenByTabRef.current.get(documentId) !== reloadGen ||
         !isSessionLive(session)
       ) {
+        releaseReloadRecord();
+        if (mountedRef.current && afterDiscardTab && opGenByTabRef.current.get(documentId) === reloadGen) {
+          updateTab(documentId, (doc) => ({
+            ...doc,
+            reloadPending: false,
+            editState: fallbackRestoreState(doc),
+          }));
+        }
         return null;
       }
 
-      const owner = ownerTuple(session);
-      if (
-        target.editable ||
-        target.editDocumentId !== null ||
-        target.retainedAuthority !== null ||
-        target.editState === 'conflictDetected' ||
-        target.editState === 'outcomeUnknown' ||
-        target.editState === 'saveFailed' ||
-        target.editState === 'saveConfirmed' ||
-        target.lastSaveOutcome !== 'none'
-      ) {
-        if (isFenceBudgetExhausted()) {
-          updateTab(documentId, (doc) =>
-            opGenByTabRef.current.get(documentId) === reloadGen
-              ? {
-                  ...doc,
-                  editError: `Cannot reopen editable authority while ${MAX_UNRESOLVED_AUTHORITY_FENCES} unresolved authorities are fenced.`,
-                }
-              : doc,
-          );
-          return null;
-        }
+      if (isEditableReload) {
         try {
           const fresh = await filesApi.openText(owner, target.path);
+          releaseReloadRecord();
           const freshOwner: SessionOwnerTuple = {
             hostId: fresh.hostId,
             hostSessionId: fresh.hostSessionId,
@@ -3033,6 +3560,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           const currentAfterAwait = documentsRef.current.find((doc) => doc.id === documentId);
           if (
             !mountedRef.current ||
+            reloadOp.superseded ||
             !currentAfterAwait ||
             opGenByTabRef.current.get(documentId) !== reloadGen ||
             !isSessionLive(owner) ||
@@ -3071,6 +3599,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               lastSaveOutcome: 'none',
               activeSaveOpId: null,
               refreshPending: false,
+              reloadPending: false,
               editDocumentId: fresh.id,
               retainedAuthority: freshAuthority,
               dirty: false,
@@ -3088,13 +3617,16 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           commitDocuments(nextDocs);
           return updatedTab;
         } catch (reason) {
+          releaseReloadRecord();
           updateTab(documentId, (doc) =>
             opGenByTabRef.current.get(documentId) === reloadGen
               ? {
                   ...doc,
+                  reloadPending: false,
                   savePlan: null,
                   editDocumentId: null,
                   staleRevision: true,
+                  editState: fallbackRestoreState({ ...doc, dirty: doc.draftText !== doc.baselineText }),
                   editError: applicationError(reason).message,
                 }
               : doc,
@@ -3107,9 +3639,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       const requestId = nextRequestId();
       try {
         const freshRo = await filesApi.openReadOnly(owner, requestId, target.path);
+        releaseReloadRecord();
         const currentAfterRo = documentsRef.current.find((doc) => doc.id === documentId);
         if (
           !mountedRef.current ||
+          reloadOp.superseded ||
           !currentAfterRo ||
           opGenByTabRef.current.get(documentId) !== reloadGen ||
           !isSessionLive(owner) ||
@@ -3138,6 +3672,8 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             maxBytes: freshRo.maxBytes,
             modifiedAt: freshRo.modifiedAt,
             permissions: freshRo.permissions,
+            editState: 'readOnly',
+            reloadPending: false,
             lastSaveOutcome: 'none',
             dirty: false,
             bufferGeneration: doc.bufferGeneration + 1,
@@ -3149,10 +3685,13 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         commitDocuments(nextDocs);
         return updatedTab;
       } catch (reason) {
+        releaseReloadRecord();
         updateTab(documentId, (doc) =>
           opGenByTabRef.current.get(documentId) === reloadGen
             ? {
                 ...doc,
+                reloadPending: false,
+                editState: doc.disconnected ? 'disconnected' : 'readOnly',
                 editError: applicationError(reason).message,
               }
             : doc,
@@ -3178,12 +3717,15 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       if (
         !target ||
         target.refreshPending ||
+        target.reloadPending ||
         target.activeSaveOpId !== null ||
         activeSaveAttemptByTabRef.current.has(documentId) ||
         activeRefreshByTabRef.current.has(documentId) ||
+        activeReloadByTabRef.current.has(documentId) ||
         target.editState === 'saving' ||
         target.editState === 'cancellingSave' ||
-        target.editState === 'openingForEdit'
+        target.editState === 'openingForEdit' ||
+        target.editState === 'reloading'
       ) {
         return false;
       }
@@ -3277,6 +3819,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       canCloseTab,
       canPurgeHost,
       getUnsavedWorkSummary,
+      getProtectedWorkSnapshot,
+      getHostProtectedWork,
+      setExternalEditDirty,
+      protectedWorkVersion,
+      setCloseAdmissionFrozen,
       getLifecycleDiagnostics,
       cancelOpen,
       selectDocument,
@@ -3311,6 +3858,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       canCloseTab,
       canPurgeHost,
       getUnsavedWorkSummary,
+      getProtectedWorkSnapshot,
+      getHostProtectedWork,
+      setExternalEditDirty,
+      protectedWorkVersion,
+      setCloseAdmissionFrozen,
       getLifecycleDiagnostics,
       cancelOpen,
       selectDocument,

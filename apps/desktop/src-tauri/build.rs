@@ -61,6 +61,8 @@ fn main() {
             "list_transfers",
             "cancel_transfer",
             "plan_retry_transfer",
+            "set_window_close_guard",
+            "resolve_window_close",
             "get_update_state",
             "check_for_update",
             "download_announced_update",

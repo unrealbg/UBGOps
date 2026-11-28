@@ -176,18 +176,30 @@ describe('EditorLifecycleStateMachine deterministic transitions & invariants (Ta
       // 6. Active save implies no active refresh at the same time
       if (doc.activeSaveOpId !== null) {
         expect(doc.refreshPending).toBe(false);
+        expect(doc.reloadPending).toBe(false);
         expect(doc.editState).toBe('saving');
       }
       if (doc.refreshPending) {
         expect(doc.activeSaveOpId).toBeNull();
+        expect(doc.reloadPending).toBe(false);
         expect(doc.editDocumentId).toBeNull();
+      }
+      if (doc.reloadPending) {
+        expect(doc.editState).toBe('reloading');
+        expect(doc.activeSaveOpId).toBeNull();
+        expect(doc.refreshPending).toBe(false);
+        expect(doc.savePlan).toBeNull();
+      }
+      if (doc.editState === 'reloading') {
+        expect(doc.reloadPending).toBe(true);
       }
     }
 
-    // 7. Bounded active and historical registries
+    // 7. Bounded active and historical registries & strict 64-slot authority ceiling
     const diag = api.getLifecycleDiagnostics();
     expect(diag.settledJobHistorySize).toBeLessThanOrEqual(MAX_SETTLED_JOB_HISTORY);
     expect(diag.unresolvedAuthorityFences).toBeLessThanOrEqual(MAX_UNRESOLVED_AUTHORITY_FENCES);
+    expect(diag.reservedAuthoritySlots).toBeLessThanOrEqual(MAX_UNRESOLVED_AUTHORITY_FENCES);
   }
 
   it('verifies legal and illegal table-driven transitions across deferred barriers', async () => {
