@@ -1,4 +1,4 @@
-use crate::lifecycle::LifecycleCoordinator;
+use crate::lifecycle::{LifecycleCoordinator, WindowCloseGuard};
 use crate::local_access::LocalAccessService;
 use crate::update_install;
 use crate::updates::UpdateService;
@@ -867,4 +867,61 @@ pub async fn plan_retry_transfer(
     let _permit = lifecycle.admit()?;
     app.plan_retry_transfer(host_id, host_session_id, sftp_session_id, job_id)
         .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub fn set_window_close_guard(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    window: tauri::WebviewWindow,
+    guard: State<'_, WindowCloseGuard>,
+    renderer_session_id: String,
+    state_seq: u64,
+    protected_work: bool,
+    unbypassable_active: bool,
+    ready: bool,
+) -> Result<crate::lifecycle::WindowCloseGuardAck, AppError> {
+    let _permit = lifecycle.admit()?;
+    guard.update_guard_state(
+        window.label(),
+        renderer_session_id,
+        state_seq,
+        protected_work,
+        unbypassable_active,
+        ready,
+    )
+}
+
+#[tauri::command]
+pub async fn resolve_window_close(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    window: tauri::WebviewWindow,
+    guard: State<'_, WindowCloseGuard>,
+    request_id: u64,
+    renderer_generation: u64,
+    resolution: crate::lifecycle::WindowCloseResolutionKind,
+    expected_protected_work_revision: u64,
+) -> Result<crate::lifecycle::WindowCloseResolutionResult, AppError> {
+    let _permit = lifecycle.admit()?;
+    let result = guard.resolve_close_request(
+        window.label(),
+        request_id,
+        renderer_generation,
+        resolution,
+        expected_protected_work_revision,
+    )?;
+    if result.status == crate::lifecycle::WindowCloseResolutionStatus::Approved
+        && let Err(error) = window.close()
+    {
+        tracing::error!(?error, "Native main window close request failed");
+        let (active_request_id, close_committed) =
+            guard.rollback_failed_window_close(window.label(), request_id, renderer_generation);
+        return Ok(crate::lifecycle::WindowCloseResolutionResult {
+            status: crate::lifecycle::WindowCloseResolutionStatus::CloseFailed,
+            active_request_id,
+            close_committed,
+            ..result
+        });
+    }
+    Ok(result)
 }

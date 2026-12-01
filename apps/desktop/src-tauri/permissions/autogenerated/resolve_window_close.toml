@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-resolve-window-close"
+description = "Enables the resolve_window_close command without any pre-configured scope."
+commands.allow = ["resolve_window_close"]
+
+[[permission]]
+identifier = "deny-resolve-window-close"
+description = "Denies the resolve_window_close command without any pre-configured scope."
+commands.deny = ["resolve_window_close"]

@@ -8,12 +8,100 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import type { SftpSessionInfo, TextNewline } from '@ubgops/protocol';
+import type {
+  FileOperationPlan,
+  RemoteTextDocument,
+  SftpSessionInfo,
+  TextNewline,
+  TransferJob,
+} from '@ubgops/protocol';
 import { applicationError, filesApi } from '../../api/client';
+import {
+  type AuthorityFenceRecord,
+  type AuthorityOwnershipState,
+  BoundedFifoSet,
+  BoundedSettledJobHistory,
+  type EditorAuthorityHandle,
+  type EditorLifecycleDiagnostics,
+  type ExternalEditRecord,
+  type ExternalOperationPhase,
+  type HostConnectionObservation,
+  type LastSettledSaveRecord,
+  MAX_RETIRED_SESSION_KEYS,
+  MAX_SETTLED_JOB_HISTORY,
+  MAX_TRACKED_RETIRED_HOSTS,
+  MAX_UNRESOLVED_AUTHORITY_FENCES,
+  type PostSaveRefreshRecord,
+  type ProtectedWorkSnapshot,
+  type ReloadOperationRecord,
+  type SaveAttemptOutcome,
+  type SaveAttemptRecord,
+  type SessionOwnerTuple,
+  type SftpChannelStateObservation,
+  type UnresolvedMutationFence,
+  authorityFenceKey,
+  canonicalDisplayPath,
+  isExactTransferJobMatch,
+  isSessionOwnerMatching,
+  isValidObservationRevision,
+  mutationDestinationKey,
+  retiredHostSessionKey,
+  retiredSftpSessionKey,
+  sameSessionOwnerTuple,
+} from './editorLifecycle';
 import { detectRemoteFileLanguage, getLanguageById } from './languageDetection';
+import { MAX_EDITOR_PAYLOAD_BYTES, validateEditableText } from './textCodec';
 
 export const MAX_READONLY_DOCUMENTS = 8;
-export const MAX_READONLY_BYTES = 1_048_576;
+export const MAX_EDITOR_DOCUMENTS = MAX_READONLY_DOCUMENTS;
+export const MAX_READONLY_BYTES = MAX_EDITOR_PAYLOAD_BYTES;
+
+const TRANSFER_POLL_INTERVAL_MS = 350;
+const MAX_CONSECUTIVE_POLL_ERRORS = 5;
+const MAX_MISSING_JOB_POLLS = 3;
+
+export type {
+  AuthorityOwnershipState,
+  EditorAuthorityHandle,
+  EditorLifecycleDiagnostics,
+  HostConnectionObservation,
+  LastSettledSaveRecord,
+  ProtectedWorkSnapshot,
+  SessionOwnerTuple,
+  SftpChannelStateObservation,
+  UnresolvedMutationFence,
+};
+
+export type DocumentEditState =
+  | 'readOnly'
+  | 'openingForEdit'
+  | 'editableClean'
+  | 'editableModified'
+  | 'savePreparation'
+  | 'cancellingSave'
+  | 'saving'
+  | 'saveConfirmed'
+  | 'reloading'
+  | 'conflictDetected'
+  | 'saveFailed'
+  | 'outcomeUnknown'
+  | 'disconnected';
+
+export type SaveOutcomeStatus = 'none' | 'confirmed' | 'failed' | 'conflict' | 'outcomeUnknown';
+
+export interface SavePlanState {
+  readonly session: Pick<SftpSessionInfo, 'hostId' | 'hostSessionId' | 'id'>;
+  readonly plan: FileOperationPlan;
+  readonly snapshotText: string;
+  readonly bufferGeneration: number;
+}
+
+export interface UnsavedWorkSummary {
+  readonly dirtyCount: number;
+  readonly inFlightSaveCount: number;
+  readonly outcomeUnknownCount: number;
+  readonly hostIdsWithUnsavedWork: readonly string[];
+}
 
 export interface ReadOnlyDocumentTab {
   readonly id: string;
@@ -32,6 +120,27 @@ export interface ReadOnlyDocumentTab {
   readonly languageId: string;
   readonly languageLabel: string;
   readonly disconnected: boolean;
+  readonly editable: boolean;
+  readonly editState: DocumentEditState;
+  readonly lastSaveOutcome: SaveOutcomeStatus;
+  readonly activeSaveOpId: number | null;
+  readonly refreshPending: boolean;
+  readonly reloadPending: boolean;
+  readonly editDocumentId: string | null;
+  readonly retainedAuthority: EditorAuthorityHandle | null;
+  readonly baselineText: string;
+  readonly draftText: string;
+  readonly dirty: boolean;
+  readonly bufferGeneration: number;
+  readonly modelRevision: number;
+  readonly savePlan: SavePlanState | null;
+  readonly activeTransferJobId: string | null;
+  readonly editError: string | null;
+  readonly staleRevision: boolean;
+  readonly canUndo: boolean;
+  readonly canRedo: boolean;
+  readonly lastSavedAt: string | null;
+  readonly lastSettledSave: LastSettledSaveRecord | null;
 }
 
 export interface PendingReadOnlyOpen {
@@ -55,7 +164,15 @@ function disposeRetainedModel(documentId: string): void {
 }
 
 interface InternalPendingOpen extends PendingReadOnlyOpen {
-  readonly session: Pick<SftpSessionInfo, 'hostId' | 'hostSessionId' | 'id'>;
+  readonly session: SessionOwnerTuple;
+  cancelled: boolean;
+}
+
+interface InternalPendingEditOpen {
+  readonly requestKey: string;
+  readonly targetTabId: string | null;
+  readonly session: SessionOwnerTuple;
+  readonly path: string;
   cancelled: boolean;
 }
 
@@ -64,22 +181,132 @@ interface RegistryApi {
   readonly pendingOpens: readonly PendingReadOnlyOpen[];
   readonly activeByHost: Readonly<Record<string, string | null>>;
   readonly errorsByHost: Readonly<Record<string, string | null>>;
+  readonly unresolvedMutationFences: readonly UnresolvedMutationFence[];
+  readonly closeAdmissionFrozen: boolean;
+  readonly isCloseAdmissionFrozen: () => boolean;
   readonly openDocument: (
     session: SftpSessionInfo,
     path: string,
   ) => Promise<ReadOnlyDocumentTab | null>;
+  readonly openEditableDocument: (
+    session: SftpSessionInfo,
+    path: string,
+  ) => Promise<ReadOnlyDocumentTab | null>;
+  readonly promoteToEditable: (
+    documentId: string,
+    session: SftpSessionInfo,
+  ) => Promise<ReadOnlyDocumentTab | null>;
+  readonly updateEditableBuffer: (
+    documentId: string,
+    nextLfText: string,
+    undoRedo?: { canUndo: boolean; canRedo: boolean },
+  ) => void;
+  readonly prepareSave: (
+    documentId: string,
+    session: SftpSessionInfo,
+  ) => Promise<FileOperationPlan | null>;
+  readonly cancelSavePreparation: (documentId: string) => Promise<boolean>;
+  readonly executeSave: (
+    documentId: string,
+    session: SftpSessionInfo,
+  ) => Promise<TransferJob | null>;
+  readonly reloadDocument: (
+    documentId: string,
+    session: SftpSessionInfo,
+    options?: { allowDirtyDiscard?: boolean },
+  ) => Promise<ReadOnlyDocumentTab | null>;
+  readonly discardChanges: (documentId: string) => Promise<boolean>;
+  readonly syncTransfers: (jobs: readonly TransferJob[]) => void;
+  readonly reserveExternalEdit: (owner: SessionOwnerTuple, path: string) => string | null;
+  readonly commitExternalEdit: (reservationId: string, externalDocumentId: string) => boolean;
+  readonly releaseExternalEdit: (id: string) => void;
+  readonly abandonExternalEdit: (
+    reservationId: string,
+    document: Pick<RemoteTextDocument, 'id' | 'hostId' | 'hostSessionId' | 'sftpSessionId' | 'path'>,
+  ) => void;
+  readonly abandonExternalAuthority: (
+    document: Pick<RemoteTextDocument, 'id' | 'hostId' | 'hostSessionId' | 'sftpSessionId' | 'path'>,
+  ) => void;
+  readonly registerExternalEdit: (
+    owner: SessionOwnerTuple,
+    path: string,
+    externalDocumentId: string,
+  ) => boolean;
+  readonly unregisterExternalEdit: (externalDocumentId: string) => void;
+  readonly beginExternalOperation: (
+    externalDocumentId: string,
+    kind: 'planning' | 'cancellingPlan' | 'executing' | 'reloading',
+    meta?: { planId?: string | null },
+  ) => { readonly ok: true; readonly saveOpId: number } | { readonly ok: false; readonly reason: string };
+  readonly setExternalApprovalPending: (
+    externalDocumentId: string,
+    planId: string | null,
+  ) => void;
+  readonly bindExternalTransferJob: (
+    externalDocumentId: string,
+    saveOpId: number,
+    job: TransferJob,
+  ) => void;
+  readonly settleExternalSave: (
+    externalDocumentId: string,
+    saveOpId: number,
+    outcome: 'confirmed' | 'failed' | 'cancelled' | 'outcomeUnknown',
+    options?: {
+      jobId?: string | null;
+      expectedDestinationDisplay?: string | null;
+      terminalOutcomeUnknown?: boolean;
+      reason?: string;
+    },
+  ) => void;
+  readonly endExternalOperation: (
+    externalDocumentId: string,
+    expectedPhase?: ExternalOperationPhase,
+  ) => void;
+  readonly replaceExternalAuthority: (
+    oldDocument: Pick<RemoteTextDocument, 'id' | 'hostId' | 'hostSessionId' | 'sftpSessionId' | 'path'>,
+    newDocument: Pick<RemoteTextDocument, 'id' | 'hostId' | 'hostSessionId' | 'sftpSessionId' | 'path'>,
+    options?: { oldAlreadyDiscarded?: boolean },
+  ) => boolean;
+  readonly retireExternalEdit: (
+    document: Pick<RemoteTextDocument, 'id' | 'hostId' | 'hostSessionId' | 'sftpSessionId' | 'path'>,
+    options?: { alreadyDiscarded?: boolean },
+  ) => void;
+  readonly hasUnresolvedMutationFence: (owner: SessionOwnerTuple, path: string) => boolean;
+  readonly hasActiveEditAuthority: (owner: SessionOwnerTuple, path: string) => boolean;
+  readonly canCloseTab: (documentId: string) => { allowed: boolean; reason: string | null };
+  readonly canPurgeHost: (hostId: string) => { allowed: boolean; reason: string | null };
+  readonly getUnsavedWorkSummary: () => UnsavedWorkSummary;
+  readonly getProtectedWorkSnapshot: () => ProtectedWorkSnapshot;
+  readonly getHostProtectedWork: (hostId: string) => {
+    readonly allowedImmediate: boolean;
+    readonly blockingReason: string | null;
+    readonly requiresConfirmation: boolean;
+    readonly dirtyCount: number;
+    readonly outcomeUnknownCount: number;
+    readonly externalDirtyCount: number;
+  };
+  readonly setExternalEditDirty: (externalDocumentId: string, dirty: boolean) => void;
+  readonly protectedWorkVersion: number;
+  readonly setCloseAdmissionFrozen: (frozen: boolean) => void;
+  readonly getLifecycleDiagnostics: () => EditorLifecycleDiagnostics;
   readonly cancelOpen: (hostId: string, requestId: string) => Promise<void>;
   readonly selectDocument: (hostId: string, documentId: string) => void;
   readonly setDocumentLanguage: (documentId: string, languageId: string) => void;
-  readonly closeDocument: (documentId: string) => void;
-  readonly closeHostDocuments: (hostId: string) => void;
+  readonly closeDocument: (documentId: string, options?: { confirmDiscard?: boolean }) => boolean;
+  readonly closeHostDocuments: (hostId: string, options?: { confirmDiscard?: boolean }) => boolean;
   readonly clearHostError: (hostId: string) => void;
-  readonly syncHostConnection: (
-    hostId: string,
-    connected: boolean,
-    hostSessionId: string | null,
-    sftpSessionId: string | null,
-  ) => void;
+  readonly syncHostConnection: {
+    (observation: HostConnectionObservation): void;
+    (
+      hostId: string,
+      connected: boolean,
+      hostSessionId: string | null,
+      sftpSessionId: string | null,
+      sessionEpoch?: number,
+    ): void;
+  };
+  readonly registerHost: (hostId: string) => void;
+  readonly syncRegisteredHosts: (hostIds: readonly string[]) => void;
   readonly purgeHost: (hostId: string) => void;
 }
 
@@ -90,6 +317,30 @@ function nextRequestId(): string {
     return globalThis.crypto.randomUUID();
   }
   return `ro-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function sanitizeDisplayText(value: string): string {
+  return [...value]
+    .map((character) => {
+      const code = character.codePointAt(0)!;
+      return code < 32 ||
+        code === 127 ||
+        code === 0x061c ||
+        code === 0x200e ||
+        code === 0x200f ||
+        (code >= 0x202a && code <= 0x202e) ||
+        (code >= 0x2066 && code <= 0x2069)
+        ? `\\u{${code.toString(16).toUpperCase().padStart(4, '0')}}`
+        : character;
+    })
+    .join('');
+}
+
+function displayNameFromPath(path: string): string {
+  const trimmed = path.trimEnd();
+  const slash = trimmed.lastIndexOf('/');
+  const base = slash >= 0 && slash < trimmed.length - 1 ? trimmed.slice(slash + 1) : path;
+  return sanitizeDisplayText(base);
 }
 
 function sameSessionTuple(
@@ -103,34 +354,642 @@ function sameSessionTuple(
   );
 }
 
+function ownerTuple(session: SessionOwnerTuple): SessionOwnerTuple {
+  return {
+    hostId: session.hostId,
+    hostSessionId: session.hostSessionId,
+    id: session.id,
+  };
+}
+
+function tabSession(
+  tab: Pick<ReadOnlyDocumentTab, 'hostId' | 'hostSessionId' | 'sftpSessionId'>,
+): SessionOwnerTuple {
+  return {
+    hostId: tab.hostId,
+    hostSessionId: tab.hostSessionId,
+    id: tab.sftpSessionId,
+  };
+}
+
+function unbypassableCloseReason(doc: ReadOnlyDocumentTab): string | null {
+  if (doc.editState === 'openingForEdit') {
+    return 'Wait for the file to finish opening for edit before closing this tab.';
+  }
+  if (doc.editState === 'savePreparation') {
+    return 'Cancel save preparation or complete saving before closing this tab.';
+  }
+  if (doc.editState === 'cancellingSave') {
+    return 'Wait for save cancellation to settle before closing this tab.';
+  }
+  if (doc.editState === 'saving' || doc.activeSaveOpId !== null) {
+    return 'A remote save transfer is currently in progress. Wait for it to settle before closing.';
+  }
+  if (doc.refreshPending) {
+    return 'Wait for post-save authority refresh to complete before closing this tab.';
+  }
+  if (doc.reloadPending || doc.editState === 'reloading') {
+    return 'Wait for remote file reload to complete before closing this tab.';
+  }
+  return null;
+}
+
+function closureGuardReason(doc: ReadOnlyDocumentTab): string | null {
+  const activeAsync = unbypassableCloseReason(doc);
+  if (activeAsync) return activeAsync;
+  if (doc.editState === 'outcomeUnknown' || doc.lastSaveOutcome === 'outcomeUnknown') {
+    return 'The outcome of the last remote save could not be confirmed. Reload or explicitly confirm discarding before closing this tab.';
+  }
+  if (doc.dirty) {
+    return 'This document has unsaved changes. Save, discard changes, or explicitly confirm discarding before closing this tab.';
+  }
+  return null;
+}
+
+function isWriteAuthorityActiveOnTab(doc: ReadOnlyDocumentTab): boolean {
+  if (doc.retainedAuthority !== null && !doc.disconnected) {
+    return true;
+  }
+  return (
+    !doc.disconnected &&
+    (doc.editDocumentId !== null ||
+      doc.editable ||
+      doc.refreshPending ||
+      doc.reloadPending ||
+      doc.activeSaveOpId !== null ||
+      doc.editState === 'openingForEdit' ||
+      doc.editState === 'savePreparation' ||
+      doc.editState === 'cancellingSave' ||
+      doc.editState === 'saving' ||
+      doc.editState === 'reloading' ||
+      doc.editState === 'outcomeUnknown')
+  );
+}
+
+function effectiveTabAuthority(doc: ReadOnlyDocumentTab): EditorAuthorityHandle | null {
+  if (doc.retainedAuthority) {
+    return doc.retainedAuthority;
+  }
+  if (doc.editDocumentId) {
+    return {
+      documentId: doc.editDocumentId,
+      session: tabSession(doc),
+      path: doc.path,
+      authorityGeneration: -1,
+      usable: true,
+      ownershipState: 'active',
+    };
+  }
+  return null;
+}
+
+function classifyExecuteRejection(error: unknown): {
+  outcome: Exclude<SaveAttemptOutcome, 'pending' | 'confirmed'>;
+  nextState: 'conflictDetected' | 'saveFailed' | 'outcomeUnknown';
+  lastSaveOutcome: 'conflict' | 'failed' | 'outcomeUnknown';
+  ownershipState: 'staleCleanupRequired' | 'executionAmbiguous';
+  message: string;
+} {
+  const err = applicationError(error);
+  if (err.code === 'conflict') {
+    return {
+      outcome: 'conflict',
+      nextState: 'conflictDetected',
+      lastSaveOutcome: 'conflict',
+      ownershipState: 'staleCleanupRequired',
+      message: err.message,
+    };
+  }
+  if (
+    err.code === 'policy' ||
+    err.code === 'filePolicy' ||
+    err.code === 'sftpUnavailable' ||
+    err.code === 'cancelled'
+  ) {
+    return {
+      outcome: 'failed',
+      nextState: 'saveFailed',
+      lastSaveOutcome: 'failed',
+      ownershipState: 'staleCleanupRequired',
+      message: err.message,
+    };
+  }
+  return {
+    outcome: 'outcomeUnknown',
+    nextState: 'outcomeUnknown',
+    lastSaveOutcome: 'outcomeUnknown',
+    ownershipState: 'executionAmbiguous',
+    message:
+      err.code === 'outcomeUnknown'
+        ? err.message
+        : `Save execution could not confirm remote settlement (${err.message}). Verify the remote file before saving again.`,
+  };
+}
+
+function bestEffortDiscardPlan(session: SessionOwnerTuple, planId: string): void {
+  void filesApi.discardEditorPlan(session, planId).catch(() => undefined);
+}
+
 export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const [documents, setDocuments] = useState<ReadOnlyDocumentTab[]>([]);
   const [pendingOpens, setPendingOpens] = useState<PendingReadOnlyOpen[]>([]);
   const [activeByHost, setActiveByHost] = useState<Record<string, string | null>>({});
   const [errorsByHost, setErrorsByHost] = useState<Record<string, string | null>>({});
+  const [unresolvedMutationFences, setUnresolvedMutationFences] = useState<
+    UnresolvedMutationFence[]
+  >([]);
+  const [closeAdmissionFrozen, setCloseAdmissionFrozenState] = useState(false);
+  const [protectedWorkVersion, setProtectedWorkVersion] = useState(0);
+  const [activeExternalTransferCount, setActiveExternalTransferCount] = useState(0);
 
   const documentsRef = useRef<ReadOnlyDocumentTab[]>([]);
   const pendingRef = useRef<Map<string, InternalPendingOpen>>(new Map());
-  const sessionByHostRef = useRef<
-    Map<string, { connected: boolean; hostSessionId: string | null; sftpSessionId: string | null }>
+  const pendingEditOpenRef = useRef<Map<string, InternalPendingEditOpen>>(new Map());
+  const activeSaveAttemptByTabRef = useRef<Map<string, SaveAttemptRecord>>(new Map());
+  const activeRefreshByTabRef = useRef<Map<string, PostSaveRefreshRecord>>(new Map());
+  const activeReloadByTabRef = useRef<Map<string, ReloadOperationRecord>>(new Map());
+  const settledJobHistoryRef = useRef<BoundedSettledJobHistory>(
+    new BoundedSettledJobHistory(MAX_SETTLED_JOB_HISTORY),
+  );
+  const unreleasedAuthoritiesRef = useRef<Map<string, AuthorityFenceRecord>>(new Map());
+  const unresolvedMutationFencesRef = useRef<Map<string, UnresolvedMutationFence>>(new Map());
+  const peakUnresolvedFencesRef = useRef<number>(0);
+
+  const opGenByTabRef = useRef<Map<string, number>>(new Map());
+  const nextAuthorityGenRef = useRef<number>(0);
+  const nextSaveOpIdRef = useRef<number>(0);
+  const nextRefreshOpIdRef = useRef<number>(0);
+  const nextReloadOpIdRef = useRef<number>(0);
+  const pollSeqRef = useRef<number>(0);
+  const lastAppliedPollSeqRef = useRef<number>(0);
+
+  const externalReservationsRef = useRef<
+    Map<string, { hostId: string; hostSessionId: string; sftpSessionId: string; path: string }>
   >(new Map());
+  const externalEditsRef = useRef<Map<string, ExternalEditRecord>>(new Map());
+  const externalDirtyIdsRef = useRef<Set<string>>(new Set());
+  const sessionByHostRef = useRef<
+    Map<
+      string,
+      {
+        connected: boolean;
+        hostSessionId: string | null;
+        sftpSessionId: string | null;
+        sftpChannelState: SftpChannelStateObservation;
+        lastRevision: number;
+      }
+    >
+  >(new Map());
+  const purgedHostWatermarksRef = useRef<Map<string, number>>(new Map());
+  const evictedPurgeRevisionFloorRef = useRef<number>(0);
+  const globalHighestObservedRevisionRef = useRef<number>(0);
+  const registeredHostIdsRef = useRef<Set<string> | null>(null);
+  const explicitlyAdmittedHostsRef = useRef<Set<string>>(new Set());
+  const retiredSessionKeysRef = useRef<BoundedFifoSet<string>>(
+    new BoundedFifoSet(MAX_RETIRED_SESSION_KEYS),
+  );
+  const closeAdmissionFrozenRef = useRef<boolean>(false);
   const mountedRef = useRef(true);
+
+  const syncExternalTransferCount = useCallback(() => {
+    if (!mountedRef.current) return;
+    let count = 0;
+    for (const ext of externalEditsRef.current.values()) {
+      if (ext.phase === 'transferring' && ext.activeJobId) {
+        count += 1;
+      }
+    }
+    setActiveExternalTransferCount(count);
+  }, []);
+
+  const recordPurgedHostWatermark = useCallback((hostId: string, watermark: number) => {
+    const map = purgedHostWatermarksRef.current;
+    const prev = map.get(hostId);
+    if (prev !== undefined) {
+      map.delete(hostId);
+      map.set(hostId, Math.max(prev, watermark));
+      return;
+    }
+    while (map.size >= MAX_TRACKED_RETIRED_HOSTS) {
+      const oldest = map.entries().next().value as [string, number] | undefined;
+      if (!oldest) break;
+      map.delete(oldest[0]);
+      evictedPurgeRevisionFloorRef.current = Math.max(
+        evictedPurgeRevisionFloorRef.current,
+        oldest[1],
+      );
+    }
+    map.set(hostId, watermark);
+  }, []);
+
+  const allocateAuthority = useCallback(
+    (
+      documentId: string,
+      session: SessionOwnerTuple,
+      path: string,
+    ): EditorAuthorityHandle => {
+      nextAuthorityGenRef.current += 1;
+      return {
+        documentId,
+        session: ownerTuple(session),
+        path,
+        authorityGeneration: nextAuthorityGenRef.current,
+        usable: true,
+        ownershipState: 'active',
+      };
+    },
+    [],
+  );
+
+  const bumpTabGen = useCallback((tabId: string): number => {
+    const next = (opGenByTabRef.current.get(tabId) ?? 0) + 1;
+    opGenByTabRef.current.set(tabId, next);
+    return next;
+  }, []);
+
+  const commitDocuments = useCallback((nextDocs: ReadOnlyDocumentTab[]) => {
+    documentsRef.current = nextDocs;
+    if (mountedRef.current) {
+      setDocuments(nextDocs);
+    }
+  }, []);
+
+  const updateTab = useCallback(
+    (documentId: string, updater: (doc: ReadOnlyDocumentTab) => ReadOnlyDocumentTab) => {
+      let changed = false;
+      const nextDocs = documentsRef.current.map((doc) => {
+        if (doc.id !== documentId) return doc;
+        const updated = updater(doc);
+        if (updated !== doc) changed = true;
+        return updated;
+      });
+      if (changed) {
+        commitDocuments(nextDocs);
+      }
+      return changed;
+    },
+    [commitDocuments],
+  );
+
+  const retireHostSessionKeys = useCallback(
+    (hostId: string, hostSessionId: string | null, sftpSessionId: string | null) => {
+      if (hostSessionId) {
+        retiredSessionKeysRef.current.add(retiredHostSessionKey(hostId, hostSessionId));
+      }
+      if (hostSessionId && sftpSessionId) {
+        retiredSessionKeysRef.current.add(
+          retiredSftpSessionKey(hostId, hostSessionId, sftpSessionId),
+        );
+      }
+    },
+    [],
+  );
+
+  const isSessionLive = useCallback((session: SessionOwnerTuple): boolean => {
+    if (
+      purgedHostWatermarksRef.current.has(session.hostId) ||
+      (registeredHostIdsRef.current !== null && !registeredHostIdsRef.current.has(session.hostId)) ||
+      retiredSessionKeysRef.current.has(retiredHostSessionKey(session.hostId, session.hostSessionId)) ||
+      retiredSessionKeysRef.current.has(
+        retiredSftpSessionKey(session.hostId, session.hostSessionId, session.id),
+      )
+    ) {
+      return false;
+    }
+    const tracked = sessionByHostRef.current.get(session.hostId);
+    if (!tracked) return true;
+    return (
+      tracked.connected &&
+      tracked.hostSessionId === session.hostSessionId &&
+      tracked.sftpSessionId === session.id
+    );
+  }, []);
+
+  const syncMutationFenceState = useCallback(() => {
+    if (!mountedRef.current) return;
+    setUnresolvedMutationFences(Array.from(unresolvedMutationFencesRef.current.values()));
+    setProtectedWorkVersion((version) => version + 1);
+  }, []);
+
+  const updatePeakUnresolvedFences = useCallback(() => {
+    const combined = new Set<string>();
+    for (const rec of unreleasedAuthoritiesRef.current.values()) {
+      combined.add(
+        mutationDestinationKey(
+          rec.authority.session.hostId,
+          rec.authority.session.hostSessionId,
+          rec.authority.session.id,
+          rec.authority.path,
+        ),
+      );
+    }
+    for (const key of unresolvedMutationFencesRef.current.keys()) {
+      combined.add(key);
+    }
+    if (combined.size > peakUnresolvedFencesRef.current) {
+      peakUnresolvedFencesRef.current = combined.size;
+    }
+  }, []);
+
+  const getReservedAuthoritySlots = useCallback((): number => {
+    const liveFenceDestKeys = new Set<string>();
+    let liveAuthorityCount = 0;
+    for (const rec of unreleasedAuthoritiesRef.current.values()) {
+      if (isSessionLive(rec.authority.session)) {
+        liveAuthorityCount += 1;
+        liveFenceDestKeys.add(
+          mutationDestinationKey(
+            rec.authority.session.hostId,
+            rec.authority.session.hostSessionId,
+            rec.authority.session.id,
+            rec.authority.path,
+          ),
+        );
+      }
+    }
+    let liveMutationCount = 0;
+    for (const [key, fence] of unresolvedMutationFencesRef.current.entries()) {
+      if (
+        isSessionLive({
+          hostId: fence.hostId,
+          hostSessionId: fence.hostSessionId,
+          id: fence.sftpSessionId,
+        }) &&
+        !liveFenceDestKeys.has(key)
+      ) {
+        liveMutationCount += 1;
+        liveFenceDestKeys.add(key);
+      }
+    }
+    let tabSlots = 0;
+    for (const doc of documentsRef.current) {
+      if (doc.disconnected) continue;
+      const destKey = mutationDestinationKey(doc.hostId, doc.hostSessionId, doc.sftpSessionId, doc.path);
+      const auth = effectiveTabAuthority(doc);
+      const holdsListedFence =
+        liveFenceDestKeys.has(destKey) ||
+        (auth !== null && unreleasedAuthoritiesRef.current.has(authorityFenceKey(auth)));
+      if (
+        !holdsListedFence &&
+        (doc.editable ||
+          doc.editDocumentId !== null ||
+          doc.retainedAuthority !== null ||
+          doc.activeSaveOpId !== null ||
+          doc.refreshPending ||
+          doc.reloadPending ||
+          doc.editState === 'openingForEdit' ||
+          doc.editState === 'savePreparation' ||
+          doc.editState === 'cancellingSave' ||
+          doc.editState === 'saving' ||
+          doc.editState === 'reloading' ||
+          doc.editState === 'outcomeUnknown')
+      ) {
+        tabSlots += 1;
+      }
+    }
+    let newPendingOpens = 0;
+    for (const item of pendingEditOpenRef.current.values()) {
+      if (!item.cancelled && item.targetTabId === null && isSessionLive(item.session)) {
+        newPendingOpens += 1;
+      }
+    }
+    let externalSlots = 0;
+    for (const ext of externalEditsRef.current.values()) {
+      if (ext.disconnected) continue;
+      const extSession: SessionOwnerTuple = {
+        hostId: ext.hostId,
+        hostSessionId: ext.hostSessionId,
+        id: ext.sftpSessionId,
+      };
+      if (!isSessionLive(extSession)) continue;
+      const destKey = mutationDestinationKey(ext.hostId, ext.hostSessionId, ext.sftpSessionId, ext.path);
+      if (!liveFenceDestKeys.has(destKey)) {
+        externalSlots += 1;
+        liveFenceDestKeys.add(destKey);
+      }
+    }
+    let externalReservationSlots = 0;
+    for (const res of externalReservationsRef.current.values()) {
+      const resSession: SessionOwnerTuple = {
+        hostId: res.hostId,
+        hostSessionId: res.hostSessionId,
+        id: res.sftpSessionId,
+      };
+      if (!isSessionLive(resSession)) continue;
+      const destKey = mutationDestinationKey(res.hostId, res.hostSessionId, res.sftpSessionId, res.path);
+      if (!liveFenceDestKeys.has(destKey)) {
+        externalReservationSlots += 1;
+        liveFenceDestKeys.add(destKey);
+      }
+    }
+    return (
+      liveAuthorityCount +
+      liveMutationCount +
+      tabSlots +
+      newPendingOpens +
+      externalSlots +
+      externalReservationSlots
+    );
+  }, [isSessionLive]);
+
+  const isFenceBudgetExhausted = useCallback((): boolean => {
+    return getReservedAuthoritySlots() >= MAX_UNRESOLVED_AUTHORITY_FENCES;
+  }, [getReservedAuthoritySlots]);
+
+  const recordAuthorityFence = useCallback(
+    (authority: EditorAuthorityHandle, cleanupInFlight: boolean): string => {
+      const key = authorityFenceKey(authority);
+      unreleasedAuthoritiesRef.current.set(key, {
+        key,
+        authority,
+        createdAtMs: Date.now(),
+        cleanupInFlight,
+      });
+      updatePeakUnresolvedFences();
+      return key;
+    },
+    [updatePeakUnresolvedFences],
+  );
+
+  const recordUnresolvedMutationFence = useCallback(
+    (
+      session: SessionOwnerTuple,
+      path: string,
+      saveOpId: number,
+      jobId: string | null,
+      reason: string,
+      options?: {
+        expectedDestinationDisplay?: string | null;
+        terminalOutcomeUnknown?: boolean;
+      },
+    ) => {
+      const key = mutationDestinationKey(session.hostId, session.hostSessionId, session.id, path);
+      unresolvedMutationFencesRef.current.set(key, {
+        key,
+        hostId: session.hostId,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        path,
+        saveOpId,
+        jobId,
+        expectedDestinationDisplay:
+          options?.expectedDestinationDisplay ??
+          (jobId ? canonicalDisplayPath(path) : null),
+        terminalOutcomeUnknown: options?.terminalOutcomeUnknown ?? false,
+        reason,
+        createdAtMs: Date.now(),
+      });
+      updatePeakUnresolvedFences();
+      syncMutationFenceState();
+    },
+    [syncMutationFenceState, updatePeakUnresolvedFences],
+  );
+
+  const removeFenceIfExactGeneration = useCallback((key: string, authorityGeneration: number) => {
+    const existing = unreleasedAuthoritiesRef.current.get(key);
+    if (existing && existing.authority.authorityGeneration === authorityGeneration) {
+      unreleasedAuthoritiesRef.current.delete(key);
+    }
+  }, []);
+
+  const fenceOrDiscardAbandonedAuthority = useCallback(
+    (
+      session: SessionOwnerTuple,
+      documentId: string,
+      path: string,
+      ownershipState: 'staleCleanupRequired' | 'executionAmbiguous',
+      existing?: EditorAuthorityHandle | null,
+    ) => {
+      const ownedSession = ownerTuple(session);
+      if (!isSessionLive(ownedSession)) {
+        if (ownershipState !== 'executionAmbiguous') {
+          void filesApi.discardTextDocument(ownedSession, documentId).catch(() => undefined);
+        }
+        return;
+      }
+      const handle: EditorAuthorityHandle =
+        existing && existing.authorityGeneration > 0
+          ? { ...existing, session: ownedSession, usable: false, ownershipState }
+          : {
+              ...allocateAuthority(documentId, ownedSession, path),
+              usable: false,
+              ownershipState,
+            };
+
+      if (ownershipState === 'executionAmbiguous') {
+        recordAuthorityFence(handle, false);
+        if (mountedRef.current) {
+          setProtectedWorkVersion((version) => version + 1);
+        }
+        return;
+      }
+
+      const key = recordAuthorityFence(handle, true);
+      if (mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+      void filesApi
+        .discardTextDocument(handle.session, handle.documentId)
+        .then(() => {
+          removeFenceIfExactGeneration(key, handle.authorityGeneration);
+          if (mountedRef.current) {
+            setProtectedWorkVersion((version) => version + 1);
+          }
+        })
+        .catch(() => {
+          const current = unreleasedAuthoritiesRef.current.get(key);
+          if (current && current.authority.authorityGeneration === handle.authorityGeneration) {
+            current.cleanupInFlight = false;
+            if (mountedRef.current) {
+              setProtectedWorkVersion((version) => version + 1);
+            }
+          }
+        });
+    },
+    [allocateAuthority, isSessionLive, recordAuthorityFence, removeFenceIfExactGeneration],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     const pendingMap = pendingRef.current;
+    const pendingEditMap = pendingEditOpenRef.current;
+    const activeSaveMap = activeSaveAttemptByTabRef.current;
+    const activeRefreshMap = activeRefreshByTabRef.current;
+    const activeReloadMap = activeReloadByTabRef.current;
+    const settledHistory = settledJobHistoryRef.current;
+    const opGenMap = opGenByTabRef.current;
+    const unreleasedMap = unreleasedAuthoritiesRef.current;
+    const mutationFencesMap = unresolvedMutationFencesRef.current;
+    const externalReservationsMap = externalReservationsRef.current;
+    const externalMap = externalEditsRef.current;
+    const externalDirtyMap = externalDirtyIdsRef.current;
+    const purgedMap = purgedHostWatermarksRef.current;
+    const registeredSet = registeredHostIdsRef.current;
+    const admittedSet = explicitlyAdmittedHostsRef.current;
+    const retiredSet = retiredSessionKeysRef.current;
     return () => {
       mountedRef.current = false;
+      closeAdmissionFrozenRef.current = false;
       for (const item of pendingMap.values()) {
         item.cancelled = true;
       }
       pendingMap.clear();
+      for (const item of pendingEditMap.values()) {
+        item.cancelled = true;
+      }
+      pendingEditMap.clear();
+      for (const refresh of activeRefreshMap.values()) {
+        refresh.superseded = true;
+      }
+      activeRefreshMap.clear();
+      for (const reload of activeReloadMap.values()) {
+        reload.superseded = true;
+      }
+      activeReloadMap.clear();
+      activeSaveMap.clear();
       for (const doc of documentsRef.current) {
+        if (doc.savePlan && doc.editState !== 'outcomeUnknown') {
+          bestEffortDiscardPlan(doc.savePlan.session, doc.savePlan.plan.id);
+        }
+        const authority = effectiveTabAuthority(doc);
+        if (authority && authority.ownershipState !== 'executionAmbiguous') {
+          void filesApi
+            .discardTextDocument(authority.session, authority.documentId)
+            .catch(() => undefined);
+        }
         disposeRetainedModel(doc.id);
       }
+      settledHistory.clear();
+      opGenMap.clear();
+      unreleasedMap.clear();
+      mutationFencesMap.clear();
+      externalReservationsMap.clear();
+      externalMap.clear();
+      externalDirtyMap.clear();
+      purgedMap.clear();
+      registeredSet?.clear();
+      admittedSet.clear();
+      retiredSet.clear();
       documentsRef.current = [];
     };
   }, []);
+
+  // Warn before accidental browser/webview unload when dirty or unresolved work exists.
+  const hasProtectedWork = useMemo(
+    () => documents.some((doc) => closureGuardReason(doc) !== null),
+    [documents],
+  );
+  useEffect(() => {
+    if (!hasProtectedWork) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [hasProtectedWork]);
 
   const syncPendingState = useCallback(() => {
     if (!mountedRef.current) return;
@@ -148,55 +1007,1285 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const clearHostError = useCallback((hostId: string) => {
-    setErrorsByHost((current) =>
-      current[hostId] ? { ...current, [hostId]: null } : current,
-    );
+    setErrorsByHost((current) => (current[hostId] ? { ...current, [hostId]: null } : current));
   }, []);
+
+  const hasActiveEditAuthority = useCallback(
+    (owner: SessionOwnerTuple, path: string): boolean => {
+      const targetTuple = {
+        hostId: owner.hostId,
+        hostSessionId: owner.hostSessionId,
+        sftpSessionId: owner.id,
+      };
+      for (const res of externalReservationsRef.current.values()) {
+        if (sameSessionTuple(res, targetTuple) && res.path === path) {
+          return true;
+        }
+      }
+      for (const ext of externalEditsRef.current.values()) {
+        if (sameSessionTuple(ext, targetTuple) && ext.path === path) {
+          return true;
+        }
+      }
+      for (const item of pendingEditOpenRef.current.values()) {
+        if (
+          !item.cancelled &&
+          sameSessionTuple(
+            {
+              hostId: item.session.hostId,
+              hostSessionId: item.session.hostSessionId,
+              sftpSessionId: item.session.id,
+            },
+            targetTuple,
+          ) &&
+          item.path === path
+        ) {
+          return true;
+        }
+      }
+      for (const attempt of activeSaveAttemptByTabRef.current.values()) {
+        if (
+          isSessionLive(attempt.session) &&
+          sameSessionTuple(
+            {
+              hostId: attempt.session.hostId,
+              hostSessionId: attempt.session.hostSessionId,
+              sftpSessionId: attempt.session.id,
+            },
+            targetTuple,
+          ) &&
+          attempt.path === path
+        ) {
+          return true;
+        }
+      }
+      for (const refresh of activeRefreshByTabRef.current.values()) {
+        if (
+          !refresh.superseded &&
+          isSessionLive(refresh.session) &&
+          sameSessionTuple(
+            {
+              hostId: refresh.session.hostId,
+              hostSessionId: refresh.session.hostSessionId,
+              sftpSessionId: refresh.session.id,
+            },
+            targetTuple,
+          ) &&
+          refresh.path === path
+        ) {
+          return true;
+        }
+      }
+      for (const reload of activeReloadByTabRef.current.values()) {
+        if (
+          !reload.superseded &&
+          isSessionLive(reload.session) &&
+          sameSessionTuple(
+            {
+              hostId: reload.session.hostId,
+              hostSessionId: reload.session.hostSessionId,
+              sftpSessionId: reload.session.id,
+            },
+            targetTuple,
+          ) &&
+          reload.path === path
+        ) {
+          return true;
+        }
+      }
+      for (const rec of unreleasedAuthoritiesRef.current.values()) {
+        if (
+          isSessionLive(rec.authority.session) &&
+          sameSessionTuple(
+            {
+              hostId: rec.authority.session.hostId,
+              hostSessionId: rec.authority.session.hostSessionId,
+              sftpSessionId: rec.authority.session.id,
+            },
+            targetTuple,
+          ) &&
+          rec.authority.path === path
+        ) {
+          return true;
+        }
+      }
+      for (const fence of unresolvedMutationFencesRef.current.values()) {
+        if (
+          isSessionLive({
+            hostId: fence.hostId,
+            hostSessionId: fence.hostSessionId,
+            id: fence.sftpSessionId,
+          }) &&
+          sameSessionTuple(fence, targetTuple) &&
+          fence.path === path
+        ) {
+          return true;
+        }
+      }
+      return documentsRef.current.some(
+        (doc) =>
+          isWriteAuthorityActiveOnTab(doc) &&
+          sameSessionTuple(doc, targetTuple) &&
+          doc.path === path,
+      );
+    },
+    [isSessionLive],
+  );
+
+  const makeExternalRecord = (
+    owner: SessionOwnerTuple,
+    path: string,
+    externalDocumentId: string,
+  ): ExternalEditRecord => ({
+    id: externalDocumentId,
+    hostId: owner.hostId,
+    hostSessionId: owner.hostSessionId,
+    sftpSessionId: owner.id,
+    path,
+    dirty: false,
+    disconnected: false,
+    phase: 'idle',
+    activeSaveOpId: null,
+    activePlanId: null,
+    activeJobId: null,
+    expectedDestinationDisplay: null,
+    consecutivePollErrors: 0,
+    missingJobPolls: 0,
+    lastPollSeq: pollSeqRef.current,
+    outcomeUnknown: false,
+  });
+
+  const hasUnresolvedMutationFence = useCallback(
+    (owner: SessionOwnerTuple, path: string): boolean => {
+      if (!isSessionLive(owner)) return false;
+      const key = mutationDestinationKey(owner.hostId, owner.hostSessionId, owner.id, path);
+      return unresolvedMutationFencesRef.current.has(key);
+    },
+    [isSessionLive],
+  );
+
+  const commitExternalEdit = useCallback(
+    (reservationId: string, externalDocumentId: string): boolean => {
+      const reserved = externalReservationsRef.current.get(reservationId);
+      if (!reserved) return false;
+      externalReservationsRef.current.delete(reservationId);
+
+      const owner: SessionOwnerTuple = {
+        hostId: reserved.hostId,
+        hostSessionId: reserved.hostSessionId,
+        id: reserved.sftpSessionId,
+      };
+      if (
+        closeAdmissionFrozenRef.current ||
+        !isSessionLive(owner) ||
+        hasActiveEditAuthority(owner, reserved.path) ||
+        isFenceBudgetExhausted()
+      ) {
+        if (mountedRef.current) {
+          setProtectedWorkVersion((version) => version + 1);
+        }
+        return false;
+      }
+      externalEditsRef.current.set(
+        externalDocumentId,
+        makeExternalRecord(owner, reserved.path, externalDocumentId),
+      );
+      if (mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+      return true;
+    },
+    [hasActiveEditAuthority, isFenceBudgetExhausted, isSessionLive],
+  );
+
+  const reserveExternalEdit = useCallback(
+    (owner: SessionOwnerTuple, path: string): string | null => {
+      if (
+        closeAdmissionFrozenRef.current ||
+        !isSessionLive(owner) ||
+        hasActiveEditAuthority(owner, path) ||
+        isFenceBudgetExhausted()
+      ) {
+        return null;
+      }
+      const reservationId = nextRequestId();
+      externalReservationsRef.current.set(reservationId, {
+        hostId: owner.hostId,
+        hostSessionId: owner.hostSessionId,
+        sftpSessionId: owner.id,
+        path,
+      });
+      if (mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+      return reservationId;
+    },
+    [hasActiveEditAuthority, isFenceBudgetExhausted, isSessionLive],
+  );
+
+  const releaseExternalEdit = useCallback((id: string) => {
+    const removedReservation = externalReservationsRef.current.delete(id);
+    const prevExt = externalEditsRef.current.get(id);
+    externalEditsRef.current.delete(id);
+    const removedDirty = externalDirtyIdsRef.current.delete(id);
+    if (prevExt?.phase === 'transferring') {
+      syncExternalTransferCount();
+    }
+    if ((removedReservation || prevExt || removedDirty) && mountedRef.current) {
+      setProtectedWorkVersion((version) => version + 1);
+    }
+  }, [syncExternalTransferCount]);
+
+  const abandonExternalEdit = useCallback(
+    (
+      reservationId: string,
+      document: Pick<RemoteTextDocument, 'id' | 'hostId' | 'hostSessionId' | 'sftpSessionId' | 'path'>,
+    ) => {
+      // Fence BEFORE releasing reservationId so capacity budget never dips momentarily to 0 (DEF-07).
+      fenceOrDiscardAbandonedAuthority(
+        {
+          hostId: document.hostId,
+          hostSessionId: document.hostSessionId,
+          id: document.sftpSessionId,
+        },
+        document.id,
+        document.path,
+        'staleCleanupRequired',
+      );
+      externalReservationsRef.current.delete(reservationId);
+      if (mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+    },
+    [fenceOrDiscardAbandonedAuthority],
+  );
+
+  const abandonExternalAuthority = useCallback(
+    (
+      document: Pick<RemoteTextDocument, 'id' | 'hostId' | 'hostSessionId' | 'sftpSessionId' | 'path'>,
+    ) => {
+      fenceOrDiscardAbandonedAuthority(
+        {
+          hostId: document.hostId,
+          hostSessionId: document.hostSessionId,
+          id: document.sftpSessionId,
+        },
+        document.id,
+        document.path,
+        'staleCleanupRequired',
+      );
+    },
+    [fenceOrDiscardAbandonedAuthority],
+  );
+
+  const registerExternalEdit = useCallback(
+    (owner: SessionOwnerTuple, path: string, externalDocumentId: string): boolean => {
+      const existing = externalEditsRef.current.get(externalDocumentId);
+      if (
+        existing &&
+        sameSessionTuple(existing, {
+          hostId: owner.hostId,
+          hostSessionId: owner.hostSessionId,
+          sftpSessionId: owner.id,
+        }) &&
+        existing.path === path
+      ) {
+        return true;
+      }
+      if (
+        closeAdmissionFrozenRef.current ||
+        !isSessionLive(owner) ||
+        hasActiveEditAuthority(owner, path) ||
+        isFenceBudgetExhausted()
+      ) {
+        return false;
+      }
+      externalEditsRef.current.set(
+        externalDocumentId,
+        makeExternalRecord(owner, path, externalDocumentId),
+      );
+      if (mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+      return true;
+    },
+    [hasActiveEditAuthority, isFenceBudgetExhausted, isSessionLive],
+  );
+
+  const settleExternalSave = useCallback(
+    (
+      externalDocumentId: string,
+      saveOpId: number,
+      outcome: 'confirmed' | 'failed' | 'cancelled' | 'outcomeUnknown',
+      options?: {
+        jobId?: string | null;
+        expectedDestinationDisplay?: string | null;
+        terminalOutcomeUnknown?: boolean;
+        reason?: string;
+      },
+    ) => {
+      const ext = externalEditsRef.current.get(externalDocumentId);
+      if (!ext) return;
+      if (ext.activeSaveOpId !== null && ext.activeSaveOpId !== saveOpId) return;
+      const wasTransferring = ext.phase === 'transferring';
+      const jobId = options?.jobId ?? ext.activeJobId;
+      const expectedDestinationDisplay =
+        options?.expectedDestinationDisplay ?? ext.expectedDestinationDisplay;
+      if (jobId) {
+        settledJobHistoryRef.current.record(jobId, outcome);
+      }
+      const owner: SessionOwnerTuple = {
+        hostId: ext.hostId,
+        hostSessionId: ext.hostSessionId,
+        id: ext.sftpSessionId,
+      };
+      ext.phase = 'idle';
+      ext.activeSaveOpId = null;
+      ext.activePlanId = null;
+      ext.activeJobId = null;
+      ext.expectedDestinationDisplay = null;
+      ext.consecutivePollErrors = 0;
+      ext.missingJobPolls = 0;
+
+      if (outcome === 'outcomeUnknown') {
+        ext.outcomeUnknown = true;
+        if (isSessionLive(owner)) {
+          recordUnresolvedMutationFence(
+            owner,
+            ext.path,
+            saveOpId,
+            jobId ?? null,
+            options?.reason ??
+              'The remote save outcome is unknown. Verify or reload the remote file before trying again.',
+            {
+              expectedDestinationDisplay: expectedDestinationDisplay ?? null,
+              terminalOutcomeUnknown: options?.terminalOutcomeUnknown ?? false,
+            },
+          );
+        }
+      }
+      if (wasTransferring) {
+        syncExternalTransferCount();
+      }
+      if (mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+    },
+    [isSessionLive, recordUnresolvedMutationFence, syncExternalTransferCount],
+  );
+
+  const beginExternalOperation = useCallback(
+    (
+      externalDocumentId: string,
+      kind: 'planning' | 'cancellingPlan' | 'executing' | 'reloading',
+      meta?: { planId?: string | null },
+    ): { readonly ok: true; readonly saveOpId: number } | { readonly ok: false; readonly reason: string } => {
+      if (closeAdmissionFrozenRef.current) {
+        return { ok: false, reason: 'Application close is in progress.' };
+      }
+      const ext = externalEditsRef.current.get(externalDocumentId);
+      if (!ext) {
+        return { ok: false, reason: 'The editor document no longer holds shared authority.' };
+      }
+      const owner: SessionOwnerTuple = {
+        hostId: ext.hostId,
+        hostSessionId: ext.hostSessionId,
+        id: ext.sftpSessionId,
+      };
+      if (ext.disconnected || !isSessionLive(owner)) {
+        return { ok: false, reason: 'The SFTP session is no longer active.' };
+      }
+      if (
+        (kind === 'planning' || kind === 'executing') &&
+        hasUnresolvedMutationFence(owner, ext.path)
+      ) {
+        return {
+          ok: false,
+          reason: 'This file has an unresolved remote save outcome; reload or reconnect before saving.',
+        };
+      }
+      if (ext.phase === 'executing' || ext.phase === 'transferring' || ext.phase === 'reloading') {
+        return {
+          ok: false,
+          reason: 'Another remote editor operation is already in progress for this file.',
+        };
+      }
+      if (kind === 'executing' && ext.phase !== 'awaitingApproval' && ext.phase !== 'idle') {
+        return { ok: false, reason: 'Save approval state is no longer current.' };
+      }
+      const saveOpId =
+        kind === 'executing'
+          ? ++nextSaveOpIdRef.current
+          : ext.activeSaveOpId ?? ++nextSaveOpIdRef.current;
+      ext.phase = kind;
+      ext.activeSaveOpId = saveOpId;
+      if (meta?.planId !== undefined) {
+        ext.activePlanId = meta.planId;
+      }
+      if (kind === 'executing') {
+        ext.activeJobId = null;
+        ext.expectedDestinationDisplay = canonicalDisplayPath(ext.path);
+        ext.consecutivePollErrors = 0;
+        ext.missingJobPolls = 0;
+        ext.lastPollSeq = pollSeqRef.current;
+      }
+      if (mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+      return { ok: true, saveOpId };
+    },
+    [hasUnresolvedMutationFence, isSessionLive],
+  );
+
+  const setExternalApprovalPending = useCallback(
+    (externalDocumentId: string, planId: string | null) => {
+      const ext = externalEditsRef.current.get(externalDocumentId);
+      if (!ext) return;
+      let changed = false;
+      if (planId) {
+        if (ext.phase !== 'awaitingApproval' || ext.activePlanId !== planId) {
+          ext.phase = 'awaitingApproval';
+          ext.activePlanId = planId;
+          changed = true;
+        }
+      } else if (ext.phase === 'awaitingApproval' || ext.phase === 'planning') {
+        ext.phase = 'idle';
+        ext.activePlanId = null;
+        ext.activeSaveOpId = null;
+        changed = true;
+      }
+      if (changed && mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+    },
+    [],
+  );
+
+  const endExternalOperation = useCallback(
+    (externalDocumentId: string, expectedPhase?: ExternalOperationPhase) => {
+      const ext = externalEditsRef.current.get(externalDocumentId);
+      if (!ext) return;
+      if (expectedPhase && ext.phase !== expectedPhase) return;
+      const wasTransferring = ext.phase === 'transferring';
+      ext.phase = 'idle';
+      ext.activeSaveOpId = null;
+      ext.activePlanId = null;
+      ext.activeJobId = null;
+      ext.expectedDestinationDisplay = null;
+      if (wasTransferring) {
+        syncExternalTransferCount();
+      }
+      if (mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+    },
+    [syncExternalTransferCount],
+  );
+
+  const bindExternalTransferJob = useCallback(
+    (externalDocumentId: string, saveOpId: number, job: TransferJob) => {
+      const ext = externalEditsRef.current.get(externalDocumentId);
+      if (!ext || ext.activeSaveOpId !== saveOpId) return;
+      ext.phase = 'transferring';
+      ext.activePlanId = null;
+      ext.activeJobId = job.id;
+      ext.expectedDestinationDisplay = job.destinationDisplay;
+      ext.consecutivePollErrors = 0;
+      ext.missingJobPolls = 0;
+      ext.lastPollSeq = pollSeqRef.current;
+
+      if (job.state === 'completed') {
+        settleExternalSave(externalDocumentId, saveOpId, 'confirmed', {
+          jobId: job.id,
+          expectedDestinationDisplay: job.destinationDisplay,
+        });
+        return;
+      }
+      if (job.state === 'outcomeUnknown') {
+        settleExternalSave(externalDocumentId, saveOpId, 'outcomeUnknown', {
+          jobId: job.id,
+          expectedDestinationDisplay: job.destinationDisplay,
+          terminalOutcomeUnknown: true,
+          reason:
+            job.error?.message ??
+            'The remote save outcome is unknown. Verify or reload the remote file before trying again.',
+        });
+        return;
+      }
+      if (job.state === 'failed' || job.state === 'cancelled') {
+        settleExternalSave(
+          externalDocumentId,
+          saveOpId,
+          job.state === 'cancelled' ? 'cancelled' : 'failed',
+          {
+            jobId: job.id,
+            expectedDestinationDisplay: job.destinationDisplay,
+            reason: job.error?.message ?? undefined,
+          },
+        );
+        return;
+      }
+      syncExternalTransferCount();
+      if (mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+    },
+    [settleExternalSave, syncExternalTransferCount],
+  );
+
+  const replaceExternalAuthority = useCallback(
+    (
+      oldDocument: Pick<RemoteTextDocument, 'id' | 'hostId' | 'hostSessionId' | 'sftpSessionId' | 'path'>,
+      newDocument: Pick<RemoteTextDocument, 'id' | 'hostId' | 'hostSessionId' | 'sftpSessionId' | 'path'>,
+      options?: { oldAlreadyDiscarded?: boolean },
+    ): boolean => {
+      const oldOwner: SessionOwnerTuple = {
+        hostId: oldDocument.hostId,
+        hostSessionId: oldDocument.hostSessionId,
+        id: oldDocument.sftpSessionId,
+      };
+      const newOwner: SessionOwnerTuple = {
+        hostId: newDocument.hostId,
+        hostSessionId: newDocument.hostSessionId,
+        id: newDocument.sftpSessionId,
+      };
+      const prevExt = externalEditsRef.current.get(oldDocument.id);
+      const keepDirty = prevExt?.dirty ?? externalDirtyIdsRef.current.has(oldDocument.id);
+      const validTarget =
+        !closeAdmissionFrozenRef.current &&
+        isSessionLive(newOwner) &&
+        sameSessionOwnerTuple(oldOwner, newOwner) &&
+        newDocument.path === oldDocument.path &&
+        !hasUnresolvedMutationFence(newOwner, newDocument.path);
+
+      if (!validTarget) {
+        fenceOrDiscardAbandonedAuthority(
+          newOwner,
+          newDocument.id,
+          newDocument.path,
+          'staleCleanupRequired',
+        );
+        return false;
+      }
+
+      externalEditsRef.current.delete(oldDocument.id);
+      externalDirtyIdsRef.current.delete(oldDocument.id);
+      externalEditsRef.current.set(
+        newDocument.id,
+        makeExternalRecord(newOwner, newDocument.path, newDocument.id),
+      );
+      if (oldDocument.id !== newDocument.id && !options?.oldAlreadyDiscarded) {
+        fenceOrDiscardAbandonedAuthority(
+          oldOwner,
+          oldDocument.id,
+          oldDocument.path,
+          'staleCleanupRequired',
+        );
+      }
+      if (prevExt?.phase === 'transferring') {
+        syncExternalTransferCount();
+      }
+      if ((keepDirty || prevExt) && mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+      return true;
+    },
+    [
+      fenceOrDiscardAbandonedAuthority,
+      hasUnresolvedMutationFence,
+      isSessionLive,
+      syncExternalTransferCount,
+    ],
+  );
+
+  const retireExternalEdit = useCallback(
+    (
+      document: Pick<RemoteTextDocument, 'id' | 'hostId' | 'hostSessionId' | 'sftpSessionId' | 'path'>,
+      options?: { alreadyDiscarded?: boolean },
+    ) => {
+      const ext = externalEditsRef.current.get(document.id);
+      const owner: SessionOwnerTuple = {
+        hostId: document.hostId,
+        hostSessionId: document.hostSessionId,
+        id: document.sftpSessionId,
+      };
+      const wasInFlight = Boolean(ext && (ext.phase === 'executing' || ext.phase === 'transferring'));
+      if (ext && wasInFlight) {
+        const saveOpId = ext.activeSaveOpId ?? ++nextSaveOpIdRef.current;
+        settleExternalSave(document.id, saveOpId, 'outcomeUnknown', {
+          jobId: ext.activeJobId,
+          expectedDestinationDisplay: ext.expectedDestinationDisplay,
+          terminalOutcomeUnknown: false,
+          reason:
+            'The remote text editor closed before an in-flight save could settle.',
+        });
+      }
+      const ambiguousAuthority = Boolean(
+        wasInFlight ||
+          ext?.outcomeUnknown ||
+          hasUnresolvedMutationFence(owner, document.path),
+      );
+      if (!options?.alreadyDiscarded || ambiguousAuthority) {
+        fenceOrDiscardAbandonedAuthority(
+          owner,
+          document.id,
+          document.path,
+          ambiguousAuthority ? 'executionAmbiguous' : 'staleCleanupRequired',
+        );
+      }
+      externalReservationsRef.current.delete(document.id);
+      externalEditsRef.current.delete(document.id);
+      externalDirtyIdsRef.current.delete(document.id);
+      syncExternalTransferCount();
+      if (mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+    },
+    [fenceOrDiscardAbandonedAuthority, hasUnresolvedMutationFence, settleExternalSave, syncExternalTransferCount],
+  );
+
+  const unregisterExternalEdit = useCallback(
+    (externalDocumentId: string) => {
+      externalReservationsRef.current.delete(externalDocumentId);
+      const ext = externalEditsRef.current.get(externalDocumentId);
+      if (ext && (ext.phase === 'executing' || ext.phase === 'transferring')) {
+        const saveOpId = ext.activeSaveOpId ?? ++nextSaveOpIdRef.current;
+        settleExternalSave(externalDocumentId, saveOpId, 'outcomeUnknown', {
+          jobId: ext.activeJobId,
+          expectedDestinationDisplay: ext.expectedDestinationDisplay,
+          terminalOutcomeUnknown: false,
+          reason:
+            'The remote text editor closed before an in-flight save could settle.',
+        });
+      }
+      externalEditsRef.current.delete(externalDocumentId);
+      const removedDirty = externalDirtyIdsRef.current.delete(externalDocumentId);
+      if (ext?.phase === 'transferring') {
+        syncExternalTransferCount();
+      }
+      if ((ext || removedDirty) && mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+    },
+    [settleExternalSave, syncExternalTransferCount],
+  );
+
+  const setExternalEditDirty = useCallback((externalDocumentId: string, dirty: boolean) => {
+    let changed = false;
+    const ext = externalEditsRef.current.get(externalDocumentId);
+    if (ext && ext.dirty !== dirty) {
+      ext.dirty = dirty;
+      changed = true;
+    }
+    if (dirty && ext) {
+      if (!externalDirtyIdsRef.current.has(externalDocumentId)) {
+        externalDirtyIdsRef.current.add(externalDocumentId);
+        changed = true;
+      }
+    } else if (externalDirtyIdsRef.current.delete(externalDocumentId)) {
+      changed = true;
+    }
+    if (changed && mountedRef.current) {
+      setProtectedWorkVersion((version) => version + 1);
+    }
+  }, []);
+
+  const setCloseAdmissionFrozen = useCallback((frozen: boolean) => {
+    closeAdmissionFrozenRef.current = frozen;
+    if (mountedRef.current) {
+      setCloseAdmissionFrozenState(frozen);
+    }
+  }, []);
+
+  const isCloseAdmissionFrozen = useCallback(() => closeAdmissionFrozenRef.current, []);
 
   const selectDocument = useCallback((hostId: string, documentId: string) => {
     setActiveByHost((current) => ({ ...current, [hostId]: documentId }));
   }, []);
 
-  const setDocumentLanguage = useCallback((documentId: string, languageId: string) => {
-    const resolved = getLanguageById(languageId);
-    let changed = false;
-    const nextDocs = documentsRef.current.map((doc) => {
-      if (doc.id !== documentId) return doc;
-      if (doc.languageId === resolved.id && doc.languageLabel === resolved.label) return doc;
-      changed = true;
-      return { ...doc, languageId: resolved.id, languageLabel: resolved.label };
-    });
-    if (changed) {
-      documentsRef.current = nextDocs;
-      setDocuments(nextDocs);
-    }
-  }, []);
+  const setDocumentLanguage = useCallback(
+    (documentId: string, languageId: string) => {
+      const resolved = getLanguageById(languageId);
+      updateTab(documentId, (doc) =>
+        doc.languageId === resolved.id && doc.languageLabel === resolved.label
+          ? doc
+          : { ...doc, languageId: resolved.id, languageLabel: resolved.label },
+      );
+    },
+    [updateTab],
+  );
 
-  const closeDocument = useCallback((documentId: string) => {
+  const canCloseTab = useCallback((documentId: string) => {
     const target = documentsRef.current.find((doc) => doc.id === documentId);
-    if (!target) return;
-    disposeRetainedModel(documentId);
-    const nextDocs = documentsRef.current.filter((doc) => doc.id !== documentId);
-    documentsRef.current = nextDocs;
-    setDocuments(nextDocs);
-    setActiveByHost((current) => {
-      if (current[target.hostId] !== documentId) return current;
-      const fallback = nextDocs.find((doc) => doc.hostId === target.hostId)?.id ?? null;
-      return { ...current, [target.hostId]: fallback };
-    });
+    if (!target) return { allowed: true, reason: null };
+    const reason = closureGuardReason(target);
+    return { allowed: reason === null, reason };
   }, []);
 
-  const closeHostDocuments = useCallback((hostId: string) => {
-    const removed = documentsRef.current.filter((doc) => doc.hostId === hostId);
-    if (removed.length === 0) return;
-    for (const doc of removed) {
-      disposeRetainedModel(doc.id);
+  const getUnsavedWorkSummary = useCallback((): UnsavedWorkSummary => {
+    let dirtyCount = 0;
+    let inFlightSaveCount = 0;
+    let outcomeUnknownCount = 0;
+    const hosts = new Set<string>();
+    for (const doc of documentsRef.current) {
+      if (doc.dirty) {
+        dirtyCount += 1;
+        hosts.add(doc.hostId);
+      }
+      if (
+        doc.activeSaveOpId !== null ||
+        doc.refreshPending ||
+        doc.reloadPending ||
+        doc.editState === 'saving' ||
+        doc.editState === 'cancellingSave' ||
+        doc.editState === 'savePreparation' ||
+        doc.editState === 'reloading' ||
+        doc.editState === 'openingForEdit'
+      ) {
+        inFlightSaveCount += 1;
+        hosts.add(doc.hostId);
+      }
+      if (doc.editState === 'outcomeUnknown' || doc.lastSaveOutcome === 'outcomeUnknown') {
+        outcomeUnknownCount += 1;
+        hosts.add(doc.hostId);
+      }
     }
-    const nextDocs = documentsRef.current.filter((doc) => doc.hostId !== hostId);
-    documentsRef.current = nextDocs;
-    setDocuments(nextDocs);
-    setActiveByHost((current) => ({ ...current, [hostId]: null }));
+    for (const ext of externalEditsRef.current.values()) {
+      hosts.add(ext.hostId);
+    }
+    return {
+      dirtyCount,
+      inFlightSaveCount,
+      outcomeUnknownCount,
+      hostIdsWithUnsavedWork: Array.from(hosts),
+    };
   }, []);
+
+  const getProtectedWorkSnapshot = useCallback((): ProtectedWorkSnapshot => {
+    let dirtyTabCount = 0;
+    let dirtyExternalCount = 0;
+    let pendingOpenCount = 0;
+    let inFlightSaveCount = 0;
+    let pendingRefreshCount = 0;
+    let pendingReloadCount = 0;
+    let pendingCleanupCount = 0;
+    let outcomeUnknownCount = 0;
+    let unresolvedFenceCount = 0;
+    const hosts = new Set<string>();
+    const openUnknownDestKeys = new Set<string>();
+    const countedFenceDestKeys = new Set<string>();
+
+    for (const pending of pendingRef.current.values()) {
+      if (!pending.cancelled) {
+        pendingOpenCount += 1;
+        hosts.add(pending.hostId);
+      }
+    }
+    for (const pendingEdit of pendingEditOpenRef.current.values()) {
+      if (!pendingEdit.cancelled) {
+        pendingOpenCount += 1;
+        hosts.add(pendingEdit.session.hostId);
+      }
+    }
+    for (const res of externalReservationsRef.current.values()) {
+      pendingOpenCount += 1;
+      hosts.add(res.hostId);
+    }
+    for (const doc of documentsRef.current) {
+      if (doc.dirty) {
+        dirtyTabCount += 1;
+        hosts.add(doc.hostId);
+      }
+      if (
+        doc.activeSaveOpId !== null ||
+        doc.editState === 'saving' ||
+        doc.editState === 'cancellingSave' ||
+        doc.editState === 'savePreparation'
+      ) {
+        inFlightSaveCount += 1;
+        hosts.add(doc.hostId);
+      }
+      if (doc.refreshPending) {
+        pendingRefreshCount += 1;
+        hosts.add(doc.hostId);
+      }
+      if (doc.reloadPending || doc.editState === 'reloading') {
+        pendingReloadCount += 1;
+        hosts.add(doc.hostId);
+      }
+      if (doc.editState === 'openingForEdit') {
+        pendingOpenCount += 1;
+        hosts.add(doc.hostId);
+      }
+      if (doc.editState === 'outcomeUnknown' || doc.lastSaveOutcome === 'outcomeUnknown') {
+        outcomeUnknownCount += 1;
+        hosts.add(doc.hostId);
+        openUnknownDestKeys.add(
+          mutationDestinationKey(doc.hostId, doc.hostSessionId, doc.sftpSessionId, doc.path),
+        );
+      }
+    }
+    for (const [extId, ext] of externalEditsRef.current.entries()) {
+      if (ext.dirty || externalDirtyIdsRef.current.has(extId)) {
+        dirtyExternalCount += 1;
+        hosts.add(ext.hostId);
+      }
+      if (
+        ext.phase === 'planning' ||
+        ext.phase === 'awaitingApproval' ||
+        ext.phase === 'cancellingPlan' ||
+        ext.phase === 'executing' ||
+        ext.phase === 'transferring'
+      ) {
+        inFlightSaveCount += 1;
+        hosts.add(ext.hostId);
+      } else if (ext.phase === 'reloading') {
+        pendingReloadCount += 1;
+        hosts.add(ext.hostId);
+      }
+      if (ext.outcomeUnknown) {
+        const destKey = mutationDestinationKey(
+          ext.hostId,
+          ext.hostSessionId,
+          ext.sftpSessionId,
+          ext.path,
+        );
+        if (!openUnknownDestKeys.has(destKey)) {
+          outcomeUnknownCount += 1;
+          openUnknownDestKeys.add(destKey);
+        }
+        hosts.add(ext.hostId);
+      }
+    }
+    for (const rec of unreleasedAuthoritiesRef.current.values()) {
+      if (isSessionLive(rec.authority.session)) {
+        unresolvedFenceCount += 1;
+        if (rec.cleanupInFlight) {
+          pendingCleanupCount += 1;
+        }
+        hosts.add(rec.authority.session.hostId);
+        countedFenceDestKeys.add(
+          mutationDestinationKey(
+            rec.authority.session.hostId,
+            rec.authority.session.hostSessionId,
+            rec.authority.session.id,
+            rec.authority.path,
+          ),
+        );
+      }
+    }
+    for (const [key, fence] of unresolvedMutationFencesRef.current.entries()) {
+      if (
+        isSessionLive({
+          hostId: fence.hostId,
+          hostSessionId: fence.hostSessionId,
+          id: fence.sftpSessionId,
+        })
+      ) {
+        if (!openUnknownDestKeys.has(key)) {
+          outcomeUnknownCount += 1;
+        }
+        if (!countedFenceDestKeys.has(key)) {
+          unresolvedFenceCount += 1;
+          countedFenceDestKeys.add(key);
+        }
+        hosts.add(fence.hostId);
+      }
+    }
+    const unbypassableActiveCount =
+      inFlightSaveCount +
+      pendingRefreshCount +
+      pendingReloadCount +
+      pendingOpenCount +
+      pendingCleanupCount;
+    const hasAnyProtectedWork =
+      dirtyTabCount > 0 ||
+      dirtyExternalCount > 0 ||
+      outcomeUnknownCount > 0 ||
+      unresolvedFenceCount > 0 ||
+      unbypassableActiveCount > 0;
+    return {
+      dirtyTabCount,
+      dirtyExternalCount,
+      pendingOpenCount,
+      inFlightSaveCount,
+      pendingRefreshCount,
+      pendingReloadCount,
+      pendingCleanupCount,
+      outcomeUnknownCount,
+      unresolvedFenceCount,
+      unbypassableActiveCount,
+      hostIdsWithProtectedWork: Array.from(hosts),
+      hasAnyProtectedWork,
+    };
+  }, [isSessionLive]);
+
+  const getHostProtectedWork = useCallback(
+    (hostId: string) => {
+      let dirtyCount = 0;
+      let outcomeUnknownCount = 0;
+      let externalDirtyCount = 0;
+      const openUnknownDestKeys = new Set<string>();
+      for (const doc of documentsRef.current) {
+        if (doc.hostId !== hostId) continue;
+        const blocking = unbypassableCloseReason(doc);
+        if (blocking) {
+          return {
+            allowedImmediate: false,
+            blockingReason: blocking,
+            requiresConfirmation: false,
+            dirtyCount,
+            outcomeUnknownCount,
+            externalDirtyCount,
+          };
+        }
+        if (doc.editState === 'outcomeUnknown' || doc.lastSaveOutcome === 'outcomeUnknown') {
+          outcomeUnknownCount += 1;
+          openUnknownDestKeys.add(
+            mutationDestinationKey(doc.hostId, doc.hostSessionId, doc.sftpSessionId, doc.path),
+          );
+        }
+        if (doc.dirty) {
+          dirtyCount += 1;
+        }
+      }
+      for (const res of externalReservationsRef.current.values()) {
+        if (res.hostId === hostId) {
+          return {
+            allowedImmediate: false,
+            blockingReason: 'Wait for the text editor to finish opening before disconnecting.',
+            requiresConfirmation: false,
+            dirtyCount,
+            outcomeUnknownCount,
+            externalDirtyCount,
+          };
+        }
+      }
+      for (const [extId, ext] of externalEditsRef.current.entries()) {
+        if (ext.hostId !== hostId) continue;
+        if (ext.phase !== 'idle') {
+          return {
+            allowedImmediate: false,
+            blockingReason:
+              'Wait for the active remote text editor operation to finish before disconnecting.',
+            requiresConfirmation: false,
+            dirtyCount,
+            outcomeUnknownCount,
+            externalDirtyCount,
+          };
+        }
+        if (ext.dirty || externalDirtyIdsRef.current.has(extId)) {
+          externalDirtyCount += 1;
+        }
+        if (ext.outcomeUnknown) {
+          const destKey = mutationDestinationKey(
+            ext.hostId,
+            ext.hostSessionId,
+            ext.sftpSessionId,
+            ext.path,
+          );
+          if (!openUnknownDestKeys.has(destKey)) {
+            outcomeUnknownCount += 1;
+            openUnknownDestKeys.add(destKey);
+          }
+        }
+      }
+      const countedAuthorityAmbiguous = new Set<string>();
+      for (const rec of unreleasedAuthoritiesRef.current.values()) {
+        if (rec.authority.session.hostId === hostId && isSessionLive(rec.authority.session)) {
+          const destKey = mutationDestinationKey(
+            rec.authority.session.hostId,
+            rec.authority.session.hostSessionId,
+            rec.authority.session.id,
+            rec.authority.path,
+          );
+          if (rec.authority.ownershipState === 'executionAmbiguous') {
+            if (!openUnknownDestKeys.has(destKey) && !countedAuthorityAmbiguous.has(destKey)) {
+              outcomeUnknownCount += 1;
+              countedAuthorityAmbiguous.add(destKey);
+            }
+          } else if (rec.cleanupInFlight) {
+            return {
+              allowedImmediate: false,
+              blockingReason:
+                'Wait for active editor cleanup on this host to finish before disconnecting.',
+              requiresConfirmation: false,
+              dirtyCount,
+              outcomeUnknownCount,
+              externalDirtyCount,
+            };
+          }
+        }
+      }
+      for (const [key, fence] of unresolvedMutationFencesRef.current.entries()) {
+        if (
+          fence.hostId === hostId &&
+          isSessionLive({
+            hostId: fence.hostId,
+            hostSessionId: fence.hostSessionId,
+            id: fence.sftpSessionId,
+          }) &&
+          !openUnknownDestKeys.has(key) &&
+          !countedAuthorityAmbiguous.has(key)
+        ) {
+          outcomeUnknownCount += 1;
+        }
+      }
+      const requiresConfirmation =
+        dirtyCount > 0 || outcomeUnknownCount > 0 || externalDirtyCount > 0;
+      return {
+        allowedImmediate: !requiresConfirmation,
+        blockingReason: null,
+        requiresConfirmation,
+        dirtyCount,
+        outcomeUnknownCount,
+        externalDirtyCount,
+      };
+    },
+    [isSessionLive],
+  );
+
+  const getLifecycleDiagnostics = useCallback((): EditorLifecycleDiagnostics => {
+    return {
+      activeSaveAttempts: activeSaveAttemptByTabRef.current.size,
+      activeRefreshes: activeRefreshByTabRef.current.size,
+      activeReloads: activeReloadByTabRef.current.size,
+      unresolvedAuthorityFences: unreleasedAuthoritiesRef.current.size,
+      unresolvedMutationFences: unresolvedMutationFencesRef.current.size,
+      reservedAuthoritySlots: getReservedAuthoritySlots(),
+      authorityCapacityCeiling: MAX_UNRESOLVED_AUTHORITY_FENCES,
+      settledJobHistorySize: settledJobHistoryRef.current.size,
+      peakSettledJobHistorySize: settledJobHistoryRef.current.peakSize,
+      peakUnresolvedFences: peakUnresolvedFencesRef.current,
+      trackedRetiredHosts: purgedHostWatermarksRef.current.size,
+      trackedRetiredSessions: retiredSessionKeysRef.current.size,
+    };
+  }, [getReservedAuthoritySlots]);
+
+  const canPurgeHost = useCallback(
+    (hostId: string): { allowed: boolean; reason: string | null } => {
+      for (const pending of pendingRef.current.values()) {
+        if (!pending.cancelled && pending.hostId === hostId) {
+          return {
+            allowed: false,
+            reason: 'Wait for pending file loads on this host to finish or cancel before deleting it.',
+          };
+        }
+      }
+      for (const pendingEdit of pendingEditOpenRef.current.values()) {
+        if (!pendingEdit.cancelled && pendingEdit.session.hostId === hostId) {
+          return {
+            allowed: false,
+            reason: 'Wait for active editor opens on this host to finish before deleting it.',
+          };
+        }
+      }
+      for (const attempt of activeSaveAttemptByTabRef.current.values()) {
+        if (attempt.session.hostId === hostId) {
+          return {
+            allowed: false,
+            reason: 'A remote save transfer is currently in progress. Wait for it to settle before deleting this host.',
+          };
+        }
+      }
+      for (const refresh of activeRefreshByTabRef.current.values()) {
+        if (refresh.session.hostId === hostId && !refresh.superseded) {
+          return {
+            allowed: false,
+            reason: 'Wait for post-save authority refresh on this host to complete before deleting it.',
+          };
+        }
+      }
+      for (const reload of activeReloadByTabRef.current.values()) {
+        if (reload.session.hostId === hostId && !reload.superseded) {
+          return {
+            allowed: false,
+            reason: 'Wait for remote file reload on this host to complete before deleting it.',
+          };
+        }
+      }
+      for (const ext of externalEditsRef.current.values()) {
+        if (ext.hostId === hostId) {
+          return {
+            allowed: false,
+            reason: 'Close the active text editor on this host before deleting it.',
+          };
+        }
+      }
+      for (const res of externalReservationsRef.current.values()) {
+        if (res.hostId === hostId) {
+          return {
+            allowed: false,
+            reason: 'Wait for the text editor to finish opening before deleting this host.',
+          };
+        }
+      }
+      for (const rec of unreleasedAuthoritiesRef.current.values()) {
+        if (rec.authority.session.hostId === hostId && isSessionLive(rec.authority.session)) {
+          return {
+            allowed: false,
+            reason:
+              rec.authority.ownershipState === 'executionAmbiguous'
+                ? 'An unresolved remote save on this host could still be running. Disconnect before deleting the host.'
+                : 'Wait for editor write authority cleanup on this host before deleting it.',
+          };
+        }
+      }
+      for (const fence of unresolvedMutationFencesRef.current.values()) {
+        if (
+          fence.hostId === hostId &&
+          isSessionLive({
+            hostId: fence.hostId,
+            hostSessionId: fence.hostSessionId,
+            id: fence.sftpSessionId,
+          })
+        ) {
+          return {
+            allowed: false,
+            reason:
+              'An unresolved remote save on this host could still be running. Disconnect before deleting the host.',
+          };
+        }
+      }
+      const hostDocs = documentsRef.current.filter((doc) => doc.hostId === hostId);
+      for (const doc of hostDocs) {
+        const reason = closureGuardReason(doc);
+        if (reason) {
+          return { allowed: false, reason };
+        }
+      }
+      return { allowed: true, reason: null };
+    },
+    [isSessionLive],
+  );
+
+  const releaseClosedTabResources = useCallback(
+    (target: ReadOnlyDocumentTab) => {
+      if (target.savePlan && target.editState !== 'outcomeUnknown') {
+        bestEffortDiscardPlan(target.savePlan.session, target.savePlan.plan.id);
+      }
+      const activeRefresh = activeRefreshByTabRef.current.get(target.id);
+      if (activeRefresh) {
+        activeRefresh.superseded = true;
+        activeRefreshByTabRef.current.delete(target.id);
+      }
+      const activeReload = activeReloadByTabRef.current.get(target.id);
+      if (activeReload) {
+        activeReload.superseded = true;
+        activeReloadByTabRef.current.delete(target.id);
+      }
+      const activeAttempt = activeSaveAttemptByTabRef.current.get(target.id);
+      if (activeAttempt) {
+        activeAttempt.phase = 'settled';
+        activeSaveAttemptByTabRef.current.delete(target.id);
+      }
+      const auth = effectiveTabAuthority(target);
+      if (auth) {
+        const fenceState: 'executionAmbiguous' | 'staleCleanupRequired' =
+          auth.ownershipState === 'executionAmbiguous' || target.editState === 'outcomeUnknown'
+            ? 'executionAmbiguous'
+            : 'staleCleanupRequired';
+        fenceOrDiscardAbandonedAuthority(
+          auth.session,
+          auth.documentId,
+          auth.path,
+          fenceState,
+          target.retainedAuthority,
+        );
+      }
+      for (const pendingEdit of pendingEditOpenRef.current.values()) {
+        if (pendingEdit.targetTabId === target.id) {
+          pendingEdit.cancelled = true;
+        }
+      }
+      bumpTabGen(target.id);
+      opGenByTabRef.current.delete(target.id);
+      disposeRetainedModel(target.id);
+    },
+    [bumpTabGen, fenceOrDiscardAbandonedAuthority],
+  );
+
+  const closeDocument = useCallback(
+    (documentId: string, options?: { confirmDiscard?: boolean }): boolean => {
+      const target = documentsRef.current.find((doc) => doc.id === documentId);
+      if (!target) return true;
+      const unbypassable = unbypassableCloseReason(target);
+      if (unbypassable) {
+        updateTab(documentId, (doc) => ({ ...doc, editError: unbypassable }));
+        if (mountedRef.current) {
+          setErrorsByHost((current) => ({ ...current, [target.hostId]: unbypassable }));
+        }
+        return false;
+      }
+      const reason = closureGuardReason(target);
+      if (reason && !options?.confirmDiscard) {
+        updateTab(documentId, (doc) => ({ ...doc, editError: reason }));
+        if (mountedRef.current) {
+          setErrorsByHost((current) => ({ ...current, [target.hostId]: reason }));
+        }
+        return false;
+      }
+
+      releaseClosedTabResources(target);
+      const nextDocs = documentsRef.current.filter((doc) => doc.id !== documentId);
+      commitDocuments(nextDocs);
+      if (mountedRef.current) {
+        setActiveByHost((current) => {
+          if (current[target.hostId] !== documentId) return current;
+          const fallback = nextDocs.find((doc) => doc.hostId === target.hostId)?.id ?? null;
+          return { ...current, [target.hostId]: fallback };
+        });
+      }
+      return true;
+    },
+    [commitDocuments, releaseClosedTabResources, updateTab],
+  );
+
+  const removeHostDocumentsInternal = useCallback(
+    (hostId: string) => {
+      const hostDocs = documentsRef.current.filter((doc) => doc.hostId === hostId);
+      if (hostDocs.length === 0) return;
+      for (const doc of hostDocs) {
+        releaseClosedTabResources(doc);
+      }
+      const nextDocs = documentsRef.current.filter((doc) => doc.hostId !== hostId);
+      commitDocuments(nextDocs);
+      if (mountedRef.current) {
+        setActiveByHost((current) => ({ ...current, [hostId]: null }));
+      }
+    },
+    [commitDocuments, releaseClosedTabResources],
+  );
+
+  const closeHostDocuments = useCallback(
+    (hostId: string, options?: { confirmDiscard?: boolean }): boolean => {
+      const hostDocs = documentsRef.current.filter((doc) => doc.hostId === hostId);
+      if (hostDocs.length === 0) return true;
+      const unbypassable = hostDocs.find((doc) => unbypassableCloseReason(doc) !== null);
+      if (unbypassable) {
+        const reason = unbypassableCloseReason(unbypassable)!;
+        updateTab(unbypassable.id, (doc) => ({ ...doc, editError: reason }));
+        if (mountedRef.current) {
+          setErrorsByHost((current) => ({ ...current, [hostId]: reason }));
+        }
+        return false;
+      }
+      if (!options?.confirmDiscard) {
+        const guarded = hostDocs.find((doc) => closureGuardReason(doc) !== null);
+        if (guarded) {
+          const reason = closureGuardReason(guarded)!;
+          updateTab(guarded.id, (doc) => ({ ...doc, editError: reason }));
+          if (mountedRef.current) {
+            setErrorsByHost((current) => ({ ...current, [hostId]: reason }));
+          }
+          return false;
+        }
+      }
+      removeHostDocumentsInternal(hostId);
+      return true;
+    },
+    [removeHostDocumentsInternal, updateTab],
+  );
 
   const cancelOpen = useCallback(
     async (hostId: string, requestId: string) => {
@@ -210,38 +2299,952 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     [syncPendingState],
   );
 
+  const registerHost = useCallback((hostId: string) => {
+    purgedHostWatermarksRef.current.delete(hostId);
+    explicitlyAdmittedHostsRef.current.add(hostId);
+    if (registeredHostIdsRef.current !== null) {
+      registeredHostIdsRef.current.add(hostId);
+    }
+  }, []);
+
+  const syncRegisteredHosts = useCallback((hostIds: readonly string[]) => {
+    registeredHostIdsRef.current = new Set(hostIds);
+  }, []);
+
   const purgeHost = useCallback(
     (hostId: string) => {
+      const tracked = sessionByHostRef.current.get(hostId);
+      const watermark = Math.max(
+        globalHighestObservedRevisionRef.current,
+        tracked?.lastRevision ?? 0,
+      );
+      recordPurgedHostWatermark(hostId, watermark);
+      explicitlyAdmittedHostsRef.current.delete(hostId);
+      if (registeredHostIdsRef.current !== null) {
+        registeredHostIdsRef.current.delete(hostId);
+      }
+      if (tracked) {
+        retireHostSessionKeys(hostId, tracked.hostSessionId, tracked.sftpSessionId);
+      }
+      for (const doc of documentsRef.current) {
+        if (doc.hostId === hostId) {
+          retireHostSessionKeys(hostId, doc.hostSessionId, doc.sftpSessionId);
+        }
+      }
       let changedPending = false;
       for (const [id, pending] of pendingRef.current.entries()) {
         if (pending.hostId === hostId) {
           pending.cancelled = true;
+          retireHostSessionKeys(hostId, pending.hostSessionId, pending.sftpSessionId);
           pendingRef.current.delete(id);
           changedPending = true;
           void filesApi.cancelReadOnlyOpen(pending.session, id).catch(() => undefined);
         }
       }
+      for (const pendingEdit of pendingEditOpenRef.current.values()) {
+        if (pendingEdit.session.hostId === hostId) {
+          pendingEdit.cancelled = true;
+          retireHostSessionKeys(hostId, pendingEdit.session.hostSessionId, pendingEdit.session.id);
+        }
+      }
+      for (const [tabId, attempt] of activeSaveAttemptByTabRef.current.entries()) {
+        if (attempt.session.hostId === hostId) {
+          attempt.phase = 'settled';
+          retireHostSessionKeys(hostId, attempt.session.hostSessionId, attempt.session.id);
+          activeSaveAttemptByTabRef.current.delete(tabId);
+        }
+      }
+      for (const [tabId, refresh] of activeRefreshByTabRef.current.entries()) {
+        if (refresh.session.hostId === hostId) {
+          refresh.superseded = true;
+          retireHostSessionKeys(hostId, refresh.session.hostSessionId, refresh.session.id);
+          activeRefreshByTabRef.current.delete(tabId);
+        }
+      }
+      for (const [tabId, reload] of activeReloadByTabRef.current.entries()) {
+        if (reload.session.hostId === hostId) {
+          reload.superseded = true;
+          retireHostSessionKeys(hostId, reload.session.hostSessionId, reload.session.id);
+          activeReloadByTabRef.current.delete(tabId);
+        }
+      }
+      for (const [resId, res] of externalReservationsRef.current.entries()) {
+        if (res.hostId === hostId) {
+          externalReservationsRef.current.delete(resId);
+        }
+      }
+      for (const [extId, ext] of externalEditsRef.current.entries()) {
+        if (ext.hostId === hostId) {
+          retireHostSessionKeys(hostId, ext.hostSessionId, ext.sftpSessionId);
+          externalEditsRef.current.delete(extId);
+          externalDirtyIdsRef.current.delete(extId);
+        }
+      }
+      syncExternalTransferCount();
+      let prunedMutationFences = false;
+      for (const [key, rec] of unreleasedAuthoritiesRef.current.entries()) {
+        if (rec.authority.session.hostId === hostId) {
+          retireHostSessionKeys(
+            hostId,
+            rec.authority.session.hostSessionId,
+            rec.authority.session.id,
+          );
+          unreleasedAuthoritiesRef.current.delete(key);
+        }
+      }
+      for (const [key, fence] of unresolvedMutationFencesRef.current.entries()) {
+        if (fence.hostId === hostId) {
+          retireHostSessionKeys(hostId, fence.hostSessionId, fence.sftpSessionId);
+          unresolvedMutationFencesRef.current.delete(key);
+          prunedMutationFences = true;
+        }
+      }
+      if (prunedMutationFences) syncMutationFenceState();
       if (changedPending) syncPendingState();
       sessionByHostRef.current.delete(hostId);
-      closeHostDocuments(hostId);
-      setErrorsByHost((current) => {
-        if (!(hostId in current)) return current;
-        const next = { ...current };
-        delete next[hostId];
-        return next;
+      removeHostDocumentsInternal(hostId);
+      if (mountedRef.current) {
+        setErrorsByHost((current) => {
+          if (!(hostId in current)) return current;
+          const next = { ...current };
+          delete next[hostId];
+          return next;
+        });
+        setProtectedWorkVersion((version) => version + 1);
+      }
+    },
+    [
+      recordPurgedHostWatermark,
+      removeHostDocumentsInternal,
+      retireHostSessionKeys,
+      syncExternalTransferCount,
+      syncMutationFenceState,
+      syncPendingState,
+    ],
+  );
+
+  const runPostSaveRefresh = useCallback(
+    async (refresh: PostSaveRefreshRecord, refreshGen: number) => {
+      try {
+        const refreshed = await filesApi.openText(refresh.session, refresh.path);
+        const currentAfterRefresh = documentsRef.current.find((doc) => doc.id === refresh.tabId);
+        const refreshedOwner: SessionOwnerTuple = {
+          hostId: refreshed.hostId,
+          hostSessionId: refreshed.hostSessionId,
+          id: refreshed.sftpSessionId,
+        };
+        const activeRefresh = activeRefreshByTabRef.current.get(refresh.tabId);
+        const identityOk =
+          mountedRef.current &&
+          !refresh.superseded &&
+          activeRefresh?.refreshOpId === refresh.refreshOpId &&
+          Boolean(currentAfterRefresh) &&
+          opGenByTabRef.current.get(refresh.tabId) === refreshGen &&
+          !currentAfterRefresh!.disconnected &&
+          isSessionLive(refresh.session) &&
+          refreshed.hostId === refresh.session.hostId &&
+          refreshed.hostSessionId === refresh.session.hostSessionId &&
+          refreshed.sftpSessionId === refresh.session.id &&
+          refreshed.path === currentAfterRefresh!.path;
+
+        if (!identityOk) {
+          if (activeRefresh?.refreshOpId === refresh.refreshOpId) {
+            activeRefreshByTabRef.current.delete(refresh.tabId);
+          }
+          // Retain/discard returned backend authority even if superseded, closed, or mismatched.
+          fenceOrDiscardAbandonedAuthority(
+            refreshedOwner,
+            refreshed.id,
+            refreshed.path,
+            'staleCleanupRequired',
+          );
+          if (mountedRef.current && currentAfterRefresh) {
+            const liveNow = isSessionLive(refresh.session) && !currentAfterRefresh.disconnected;
+            updateTab(refresh.tabId, (doc) => {
+              if (opGenByTabRef.current.get(refresh.tabId) !== refreshGen) {
+                return doc;
+              }
+              const stillDirty = doc.draftText !== doc.baselineText;
+              return {
+                ...doc,
+                refreshPending: false,
+                activeSaveOpId: null,
+                activeTransferJobId: null,
+                editDocumentId: null,
+                retainedAuthority: null,
+                savePlan: null,
+                editState: !liveNow
+                  ? 'disconnected'
+                  : stillDirty
+                    ? 'editableModified'
+                    : 'saveConfirmed',
+                lastSaveOutcome: 'confirmed',
+                disconnected: !liveNow,
+                staleRevision: true,
+                lastSavedAt: refresh.savedAt,
+                editError:
+                  'Saved remotely, but the refreshed document identity did not match the current session. Reload before saving again.',
+              };
+            });
+          }
+          return;
+        }
+
+        activeRefreshByTabRef.current.delete(refresh.tabId);
+
+        const fidelityOk =
+          refreshed.newline === refresh.expectedNewline &&
+          refreshed.bom === refresh.expectedBom &&
+          refreshed.text === refresh.snapshotText;
+
+        if (!fidelityOk) {
+          const fenceHandle: EditorAuthorityHandle = {
+            ...allocateAuthority(refreshed.id, refreshedOwner, refreshed.path),
+            usable: false,
+            ownershipState: 'staleCleanupRequired',
+          };
+          const discardOk = await filesApi
+            .discardTextDocument(refreshedOwner, refreshed.id)
+            .then(() => true)
+            .catch(() => false);
+          if (!discardOk && isSessionLive(refreshedOwner)) {
+            recordAuthorityFence(fenceHandle, false);
+          }
+          updateTab(refresh.tabId, (doc) => {
+            if (opGenByTabRef.current.get(refresh.tabId) !== refreshGen) {
+              return doc;
+            }
+            return {
+              ...doc,
+              refreshPending: false,
+              activeSaveOpId: null,
+              activeTransferJobId: null,
+              editDocumentId: null,
+              retainedAuthority: !discardOk ? fenceHandle : null,
+              savePlan: null,
+              baselineText: refresh.snapshotText,
+              dirty: doc.draftText !== refresh.snapshotText,
+              editState: 'conflictDetected',
+              lastSaveOutcome: 'confirmed',
+              staleRevision: true,
+              lastSavedAt: refresh.savedAt,
+              editError:
+                'Saved remotely, but the remote file contents or encoding changed before authority refreshed. Your editor buffer was preserved; reload or resolve before saving again.',
+            };
+          });
+          return;
+        }
+
+        const refreshedAuthority = allocateAuthority(refreshed.id, refreshedOwner, refreshed.path);
+        updateTab(refresh.tabId, (doc) => {
+          if (opGenByTabRef.current.get(refresh.tabId) !== refreshGen) {
+            return doc;
+          }
+          const stillDirty = doc.draftText !== refreshed.text;
+          return {
+            ...doc,
+            refreshPending: false,
+            activeSaveOpId: null,
+            activeTransferJobId: null,
+            savePlan: null,
+            editDocumentId: refreshed.id,
+            retainedAuthority: refreshedAuthority,
+            baselineText: refreshed.text,
+            text: refreshed.text,
+            originalBytes: refreshed.originalBytes,
+            newline: refreshed.newline,
+            bom: refreshed.bom,
+            maxBytes: refreshed.maxBytes,
+            dirty: stillDirty,
+            editState: stillDirty ? 'editableModified' : 'saveConfirmed',
+            lastSaveOutcome: 'confirmed',
+            staleRevision: false,
+            editError: null,
+            lastSavedAt: refresh.savedAt,
+          };
+        });
+      } catch (refreshError) {
+        const activeRefresh = activeRefreshByTabRef.current.get(refresh.tabId);
+        if (activeRefresh?.refreshOpId === refresh.refreshOpId) {
+          activeRefreshByTabRef.current.delete(refresh.tabId);
+        }
+        const err = applicationError(refreshError);
+        updateTab(refresh.tabId, (doc) => {
+          if (opGenByTabRef.current.get(refresh.tabId) !== refreshGen) {
+            return doc;
+          }
+          const liveNow = isSessionLive(refresh.session) && !doc.disconnected;
+          const stillDirty = doc.draftText !== refresh.snapshotText;
+          return {
+            ...doc,
+            refreshPending: false,
+            activeSaveOpId: null,
+            activeTransferJobId: null,
+            savePlan: null,
+            editDocumentId: null,
+            retainedAuthority: null,
+            baselineText: refresh.snapshotText,
+            dirty: stillDirty,
+            editState: !liveNow
+              ? 'disconnected'
+              : stillDirty
+                ? 'editableModified'
+                : 'saveConfirmed',
+            lastSaveOutcome: 'confirmed',
+            disconnected: !liveNow,
+            staleRevision: true,
+            lastSavedAt: refresh.savedAt,
+            editError: `Saved remotely, but refreshing editor authority failed (${err.message}). Reload before saving again.`,
+          };
+        });
+      }
+    },
+    [
+      allocateAuthority,
+      fenceOrDiscardAbandonedAuthority,
+      isSessionLive,
+      recordAuthorityFence,
+      updateTab,
+    ],
+  );
+
+  const settleSaveAttempt = useCallback(
+    async (
+      attempt: SaveAttemptRecord,
+      outcome: Exclude<SaveAttemptOutcome, 'pending'>,
+      details?: {
+        errorCode?: string | null;
+        errorMessage?: string | null;
+        disconnectMessage?: string | null;
+        retainedAuthorityOverride?: EditorAuthorityHandle | null;
+        terminalOutcomeUnknown?: boolean;
+      },
+    ): Promise<void> => {
+      // Strictly monotonic per exact active saveOpId.
+      const currentActive = activeSaveAttemptByTabRef.current.get(attempt.tabId);
+      if (
+        attempt.phase === 'settled' ||
+        !currentActive ||
+        currentActive.saveOpId !== attempt.saveOpId
+      ) {
+        return;
+      }
+
+      const tabBefore = documentsRef.current.find((doc) => doc.id === attempt.tabId);
+      attempt.phase = 'settled';
+      attempt.outcome = outcome;
+      activeSaveAttemptByTabRef.current.delete(attempt.tabId);
+      if (attempt.jobId) {
+        settledJobHistoryRef.current.record(attempt.jobId, outcome);
+      }
+
+      if (!tabBefore || tabBefore.activeSaveOpId !== attempt.saveOpId) {
+        return;
+      }
+
+      if (outcome === 'confirmed') {
+        const savedAt = new Date().toISOString();
+        const refreshGen = bumpTabGen(attempt.tabId);
+        const settledRecord: LastSettledSaveRecord = {
+          saveOpId: attempt.saveOpId,
+          outcome: 'confirmed',
+          approvedSnapshotText: attempt.snapshotText,
+          approvedBufferGeneration: attempt.snapshotGeneration,
+          authorityDocumentId: attempt.authority?.documentId ?? null,
+        };
+
+        if (!isSessionLive(attempt.session) || tabBefore.disconnected) {
+          updateTab(attempt.tabId, (doc) => {
+            if (doc.activeSaveOpId !== attempt.saveOpId) return doc;
+            return {
+              ...doc,
+              activeSaveOpId: null,
+              refreshPending: false,
+              activeTransferJobId: null,
+              editDocumentId: null,
+              retainedAuthority: null,
+              savePlan: null,
+              baselineText: attempt.snapshotText,
+              text: attempt.snapshotText,
+              dirty: doc.draftText !== attempt.snapshotText,
+              editState: 'disconnected',
+              lastSaveOutcome: 'confirmed',
+              lastSettledSave: settledRecord,
+              disconnected: true,
+              staleRevision: true,
+              lastSavedAt: savedAt,
+              editError:
+                'Saved remotely, but the session disconnected before refreshing edit authority.',
+            };
+          });
+          return;
+        }
+
+        const refreshRecord: PostSaveRefreshRecord = {
+          refreshOpId: ++nextRefreshOpIdRef.current,
+          saveOpId: attempt.saveOpId,
+          tabId: attempt.tabId,
+          session: attempt.session,
+          path: attempt.path,
+          snapshotText: attempt.snapshotText,
+          expectedNewline: tabBefore.newline,
+          expectedBom: tabBefore.bom,
+          savedAt,
+          superseded: false,
+        };
+        activeRefreshByTabRef.current.set(attempt.tabId, refreshRecord);
+
+        // Commit confirmed settlement SYNCHRONOUSLY with refreshPending: true BEFORE openText awaits.
+        updateTab(attempt.tabId, (doc) => {
+          if (doc.activeSaveOpId !== attempt.saveOpId) return doc;
+          const stillDirty = doc.draftText !== attempt.snapshotText;
+          return {
+            ...doc,
+            activeSaveOpId: null,
+            refreshPending: true,
+            activeTransferJobId: null,
+            editDocumentId: null,
+            retainedAuthority: null,
+            savePlan: null,
+            baselineText: attempt.snapshotText,
+            text: attempt.snapshotText,
+            dirty: stillDirty,
+            editState: stillDirty ? 'editableModified' : 'saveConfirmed',
+            lastSaveOutcome: 'confirmed',
+            lastSettledSave: settledRecord,
+            staleRevision: true,
+            lastSavedAt: savedAt,
+            editError: null,
+          };
+        });
+
+        await runPostSaveRefresh(refreshRecord, refreshGen);
+        return;
+      }
+
+      const rawMessage = details?.errorMessage ?? null;
+      const isConflict =
+        outcome === 'conflict' ||
+        details?.errorCode === 'conflict' ||
+        (rawMessage !== null && /changed since|revision|conflict|stale/i.test(rawMessage));
+
+      const nextEditState: DocumentEditState =
+        outcome === 'outcomeUnknown'
+          ? 'outcomeUnknown'
+          : isConflict
+            ? 'conflictDetected'
+            : 'saveFailed';
+
+      const nextLastSaveOutcome: SaveOutcomeStatus =
+        outcome === 'outcomeUnknown' ? 'outcomeUnknown' : isConflict ? 'conflict' : 'failed';
+
+      const message =
+        details?.disconnectMessage ??
+        rawMessage ??
+        (outcome === 'outcomeUnknown'
+          ? 'The remote save outcome is unknown. Verify or reload the remote file before trying again.'
+          : outcome === 'cancelled'
+            ? 'Save transfer was cancelled; reload the remote file before saving again.'
+            : 'Save transfer failed.');
+
+      const settledRecord: LastSettledSaveRecord = {
+        saveOpId: attempt.saveOpId,
+        outcome:
+          outcome === 'outcomeUnknown'
+            ? 'outcomeUnknown'
+            : isConflict
+              ? 'conflict'
+              : outcome === 'cancelled'
+                ? 'cancelled'
+                : 'failed',
+        approvedSnapshotText: attempt.snapshotText,
+        approvedBufferGeneration: attempt.snapshotGeneration,
+        authorityDocumentId: attempt.authority?.documentId ?? null,
+      };
+
+      const liveNow = isSessionLive(attempt.session) && !tabBefore.disconnected;
+      if (outcome === 'outcomeUnknown' && isSessionLive(attempt.session)) {
+        // Independent destination mutation fence survives even if the tab is later closed (DEF-04).
+        recordUnresolvedMutationFence(
+          attempt.session,
+          attempt.path,
+          attempt.saveOpId,
+          attempt.jobId,
+          message,
+          {
+            expectedDestinationDisplay: attempt.expectedDestinationDisplay,
+            terminalOutcomeUnknown: details?.terminalOutcomeUnknown ?? false,
+          },
+        );
+      }
+      const retainedAuth =
+        liveNow && details?.retainedAuthorityOverride ? details.retainedAuthorityOverride : null;
+
+      updateTab(attempt.tabId, (doc) => {
+        if (doc.activeSaveOpId !== attempt.saveOpId) return doc;
+        return {
+          ...doc,
+          activeSaveOpId: null,
+          refreshPending: false,
+          activeTransferJobId: null,
+          savePlan: null,
+          editDocumentId: null,
+          retainedAuthority: retainedAuth,
+          staleRevision: true,
+          editState: !liveNow && outcome !== 'outcomeUnknown' ? 'disconnected' : nextEditState,
+          disconnected: !liveNow,
+          lastSaveOutcome: nextLastSaveOutcome,
+          lastSettledSave: settledRecord,
+          editError: message,
+        };
       });
     },
-    [closeHostDocuments, syncPendingState],
+    [
+      bumpTabGen,
+      isSessionLive,
+      recordUnresolvedMutationFence,
+      runPostSaveRefresh,
+      updateTab,
+    ],
   );
+
+  const settleTransferJobRecord = useCallback(
+    async (attempt: SaveAttemptRecord, job: TransferJob) => {
+      if (job.state === 'completed') {
+        await settleSaveAttempt(attempt, 'confirmed');
+        return;
+      }
+      if (job.state === 'outcomeUnknown') {
+        await settleSaveAttempt(attempt, 'outcomeUnknown', {
+          errorCode: job.error?.code ?? null,
+          errorMessage:
+            job.error?.message ??
+            'The remote save outcome is unknown. Verify or reload the remote file before trying again.',
+          terminalOutcomeUnknown: true,
+        });
+        return;
+      }
+      if (job.state === 'failed' || job.state === 'cancelled') {
+        const errorCode = job.error?.code ?? null;
+        const message =
+          job.error?.message ??
+          (job.state === 'cancelled'
+            ? 'Save transfer was cancelled; reload the remote file before saving again.'
+            : 'Save transfer failed.');
+        const isConflict =
+          errorCode === 'conflict' || /changed since|revision|conflict|stale/i.test(message);
+        await settleSaveAttempt(
+          attempt,
+          isConflict ? 'conflict' : job.state === 'cancelled' ? 'cancelled' : 'failed',
+          { errorCode, errorMessage: message },
+        );
+      }
+    },
+    [settleSaveAttempt],
+  );
+
+  const syncTransfers = useCallback(
+    (jobs: readonly TransferJob[]) => {
+      if (jobs.length === 0) return;
+      let removedOrUpdatedMutationFence = false;
+      for (const [key, fence] of unresolvedMutationFencesRef.current.entries()) {
+        if (fence.terminalOutcomeUnknown || !fence.jobId || !fence.expectedDestinationDisplay) {
+          continue;
+        }
+        const matched = jobs.find((job) => isExactTransferJobMatch(job, fence));
+        if (!matched) continue;
+        if (matched.state === 'outcomeUnknown') {
+          fence.terminalOutcomeUnknown = true;
+          removedOrUpdatedMutationFence = true;
+        } else if (
+          matched.state === 'completed' ||
+          matched.state === 'failed' ||
+          matched.state === 'cancelled'
+        ) {
+          unresolvedMutationFencesRef.current.delete(key);
+          removedOrUpdatedMutationFence = true;
+        }
+      }
+      if (removedOrUpdatedMutationFence) {
+        syncMutationFenceState();
+      }
+      for (const attempt of Array.from(activeSaveAttemptByTabRef.current.values())) {
+        if (attempt.phase !== 'transferring' || !attempt.jobId) continue;
+        if (settledJobHistoryRef.current.has(attempt.jobId)) continue;
+        const matched = jobs.find((job) =>
+          isExactTransferJobMatch(job, {
+            hostId: attempt.session.hostId,
+            hostSessionId: attempt.session.hostSessionId,
+            sftpSessionId: attempt.session.id,
+            path: attempt.path,
+            jobId: attempt.jobId,
+            expectedDestinationDisplay: attempt.expectedDestinationDisplay,
+          }),
+        );
+        if (
+          matched &&
+          (matched.state === 'completed' ||
+            matched.state === 'failed' ||
+            matched.state === 'cancelled' ||
+            matched.state === 'outcomeUnknown')
+        ) {
+          void settleTransferJobRecord(attempt, matched);
+        }
+      }
+      for (const [extId, ext] of Array.from(externalEditsRef.current.entries())) {
+        if (ext.phase !== 'transferring' || !ext.activeJobId || ext.activeSaveOpId === null) {
+          continue;
+        }
+        if (settledJobHistoryRef.current.has(ext.activeJobId)) continue;
+        const matched = jobs.find((job) =>
+          isExactTransferJobMatch(job, {
+            hostId: ext.hostId,
+            hostSessionId: ext.hostSessionId,
+            sftpSessionId: ext.sftpSessionId,
+            path: ext.path,
+            jobId: ext.activeJobId,
+            expectedDestinationDisplay: ext.expectedDestinationDisplay,
+          }),
+        );
+        if (!matched) continue;
+        if (matched.state === 'completed') {
+          settleExternalSave(extId, ext.activeSaveOpId, 'confirmed', {
+            jobId: matched.id,
+            expectedDestinationDisplay: matched.destinationDisplay,
+          });
+        } else if (matched.state === 'outcomeUnknown') {
+          settleExternalSave(extId, ext.activeSaveOpId, 'outcomeUnknown', {
+            jobId: matched.id,
+            expectedDestinationDisplay: matched.destinationDisplay,
+            terminalOutcomeUnknown: true,
+            reason: matched.error?.message ?? undefined,
+          });
+        } else if (matched.state === 'failed' || matched.state === 'cancelled') {
+          settleExternalSave(
+            extId,
+            ext.activeSaveOpId,
+            matched.state === 'cancelled' ? 'cancelled' : 'failed',
+            {
+              jobId: matched.id,
+              expectedDestinationDisplay: matched.destinationDisplay,
+              reason: matched.error?.message ?? undefined,
+            },
+          );
+        }
+      }
+    },
+    [settleExternalSave, settleTransferJobRecord, syncMutationFenceState],
+  );
+
+  // Root-owned bounded transfer polling loop bound to active save attempts (Monaco & Goal 02C).
+  const hasSavingDocuments = useMemo(
+    () =>
+      activeExternalTransferCount > 0 ||
+      documents.some(
+        (doc) =>
+          (doc.activeSaveOpId !== null || doc.editState === 'saving') &&
+          doc.activeTransferJobId !== null,
+      ),
+    [activeExternalTransferCount, documents],
+  );
+  useEffect(() => {
+    if (!hasSavingDocuments) return;
+    let active = true;
+    const poll = async () => {
+      if (!active || !mountedRef.current) return;
+      const pollSeq = ++pollSeqRef.current;
+      try {
+        const jobs = await filesApi.transfers();
+        if (!active || !mountedRef.current) return;
+        if (pollSeq < lastAppliedPollSeqRef.current) {
+          return;
+        }
+        lastAppliedPollSeqRef.current = pollSeq;
+        syncTransfers(jobs);
+        for (const attempt of Array.from(activeSaveAttemptByTabRef.current.values())) {
+          if (attempt.phase !== 'transferring' || !attempt.jobId) continue;
+          if (pollSeq < attempt.lastPollSeq) continue;
+          attempt.lastPollSeq = pollSeq;
+          const jobEntry = jobs.find((job) =>
+            isExactTransferJobMatch(job, {
+              hostId: attempt.session.hostId,
+              hostSessionId: attempt.session.hostSessionId,
+              sftpSessionId: attempt.session.id,
+              path: attempt.path,
+              jobId: attempt.jobId,
+              expectedDestinationDisplay: attempt.expectedDestinationDisplay,
+            }),
+          );
+          attempt.consecutivePollErrors = 0;
+          if (jobEntry) {
+            attempt.missingJobPolls = 0;
+          } else {
+            attempt.missingJobPolls += 1;
+            if (attempt.missingJobPolls >= MAX_MISSING_JOB_POLLS) {
+              void settleSaveAttempt(attempt, 'outcomeUnknown', {
+                terminalOutcomeUnknown: false,
+                errorMessage:
+                  'The save transfer is no longer reported by the transfer manager before settlement was confirmed. Verify or reload the remote file.',
+              });
+            }
+          }
+        }
+        for (const [extId, ext] of Array.from(externalEditsRef.current.entries())) {
+          if (ext.phase !== 'transferring' || !ext.activeJobId || ext.activeSaveOpId === null) {
+            continue;
+          }
+          if (pollSeq < ext.lastPollSeq) continue;
+          ext.lastPollSeq = pollSeq;
+          const jobEntry = jobs.find((job) =>
+            isExactTransferJobMatch(job, {
+              hostId: ext.hostId,
+              hostSessionId: ext.hostSessionId,
+              sftpSessionId: ext.sftpSessionId,
+              path: ext.path,
+              jobId: ext.activeJobId,
+              expectedDestinationDisplay: ext.expectedDestinationDisplay,
+            }),
+          );
+          ext.consecutivePollErrors = 0;
+          if (jobEntry) {
+            ext.missingJobPolls = 0;
+          } else {
+            ext.missingJobPolls += 1;
+            if (ext.missingJobPolls >= MAX_MISSING_JOB_POLLS) {
+              settleExternalSave(extId, ext.activeSaveOpId, 'outcomeUnknown', {
+                jobId: ext.activeJobId,
+                expectedDestinationDisplay: ext.expectedDestinationDisplay,
+                terminalOutcomeUnknown: false,
+                reason:
+                  'The save transfer is no longer reported by the transfer manager before settlement was confirmed. Verify or reload the remote file.',
+              });
+            }
+          }
+        }
+      } catch {
+        if (!active || !mountedRef.current) return;
+        if (pollSeq < lastAppliedPollSeqRef.current) {
+          return;
+        }
+        lastAppliedPollSeqRef.current = pollSeq;
+        for (const attempt of Array.from(activeSaveAttemptByTabRef.current.values())) {
+          if (attempt.phase !== 'transferring' || !attempt.jobId) continue;
+          if (pollSeq < attempt.lastPollSeq) continue;
+          attempt.lastPollSeq = pollSeq;
+          attempt.consecutivePollErrors += 1;
+          if (attempt.consecutivePollErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+            void settleSaveAttempt(attempt, 'outcomeUnknown', {
+              terminalOutcomeUnknown: false,
+              errorMessage:
+                'Lost status updates while polling the save transfer. Verify or reload the remote file before trying again.',
+            });
+          }
+        }
+        for (const [extId, ext] of Array.from(externalEditsRef.current.entries())) {
+          if (ext.phase !== 'transferring' || !ext.activeJobId || ext.activeSaveOpId === null) {
+            continue;
+          }
+          if (pollSeq < ext.lastPollSeq) continue;
+          ext.lastPollSeq = pollSeq;
+          ext.consecutivePollErrors += 1;
+          if (ext.consecutivePollErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+            settleExternalSave(extId, ext.activeSaveOpId, 'outcomeUnknown', {
+              jobId: ext.activeJobId,
+              expectedDestinationDisplay: ext.expectedDestinationDisplay,
+              terminalOutcomeUnknown: false,
+              reason:
+                'Lost status updates while polling the save transfer. Verify or reload the remote file before trying again.',
+            });
+          }
+        }
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => {
+      void poll();
+    }, TRANSFER_POLL_INTERVAL_MS);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [hasSavingDocuments, settleExternalSave, settleSaveAttempt, syncTransfers]);
 
   const syncHostConnection = useCallback(
     (
-      hostId: string,
-      connected: boolean,
-      hostSessionId: string | null,
-      sftpSessionId: string | null,
+      hostIdOrObservation: string | HostConnectionObservation,
+      connectedArg?: boolean,
+      hostSessionIdArg?: string | null,
+      sftpSessionIdArg?: string | null,
+      sessionEpochArg?: number,
     ) => {
-      sessionByHostRef.current.set(hostId, { connected, hostSessionId, sftpSessionId });
+      const obs: HostConnectionObservation =
+        typeof hostIdOrObservation === 'string'
+          ? {
+              hostId: hostIdOrObservation,
+              connected: Boolean(connectedArg),
+              hostSessionId: hostSessionIdArg ?? null,
+              sftpSessionId: sftpSessionIdArg ?? null,
+              sftpChannelState:
+                connectedArg && sftpSessionIdArg ? 'active' : 'absent',
+              observationRevision:
+                sessionEpochArg ??
+                ((sessionByHostRef.current.get(hostIdOrObservation)?.lastRevision ?? 0) + 1),
+              authoritative: true,
+            }
+          : hostIdOrObservation;
+
+      if (obs.authoritative === false || !isValidObservationRevision(obs.observationRevision)) {
+        return;
+      }
+
+      const hostId = obs.hostId;
+      if (purgedHostWatermarksRef.current.has(hostId)) {
+        return;
+      }
+      if (registeredHostIdsRef.current !== null && !registeredHostIdsRef.current.has(hostId)) {
+        return;
+      }
+      const previous = sessionByHostRef.current.get(hostId);
+      if (
+        !previous &&
+        !explicitlyAdmittedHostsRef.current.has(hostId) &&
+        obs.observationRevision <= evictedPurgeRevisionFloorRef.current
+      ) {
+        return;
+      }
+      if (previous && obs.observationRevision < previous.lastRevision) {
+        return;
+      }
+      globalHighestObservedRevisionRef.current = Math.max(
+        globalHighestObservedRevisionRef.current,
+        obs.observationRevision,
+      );
+
+      const connected = obs.connected;
+      const hostSessionId = connected ? obs.hostSessionId : null;
+      const channelState: SftpChannelStateObservation =
+        !connected || hostSessionId === null
+          ? 'absent'
+          : (obs.sftpChannelState ?? (obs.sftpSessionId ? 'active' : 'absent'));
+      const effectiveSftpSessionId =
+        connected && channelState === 'active' ? obs.sftpSessionId : null;
+      const retiredReportedSftpId =
+        channelState === 'retired' ? obs.sftpSessionId : null;
+
+      if (
+        obs.hostSessionId !== null &&
+        retiredSessionKeysRef.current.has(retiredHostSessionKey(hostId, obs.hostSessionId))
+      ) {
+        return;
+      }
+      if (
+        connected &&
+        hostSessionId !== null &&
+        effectiveSftpSessionId !== null &&
+        retiredSessionKeysRef.current.has(
+          retiredSftpSessionKey(hostId, hostSessionId, effectiveSftpSessionId),
+        )
+      ) {
+        return;
+      }
+
+      if (previous && obs.observationRevision === previous.lastRevision) {
+        if (
+          previous.connected &&
+          previous.hostSessionId !== null &&
+          previous.sftpSessionId !== null &&
+          connected &&
+          hostSessionId === previous.hostSessionId &&
+          effectiveSftpSessionId === null &&
+          channelState !== 'retired'
+        ) {
+          return;
+        }
+        if (
+          previous.connected &&
+          !connected &&
+          previous.hostSessionId !== null &&
+          obs.hostSessionId !== null &&
+          obs.hostSessionId !== previous.hostSessionId
+        ) {
+          return;
+        }
+      }
+
+      if (previous) {
+        const hostChanged =
+          !connected || (hostSessionId !== null && previous.hostSessionId !== hostSessionId);
+        const sftpReplaced =
+          effectiveSftpSessionId !== null &&
+          previous.sftpSessionId !== null &&
+          previous.sftpSessionId !== effectiveSftpSessionId;
+        const sftpExplicitlyRetired =
+          previous.hostSessionId !== null &&
+          connected &&
+          hostSessionId === previous.hostSessionId &&
+          ((channelState === 'retired' &&
+            (retiredReportedSftpId ?? previous.sftpSessionId) !== null) ||
+            (effectiveSftpSessionId === null &&
+              previous.sftpSessionId !== null &&
+              obs.observationRevision > previous.lastRevision));
+        if (hostChanged) {
+          retireHostSessionKeys(hostId, previous.hostSessionId, previous.sftpSessionId);
+        } else if ((sftpReplaced || sftpExplicitlyRetired) && previous.hostSessionId) {
+          const targetRetiredSftp = retiredReportedSftpId ?? previous.sftpSessionId;
+          if (targetRetiredSftp) {
+            retiredSessionKeysRef.current.add(
+              retiredSftpSessionKey(hostId, previous.hostSessionId, targetRetiredSftp),
+            );
+          }
+        }
+      }
+
+      sessionByHostRef.current.set(hostId, {
+        connected,
+        hostSessionId,
+        sftpSessionId: effectiveSftpSessionId,
+        sftpChannelState: channelState,
+        lastRevision: previous
+          ? Math.max(obs.observationRevision, previous.lastRevision)
+          : obs.observationRevision,
+      });
+
+      // Idempotent fence pruning: ONLY delete fences whose exact bound session generation retired.
+      for (const [key, rec] of unreleasedAuthoritiesRef.current.entries()) {
+        if (
+          !isSessionOwnerMatching(
+            rec.authority.session,
+            hostId,
+            connected,
+            hostSessionId,
+            effectiveSftpSessionId,
+          )
+        ) {
+          unreleasedAuthoritiesRef.current.delete(key);
+        }
+      }
+      let prunedMutationFences = false;
+      for (const [key, fence] of unresolvedMutationFencesRef.current.entries()) {
+        if (
+          !isSessionOwnerMatching(
+            {
+              hostId: fence.hostId,
+              hostSessionId: fence.hostSessionId,
+              id: fence.sftpSessionId,
+            },
+            hostId,
+            connected,
+            hostSessionId,
+            effectiveSftpSessionId,
+          )
+        ) {
+          unresolvedMutationFencesRef.current.delete(key);
+          prunedMutationFences = true;
+        }
+      }
+      if (prunedMutationFences) {
+        syncMutationFenceState();
+      }
 
       let changedPending = false;
       for (const [id, pending] of pendingRef.current.entries()) {
@@ -249,7 +3252,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         const stillLive =
           connected &&
           pending.hostSessionId === hostSessionId &&
-          pending.sftpSessionId === sftpSessionId;
+          pending.sftpSessionId === effectiveSftpSessionId;
         if (!stillLive) {
           pending.cancelled = true;
           pendingRef.current.delete(id);
@@ -259,31 +3262,191 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
       if (changedPending) syncPendingState();
 
+      for (const item of pendingEditOpenRef.current.values()) {
+        if (item.session.hostId !== hostId) continue;
+        if (
+          !isSessionOwnerMatching(
+            item.session,
+            hostId,
+            connected,
+            hostSessionId,
+            effectiveSftpSessionId,
+          )
+        ) {
+          item.cancelled = true;
+        }
+      }
+
+      for (const [tabId, refresh] of activeRefreshByTabRef.current.entries()) {
+        if (
+          !isSessionOwnerMatching(
+            refresh.session,
+            hostId,
+            connected,
+            hostSessionId,
+            effectiveSftpSessionId,
+          )
+        ) {
+          refresh.superseded = true;
+          activeRefreshByTabRef.current.delete(tabId);
+        }
+      }
+
+      for (const [tabId, reload] of activeReloadByTabRef.current.entries()) {
+        if (
+          !isSessionOwnerMatching(
+            reload.session,
+            hostId,
+            connected,
+            hostSessionId,
+            effectiveSftpSessionId,
+          )
+        ) {
+          reload.superseded = true;
+          activeReloadByTabRef.current.delete(tabId);
+        }
+      }
+
+      for (const [tabId, attempt] of activeSaveAttemptByTabRef.current.entries()) {
+        if (
+          !isSessionOwnerMatching(
+            attempt.session,
+            hostId,
+            connected,
+            hostSessionId,
+            effectiveSftpSessionId,
+          )
+        ) {
+          attempt.phase = 'settled';
+          attempt.outcome = 'outcomeUnknown';
+          activeSaveAttemptByTabRef.current.delete(tabId);
+          if (attempt.jobId) {
+            settledJobHistoryRef.current.record(attempt.jobId, 'outcomeUnknown');
+          }
+        }
+      }
+
+      for (const [resId, res] of externalReservationsRef.current.entries()) {
+        if (res.hostId !== hostId) continue;
+        const stillLive =
+          connected &&
+          res.hostSessionId === hostSessionId &&
+          res.sftpSessionId === effectiveSftpSessionId;
+        if (!stillLive) {
+          externalReservationsRef.current.delete(resId);
+        }
+      }
+
+      let changedExternal = false;
+      for (const ext of externalEditsRef.current.values()) {
+        if (ext.hostId !== hostId) continue;
+        const stillLive =
+          connected &&
+          ext.hostSessionId === hostSessionId &&
+          ext.sftpSessionId === effectiveSftpSessionId;
+        if (!stillLive) {
+          const wasExecutingOrTransferring =
+            ext.phase === 'executing' || ext.phase === 'transferring';
+          if (wasExecutingOrTransferring) {
+            ext.outcomeUnknown = true;
+          }
+          if (ext.activeJobId && wasExecutingOrTransferring) {
+            settledJobHistoryRef.current.record(ext.activeJobId, 'outcomeUnknown');
+          }
+          if (!ext.disconnected || ext.phase !== 'idle') {
+            changedExternal = true;
+          }
+          ext.disconnected = true;
+          ext.phase = 'idle';
+          ext.activeSaveOpId = null;
+          ext.activePlanId = null;
+          ext.activeJobId = null;
+          ext.expectedDestinationDisplay = null;
+          ext.consecutivePollErrors = 0;
+          ext.missingJobPolls = 0;
+        }
+      }
+      if (changedExternal) {
+        syncExternalTransferCount();
+        if (mountedRef.current) {
+          setProtectedWorkVersion((version) => version + 1);
+        }
+      }
+
       let changedDocs = false;
       const nextDocs = documentsRef.current.map((doc) => {
         if (doc.hostId !== hostId) return doc;
         const matchesLive =
           connected &&
           hostSessionId !== null &&
-          sftpSessionId !== null &&
+          effectiveSftpSessionId !== null &&
           doc.hostSessionId === hostSessionId &&
-          doc.sftpSessionId === sftpSessionId;
-        if (!matchesLive && !doc.disconnected) {
-          changedDocs = true;
-          return { ...doc, disconnected: true };
+          doc.sftpSessionId === effectiveSftpSessionId;
+        if (!matchesLive) {
+          if (doc.savePlan) {
+            bestEffortDiscardPlan(doc.savePlan.session, doc.savePlan.plan.id);
+          }
+          bumpTabGen(doc.id);
+          const wasInFlightSave = doc.activeSaveOpId !== null || doc.editState === 'saving';
+          const nextState: DocumentEditState =
+            doc.editState === 'outcomeUnknown' || wasInFlightSave
+              ? 'outcomeUnknown'
+              : 'disconnected';
+          const nextOutcome: SaveOutcomeStatus =
+            wasInFlightSave && doc.lastSaveOutcome !== 'confirmed'
+              ? 'outcomeUnknown'
+              : doc.lastSaveOutcome;
+          if (
+            !doc.disconnected ||
+            doc.editDocumentId !== null ||
+            doc.retainedAuthority !== null ||
+            doc.savePlan !== null ||
+            doc.activeSaveOpId !== null ||
+            doc.activeTransferJobId !== null ||
+            doc.refreshPending ||
+            doc.reloadPending ||
+            doc.editState !== nextState ||
+            doc.lastSaveOutcome !== nextOutcome
+          ) {
+            changedDocs = true;
+            return {
+              ...doc,
+              disconnected: true,
+              activeSaveOpId: null,
+              refreshPending: false,
+              reloadPending: false,
+              activeTransferJobId: null,
+              editDocumentId: null,
+              retainedAuthority: null,
+              savePlan: null,
+              staleRevision: doc.editable ? true : doc.staleRevision,
+              editState: nextState,
+              lastSaveOutcome: nextOutcome,
+              editError: wasInFlightSave
+                ? 'Connection lost while remote save was in flight. Reconnect and verify remote content before saving again.'
+                : doc.editError,
+            };
+          }
         }
         return doc;
       });
       if (changedDocs) {
-        documentsRef.current = nextDocs;
-        setDocuments(nextDocs);
+        commitDocuments(nextDocs);
       }
     },
-    [syncPendingState],
+    [
+      bumpTabGen,
+      commitDocuments,
+      retireHostSessionKeys,
+      syncExternalTransferCount,
+      syncMutationFenceState,
+      syncPendingState,
+    ],
   );
 
   const openDocument = useCallback(
     async (session: SftpSessionInfo, path: string): Promise<ReadOnlyDocumentTab | null> => {
+      if (closeAdmissionFrozenRef.current) return null;
       clearHostError(session.hostId);
 
       const existing = documentsRef.current.find(
@@ -295,7 +3458,9 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           doc.path === path,
       );
       if (existing) {
-        setActiveByHost((current) => ({ ...current, [session.hostId]: existing.id }));
+        if (mountedRef.current) {
+          setActiveByHost((current) => ({ ...current, [session.hostId]: existing.id }));
+        }
         return existing;
       }
 
@@ -311,25 +3476,41 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return null;
       }
 
+      const pendingEditForPath = Array.from(pendingEditOpenRef.current.values()).some(
+        (item) =>
+          !item.cancelled &&
+          item.session.hostId === session.hostId &&
+          item.session.hostSessionId === session.hostSessionId &&
+          item.session.id === session.id &&
+          item.path === path,
+      );
+      if (pendingEditForPath) {
+        return null;
+      }
+
       const activePendingCount = Array.from(pendingRef.current.values()).filter(
         (item) => !item.cancelled,
       ).length;
-      if (documentsRef.current.length + activePendingCount >= MAX_READONLY_DOCUMENTS) {
-        setErrorsByHost((current) => ({
-          ...current,
-          [session.hostId]: `Document limit reached (${MAX_READONLY_DOCUMENTS} open read-only documents application-wide, including hidden hosts). Close a tab before opening another file.`,
-        }));
+      const activeEditOpens = Array.from(pendingEditOpenRef.current.values()).filter(
+        (item) => !item.cancelled && item.targetTabId === null,
+      ).length;
+      if (
+        documentsRef.current.length + activePendingCount + activeEditOpens >=
+        MAX_READONLY_DOCUMENTS
+      ) {
+        if (mountedRef.current) {
+          setErrorsByHost((current) => ({
+            ...current,
+            [session.hostId]: `Document limit reached (${MAX_READONLY_DOCUMENTS} open documents application-wide, including hidden hosts). Close a tab before opening another file.`,
+          }));
+        }
         return null;
       }
 
       const requestId = nextRequestId();
       const entry: InternalPendingOpen = {
         requestId,
-        session: {
-          hostId: session.hostId,
-          hostSessionId: session.hostSessionId,
-          id: session.id,
-        },
+        session: ownerTuple(session),
         hostId: session.hostId,
         hostSessionId: session.hostSessionId,
         sftpSessionId: session.id,
@@ -341,16 +3522,36 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
 
       try {
         const result = await filesApi.openReadOnly(session, requestId, path);
-        const stillLive = sessionByHostRef.current.get(session.hostId);
-        const sessionMatchesLive =
-          !stillLive ||
-          (stillLive.connected &&
-            stillLive.hostSessionId === session.hostSessionId &&
-            stillLive.sftpSessionId === session.id);
+        const sessionMatchesLive = isSessionLive(session);
+
+        const existingPostAwait = documentsRef.current.find(
+          (doc) =>
+            !doc.disconnected &&
+            doc.hostId === session.hostId &&
+            doc.hostSessionId === session.hostSessionId &&
+            doc.sftpSessionId === session.id &&
+            doc.path === path,
+        );
+        if (existingPostAwait) {
+          if (mountedRef.current) {
+            setActiveByHost((current) => ({ ...current, [session.hostId]: existingPostAwait.id }));
+          }
+          return existingPostAwait;
+        }
+
+        const editOpenStartedDuringAwait = Array.from(pendingEditOpenRef.current.values()).some(
+          (item) =>
+            !item.cancelled &&
+            item.session.hostId === session.hostId &&
+            item.session.hostSessionId === session.hostSessionId &&
+            item.session.id === session.id &&
+            item.path === path,
+        );
 
         if (
           !mountedRef.current ||
           entry.cancelled ||
+          editOpenStartedDuringAwait ||
           !sessionMatchesLive ||
           !sameSessionTuple(result, {
             hostId: session.hostId,
@@ -381,11 +3582,33 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           languageId: language.id,
           languageLabel: language.label,
           disconnected: false,
+          editable: false,
+          editState: 'readOnly',
+          lastSaveOutcome: 'none',
+          activeSaveOpId: null,
+          refreshPending: false,
+          reloadPending: false,
+          editDocumentId: null,
+          retainedAuthority: null,
+          baselineText: result.text,
+          draftText: result.text,
+          dirty: false,
+          bufferGeneration: 0,
+          modelRevision: 0,
+          savePlan: null,
+          activeTransferJobId: null,
+          editError: null,
+          staleRevision: false,
+          canUndo: false,
+          canRedo: false,
+          lastSavedAt: null,
+          lastSettledSave: null,
         };
         const nextDocs = [...documentsRef.current, tab];
-        documentsRef.current = nextDocs;
-        setDocuments(nextDocs);
-        setActiveByHost((current) => ({ ...current, [session.hostId]: tab.id }));
+        commitDocuments(nextDocs);
+        if (mountedRef.current) {
+          setActiveByHost((current) => ({ ...current, [session.hostId]: tab.id }));
+        }
         return tab;
       } catch (reason) {
         if (mountedRef.current && !entry.cancelled) {
@@ -398,7 +3621,1383 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         syncPendingState();
       }
     },
-    [clearHostError, syncPendingState],
+    [clearHostError, commitDocuments, isSessionLive, syncPendingState],
+  );
+
+  const promoteToEditable = useCallback(
+    async (documentId: string, session: SftpSessionInfo): Promise<ReadOnlyDocumentTab | null> => {
+      if (closeAdmissionFrozenRef.current) return null;
+      const target = documentsRef.current.find((doc) => doc.id === documentId);
+      if (!target) return null;
+      if (target.editable && target.editDocumentId && !target.disconnected) {
+        return target;
+      }
+      if (target.editState !== 'readOnly' || target.disconnected || target.reloadPending) {
+        return null;
+      }
+      if (
+        !sameSessionTuple(target, {
+          hostId: session.hostId,
+          hostSessionId: session.hostSessionId,
+          sftpSessionId: session.id,
+        }) ||
+        !isSessionLive(session)
+      ) {
+        updateTab(documentId, (doc) => ({
+          ...doc,
+          editError: 'Cannot enable editing because the SFTP session is no longer current.',
+        }));
+        return null;
+      }
+      if (isFenceBudgetExhausted()) {
+        const message = `Cannot open another editable document while ${MAX_UNRESOLVED_AUTHORITY_FENCES} unresolved authorities are still fenced. Reload or disconnect a host session.`;
+        updateTab(documentId, (doc) => ({ ...doc, editError: message }));
+        if (mountedRef.current) {
+          setErrorsByHost((current) => ({ ...current, [session.hostId]: message }));
+        }
+        return null;
+      }
+      if (hasActiveEditAuthority(session, target.path)) {
+        const message = 'Another editable session already owns write authority for this file.';
+        updateTab(documentId, (doc) => ({ ...doc, editError: message }));
+        if (mountedRef.current) {
+          setErrorsByHost((current) => ({ ...current, [session.hostId]: message }));
+        }
+        return null;
+      }
+
+      const requestKey = nextRequestId();
+      const promoGen = bumpTabGen(documentId);
+      const pendingEdit: InternalPendingEditOpen = {
+        requestKey,
+        targetTabId: documentId,
+        session: ownerTuple(session),
+        path: target.path,
+        cancelled: false,
+      };
+      pendingEditOpenRef.current.set(requestKey, pendingEdit);
+      updateTab(documentId, (doc) => ({
+        ...doc,
+        editState: 'openingForEdit',
+        editError: null,
+      }));
+
+      try {
+        const result = await filesApi.openText(session, target.path);
+        const owner = ownerTuple(session);
+        const currentTab = documentsRef.current.find((doc) => doc.id === documentId);
+        const targetTuple = {
+          hostId: session.hostId,
+          hostSessionId: session.hostSessionId,
+          sftpSessionId: session.id,
+        };
+        const hasExternalConflict =
+          Array.from(externalReservationsRef.current.values()).some(
+            (r) => sameSessionTuple(r, targetTuple) && r.path === target.path,
+          ) ||
+          Array.from(externalEditsRef.current.values()).some(
+            (e) => sameSessionTuple(e, targetTuple) && e.path === target.path,
+          ) ||
+          Array.from(pendingEditOpenRef.current.values()).some(
+            (item) =>
+              item.requestKey !== requestKey &&
+              !item.cancelled &&
+              sameSessionTuple(
+                {
+                  hostId: item.session.hostId,
+                  hostSessionId: item.session.hostSessionId,
+                  sftpSessionId: item.session.id,
+                },
+                targetTuple,
+              ) &&
+              item.path === target.path,
+          );
+        if (
+          !mountedRef.current ||
+          pendingEdit.cancelled ||
+          hasExternalConflict ||
+          opGenByTabRef.current.get(documentId) !== promoGen ||
+          !currentTab ||
+          currentTab.disconnected ||
+          currentTab.editState !== 'openingForEdit' ||
+          !isSessionLive(session) ||
+          result.hostId !== session.hostId ||
+          result.hostSessionId !== session.hostSessionId ||
+          result.sftpSessionId !== session.id
+        ) {
+          fenceOrDiscardAbandonedAuthority(
+            { hostId: result.hostId, hostSessionId: result.hostSessionId, id: result.sftpSessionId },
+            result.id,
+            result.path,
+            'staleCleanupRequired',
+          );
+          return null;
+        }
+
+        const remoteChangedSinceReadOnly = result.text !== currentTab.text;
+        const authority = allocateAuthority(result.id, owner, target.path);
+        let promoted: ReadOnlyDocumentTab | null = null;
+        const nextDocs = documentsRef.current.map((doc) => {
+          if (doc.id !== documentId) return doc;
+          promoted = {
+            ...doc,
+            text: result.text,
+            originalBytes: result.originalBytes,
+            newline: result.newline,
+            bom: result.bom,
+            maxBytes: result.maxBytes,
+            editable: true,
+            editState: 'editableClean',
+            lastSaveOutcome: 'none',
+            activeSaveOpId: null,
+            refreshPending: false,
+            reloadPending: false,
+            editDocumentId: result.id,
+            retainedAuthority: authority,
+            baselineText: result.text,
+            draftText: result.text,
+            dirty: false,
+            bufferGeneration: doc.bufferGeneration + (remoteChangedSinceReadOnly ? 1 : 0),
+            modelRevision: doc.modelRevision + (remoteChangedSinceReadOnly ? 1 : 0),
+            savePlan: null,
+            editError: null,
+            staleRevision: false,
+            canUndo: false,
+            canRedo: false,
+          };
+          return promoted;
+        });
+        commitDocuments(nextDocs);
+        return promoted;
+      } catch (reason) {
+        const message = applicationError(reason).message;
+        updateTab(documentId, (doc) =>
+          doc.editState === 'openingForEdit'
+            ? {
+                ...doc,
+                editable: false,
+                editState: doc.disconnected ? 'disconnected' : 'readOnly',
+                editError: message,
+              }
+            : doc,
+        );
+        return null;
+      } finally {
+        pendingEditOpenRef.current.delete(requestKey);
+      }
+    },
+    [
+      allocateAuthority,
+      bumpTabGen,
+      commitDocuments,
+      fenceOrDiscardAbandonedAuthority,
+      hasActiveEditAuthority,
+      isFenceBudgetExhausted,
+      isSessionLive,
+      updateTab,
+    ],
+  );
+
+  const openEditableDocument = useCallback(
+    async (session: SftpSessionInfo, path: string): Promise<ReadOnlyDocumentTab | null> => {
+      if (closeAdmissionFrozenRef.current) return null;
+      clearHostError(session.hostId);
+      if (!isSessionLive(session)) {
+        if (mountedRef.current) {
+          setErrorsByHost((current) => ({
+            ...current,
+            [session.hostId]: 'Connect an active SFTP session before opening a file for editing.',
+          }));
+        }
+        return null;
+      }
+
+      const existing = documentsRef.current.find(
+        (doc) =>
+          !doc.disconnected &&
+          doc.hostId === session.hostId &&
+          doc.hostSessionId === session.hostSessionId &&
+          doc.sftpSessionId === session.id &&
+          doc.path === path,
+      );
+      if (existing) {
+        if (mountedRef.current) {
+          setActiveByHost((current) => ({ ...current, [session.hostId]: existing.id }));
+        }
+        if (existing.editable || existing.editDocumentId) {
+          return existing;
+        }
+        return promoteToEditable(existing.id, session);
+      }
+
+      if (isFenceBudgetExhausted()) {
+        if (mountedRef.current) {
+          setErrorsByHost((current) => ({
+            ...current,
+            [session.hostId]: `Cannot open another editable document while ${MAX_UNRESOLVED_AUTHORITY_FENCES} unresolved authorities are still fenced. Reload or disconnect a host session.`,
+          }));
+        }
+        return null;
+      }
+
+      if (hasActiveEditAuthority(session, path)) {
+        if (mountedRef.current) {
+          setErrorsByHost((current) => ({
+            ...current,
+            [session.hostId]: 'This file already has an active edit authority open in this session.',
+          }));
+        }
+        return null;
+      }
+
+      // Cancel any concurrent read-only open for the exact same (session, path) so only 1 tab is created.
+      let cancelledPendingRo = false;
+      for (const [roId, roEntry] of pendingRef.current.entries()) {
+        if (
+          !roEntry.cancelled &&
+          roEntry.hostId === session.hostId &&
+          roEntry.hostSessionId === session.hostSessionId &&
+          roEntry.sftpSessionId === session.id &&
+          roEntry.path === path
+        ) {
+          roEntry.cancelled = true;
+          pendingRef.current.delete(roId);
+          cancelledPendingRo = true;
+          void filesApi.cancelReadOnlyOpen(roEntry.session, roId).catch(() => undefined);
+        }
+      }
+      if (cancelledPendingRo) syncPendingState();
+
+      const activePendingCount = Array.from(pendingRef.current.values()).filter(
+        (item) => !item.cancelled,
+      ).length;
+      const activeEditOpens = Array.from(pendingEditOpenRef.current.values()).filter(
+        (item) => !item.cancelled && item.targetTabId === null,
+      ).length;
+      if (
+        documentsRef.current.length + activePendingCount + activeEditOpens >=
+        MAX_READONLY_DOCUMENTS
+      ) {
+        if (mountedRef.current) {
+          setErrorsByHost((current) => ({
+            ...current,
+            [session.hostId]: `Document limit reached (${MAX_READONLY_DOCUMENTS} open documents application-wide, including hidden hosts). Close a tab before opening another file.`,
+          }));
+        }
+        return null;
+      }
+
+      const requestKey = nextRequestId();
+      const pendingEdit: InternalPendingEditOpen = {
+        requestKey,
+        targetTabId: null,
+        session: ownerTuple(session),
+        path,
+        cancelled: false,
+      };
+      pendingEditOpenRef.current.set(requestKey, pendingEdit);
+
+      try {
+        const result = await filesApi.openText(session, path);
+        const owner = ownerTuple(session);
+        const targetTuple = {
+          hostId: session.hostId,
+          hostSessionId: session.hostSessionId,
+          sftpSessionId: session.id,
+        };
+        const tupleMatches =
+          result.hostId === session.hostId &&
+          result.hostSessionId === session.hostSessionId &&
+          result.sftpSessionId === session.id;
+        const otherEditConflict =
+          Array.from(externalReservationsRef.current.values()).some(
+            (r) => sameSessionTuple(r, targetTuple) && r.path === path,
+          ) ||
+          Array.from(externalEditsRef.current.values()).some(
+            (e) => sameSessionTuple(e, targetTuple) && e.path === path,
+          ) ||
+          Array.from(pendingEditOpenRef.current.values()).some(
+            (item) =>
+              item.requestKey !== requestKey &&
+              !item.cancelled &&
+              sameSessionTuple(
+                {
+                  hostId: item.session.hostId,
+                  hostSessionId: item.session.hostSessionId,
+                  sftpSessionId: item.session.id,
+                },
+                targetTuple,
+              ) &&
+              item.path === path,
+          ) ||
+          documentsRef.current.some(
+            (doc) =>
+              !doc.disconnected &&
+              sameSessionTuple(doc, targetTuple) &&
+              doc.path === path,
+          );
+        if (
+          !mountedRef.current ||
+          pendingEdit.cancelled ||
+          !isSessionLive(session) ||
+          !tupleMatches ||
+          result.path !== path ||
+          documentsRef.current.length >= MAX_READONLY_DOCUMENTS ||
+          otherEditConflict
+        ) {
+          fenceOrDiscardAbandonedAuthority(
+            { hostId: result.hostId, hostSessionId: result.hostSessionId, id: result.sftpSessionId },
+            result.id,
+            result.path,
+            'staleCleanupRequired',
+          );
+          return null;
+        }
+
+        const language = detectRemoteFileLanguage(result.path);
+        const uiTabId = nextRequestId();
+        const authority = allocateAuthority(result.id, owner, result.path);
+        const tab: ReadOnlyDocumentTab = {
+          id: uiTabId,
+          hostId: result.hostId,
+          hostSessionId: result.hostSessionId,
+          sftpSessionId: result.sftpSessionId,
+          path: result.path,
+          displayName: displayNameFromPath(result.path),
+          text: result.text,
+          originalBytes: result.originalBytes,
+          newline: result.newline,
+          bom: result.bom,
+          maxBytes: result.maxBytes,
+          modifiedAt: null,
+          permissions: null,
+          languageId: language.id,
+          languageLabel: language.label,
+          disconnected: false,
+          editable: true,
+          editState: 'editableClean',
+          lastSaveOutcome: 'none',
+          activeSaveOpId: null,
+          refreshPending: false,
+          reloadPending: false,
+          editDocumentId: result.id,
+          retainedAuthority: authority,
+          baselineText: result.text,
+          draftText: result.text,
+          dirty: false,
+          bufferGeneration: 0,
+          modelRevision: 0,
+          savePlan: null,
+          activeTransferJobId: null,
+          editError: null,
+          staleRevision: false,
+          canUndo: false,
+          canRedo: false,
+          lastSavedAt: null,
+          lastSettledSave: null,
+        };
+        commitDocuments([...documentsRef.current, tab]);
+        if (mountedRef.current) {
+          setActiveByHost((current) => ({ ...current, [session.hostId]: tab.id }));
+        }
+        return tab;
+      } catch (reason) {
+        if (mountedRef.current && !pendingEdit.cancelled) {
+          setErrorsByHost((current) => ({
+            ...current,
+            [session.hostId]: applicationError(reason).message,
+          }));
+        }
+        return null;
+      } finally {
+        pendingEditOpenRef.current.delete(requestKey);
+      }
+    },
+    [
+      allocateAuthority,
+      clearHostError,
+      commitDocuments,
+      fenceOrDiscardAbandonedAuthority,
+      hasActiveEditAuthority,
+      isFenceBudgetExhausted,
+      isSessionLive,
+      promoteToEditable,
+      syncPendingState,
+    ],
+  );
+
+  const updateEditableBuffer = useCallback(
+    (
+      documentId: string,
+      nextLfText: string,
+      undoRedo?: { canUndo: boolean; canRedo: boolean },
+    ) => {
+      if (closeAdmissionFrozenRef.current) return;
+      const target = documentsRef.current.find((doc) => doc.id === documentId);
+      if (!target || !target.editable || target.reloadPending || target.editState === 'reloading') {
+        return;
+      }
+
+      if (target.savePlan && nextLfText === target.savePlan.snapshotText) {
+        if (
+          undoRedo &&
+          (target.canUndo !== undoRedo.canUndo || target.canRedo !== undoRedo.canRedo)
+        ) {
+          updateTab(documentId, (doc) => ({
+            ...doc,
+            canUndo: undoRedo.canUndo,
+            canRedo: undoRedo.canRedo,
+          }));
+        }
+        return;
+      }
+
+      const supersededPlan =
+        target.savePlan && nextLfText !== target.savePlan.snapshotText ? target.savePlan : null;
+
+      updateTab(documentId, (doc) => {
+        const nextDirty = nextLfText !== doc.baselineText;
+        const nextGeneration = doc.bufferGeneration + 1;
+        let nextEditState: DocumentEditState = doc.editState;
+        if (
+          doc.editState === 'editableClean' ||
+          doc.editState === 'editableModified' ||
+          doc.editState === 'savePreparation' ||
+          doc.editState === 'saveConfirmed' ||
+          doc.editState === 'saveFailed'
+        ) {
+          nextEditState = nextDirty ? 'editableModified' : 'editableClean';
+        }
+        return {
+          ...doc,
+          draftText: nextLfText,
+          dirty: nextDirty,
+          bufferGeneration: nextGeneration,
+          savePlan: null,
+          editState: nextEditState,
+          canUndo: undoRedo?.canUndo ?? doc.canUndo,
+          canRedo: undoRedo?.canRedo ?? doc.canRedo,
+          editError: doc.editState === 'saveFailed' ? null : doc.editError,
+        };
+      });
+
+      if (supersededPlan) {
+        const expectedAuthGen = target.retainedAuthority?.authorityGeneration ?? null;
+        const expectedEditDocId = target.retainedAuthority?.documentId ?? target.editDocumentId;
+        const fallbackAuth: EditorAuthorityHandle | null =
+          target.retainedAuthority ??
+          (expectedEditDocId
+            ? {
+                documentId: expectedEditDocId,
+                session: ownerTuple(supersededPlan.session),
+                path: target.path,
+                authorityGeneration: expectedAuthGen ?? -1,
+                usable: false,
+                ownershipState: 'staleCleanupRequired',
+              }
+            : null);
+        void filesApi
+          .discardEditorPlan(supersededPlan.session, supersededPlan.plan.id)
+          .then((released) => {
+            if (!released && mountedRef.current) {
+              updateTab(documentId, (doc) => {
+                const docAuthGen = doc.retainedAuthority?.authorityGeneration ?? null;
+                const docEditId = doc.retainedAuthority?.documentId ?? doc.editDocumentId;
+                if (docAuthGen !== expectedAuthGen || docEditId !== expectedEditDocId) {
+                  return doc;
+                }
+                const nextRetained = doc.retainedAuthority
+                  ? {
+                      ...doc.retainedAuthority,
+                      usable: false,
+                      ownershipState: 'staleCleanupRequired' as const,
+                    }
+                  : fallbackAuth;
+                return {
+                  ...doc,
+                  staleRevision: true,
+                  editDocumentId: null,
+                  retainedAuthority: nextRetained,
+                };
+              });
+            }
+          })
+          .catch(() => {
+            if (mountedRef.current) {
+              updateTab(documentId, (doc) => {
+                const docAuthGen = doc.retainedAuthority?.authorityGeneration ?? null;
+                const docEditId = doc.retainedAuthority?.documentId ?? doc.editDocumentId;
+                if (docAuthGen !== expectedAuthGen || docEditId !== expectedEditDocId) {
+                  return doc;
+                }
+                const nextRetained = doc.retainedAuthority
+                  ? {
+                      ...doc.retainedAuthority,
+                      usable: false,
+                      ownershipState: 'staleCleanupRequired' as const,
+                    }
+                  : fallbackAuth;
+                return {
+                  ...doc,
+                  staleRevision: true,
+                  editDocumentId: null,
+                  retainedAuthority: nextRetained,
+                };
+              });
+            }
+          });
+      }
+    },
+    [updateTab],
+  );
+
+  const prepareSave = useCallback(
+    async (documentId: string, session: SftpSessionInfo): Promise<FileOperationPlan | null> => {
+      if (closeAdmissionFrozenRef.current) return null;
+      const target = documentsRef.current.find((doc) => doc.id === documentId);
+      if (
+        !target ||
+        !target.editable ||
+        target.disconnected ||
+        target.refreshPending ||
+        target.reloadPending ||
+        target.activeSaveOpId !== null ||
+        activeSaveAttemptByTabRef.current.has(documentId) ||
+        activeRefreshByTabRef.current.has(documentId) ||
+        activeReloadByTabRef.current.has(documentId) ||
+        !target.editDocumentId ||
+        target.staleRevision ||
+        target.editState === 'openingForEdit' ||
+        target.editState === 'savePreparation' ||
+        target.editState === 'cancellingSave' ||
+        target.editState === 'saving' ||
+        target.editState === 'reloading' ||
+        target.editState === 'conflictDetected' ||
+        target.editState === 'outcomeUnknown'
+      ) {
+        return null;
+      }
+      if (
+        !sameSessionTuple(target, {
+          hostId: session.hostId,
+          hostSessionId: session.hostSessionId,
+          sftpSessionId: session.id,
+        }) ||
+        !isSessionLive(session)
+      ) {
+        updateTab(documentId, (doc) => ({
+          ...doc,
+          editError: 'Cannot prepare save because the SFTP session is no longer current.',
+        }));
+        return null;
+      }
+
+      const validation = validateEditableText(target.draftText, target.newline, target.bom);
+      if (!validation.canSave) {
+        updateTab(documentId, (doc) => ({
+          ...doc,
+          editState: 'saveFailed',
+          editError: validation.reason,
+        }));
+        return null;
+      }
+
+      if (target.savePlan) {
+        bestEffortDiscardPlan(target.savePlan.session, target.savePlan.plan.id);
+      }
+
+      const owner = ownerTuple(session);
+      const snapshotText = target.draftText;
+      const snapshotGeneration = target.bufferGeneration;
+      const editDocumentId = target.editDocumentId;
+      const expectedAuthGen = target.retainedAuthority?.authorityGeneration ?? null;
+      const prepGen = bumpTabGen(documentId);
+
+      updateTab(documentId, (doc) => ({
+        ...doc,
+        editState: 'savePreparation',
+        savePlan: null,
+        editError: null,
+      }));
+
+      try {
+        const plan = await filesApi.planTextSave(owner, editDocumentId, snapshotText);
+        const current = documentsRef.current.find((doc) => doc.id === documentId);
+        if (
+          !mountedRef.current ||
+          !current ||
+          current.disconnected ||
+          opGenByTabRef.current.get(documentId) !== prepGen ||
+          current.editDocumentId !== editDocumentId ||
+          current.editState !== 'savePreparation' ||
+          !isSessionLive(owner) ||
+          current.bufferGeneration !== snapshotGeneration ||
+          current.draftText !== snapshotText
+        ) {
+          bestEffortDiscardPlan(owner, plan.id);
+          if (mountedRef.current && current && !current.disconnected) {
+            updateTab(documentId, (doc) =>
+              doc.editState === 'savePreparation' && doc.savePlan === null
+                ? {
+                    ...doc,
+                    savePlan: null,
+                    editState: doc.dirty ? 'editableModified' : 'editableClean',
+                    editError: 'Document text changed while preparing save. Review save again.',
+                  }
+                : doc,
+            );
+          }
+          return null;
+        }
+
+        const immutablePlan: SavePlanState = {
+          session: owner,
+          plan,
+          snapshotText,
+          bufferGeneration: snapshotGeneration,
+        };
+        updateTab(documentId, (doc) => ({
+          ...doc,
+          editState: 'savePreparation',
+          savePlan: immutablePlan,
+          editError: null,
+        }));
+        return plan;
+      } catch (reason) {
+        const err = applicationError(reason);
+        const isConflict = err.code === 'conflict';
+        updateTab(documentId, (doc) => {
+          if (
+            doc.editState !== 'savePreparation' ||
+            opGenByTabRef.current.get(documentId) !== prepGen ||
+            (doc.retainedAuthority?.authorityGeneration ?? null) !== expectedAuthGen
+          ) {
+            return doc;
+          }
+          const preservedAuthority: EditorAuthorityHandle | null = doc.retainedAuthority
+            ? {
+                ...doc.retainedAuthority,
+                usable: false,
+                ownershipState: 'staleCleanupRequired',
+              }
+            : editDocumentId
+              ? {
+                  documentId: editDocumentId,
+                  session: owner,
+                  path: doc.path,
+                  authorityGeneration: expectedAuthGen ?? -1,
+                  usable: false,
+                  ownershipState: 'staleCleanupRequired',
+                }
+              : null;
+          return {
+            ...doc,
+            savePlan: null,
+            staleRevision: true,
+            editDocumentId: null,
+            retainedAuthority: preservedAuthority,
+            editState: isConflict ? 'conflictDetected' : 'saveFailed',
+            lastSaveOutcome: isConflict ? 'conflict' : 'failed',
+            editError: err.message,
+          };
+        });
+        return null;
+      }
+    },
+    [bumpTabGen, isSessionLive, updateTab],
+  );
+
+  const cancelSavePreparation = useCallback(
+    async (documentId: string): Promise<boolean> => {
+      const target = documentsRef.current.find((doc) => doc.id === documentId);
+      if (!target || target.disconnected || target.editState !== 'savePreparation') {
+        return false;
+      }
+
+      const pendingPlan = target.savePlan;
+      const expectedAuthGen = target.retainedAuthority?.authorityGeneration ?? null;
+      const expectedEditDocId = target.retainedAuthority?.documentId ?? target.editDocumentId;
+      const cancelGen = bumpTabGen(documentId);
+      updateTab(documentId, (doc) => ({
+        ...doc,
+        savePlan: null,
+        editState: 'cancellingSave',
+        editError: null,
+      }));
+
+      let released = true;
+      if (pendingPlan) {
+        const planMatchesOwner = sameSessionTuple(target, {
+          hostId: pendingPlan.session.hostId,
+          hostSessionId: pendingPlan.session.hostSessionId,
+          sftpSessionId: pendingPlan.session.id,
+        });
+        if (!planMatchesOwner) {
+          released = false;
+        } else {
+          try {
+            released = await filesApi.discardEditorPlan(pendingPlan.session, pendingPlan.plan.id);
+          } catch {
+            released = false;
+          }
+        }
+      }
+      updateTab(documentId, (doc) => {
+        if (
+          doc.editState !== 'cancellingSave' ||
+          opGenByTabRef.current.get(documentId) !== cancelGen ||
+          doc.disconnected ||
+          (doc.retainedAuthority?.authorityGeneration ?? null) !== expectedAuthGen ||
+          (doc.retainedAuthority?.documentId ?? doc.editDocumentId) !== expectedEditDocId
+        ) {
+          return doc;
+        }
+        if (!released) {
+          const preservedAuthority: EditorAuthorityHandle | null = doc.retainedAuthority
+            ? {
+                ...doc.retainedAuthority,
+                usable: false,
+                ownershipState: 'staleCleanupRequired',
+              }
+            : expectedEditDocId
+              ? {
+                  documentId: expectedEditDocId,
+                  session: tabSession(doc),
+                  path: doc.path,
+                  authorityGeneration: expectedAuthGen ?? -1,
+                  usable: false,
+                  ownershipState: 'staleCleanupRequired',
+                }
+              : null;
+          return {
+            ...doc,
+            savePlan: null,
+            staleRevision: true,
+            editDocumentId: null,
+            retainedAuthority: preservedAuthority,
+            editState: 'conflictDetected',
+            editError:
+              'Pending save plan expired or was consumed; reload the remote file before saving.',
+          };
+        }
+        return {
+          ...doc,
+          savePlan: null,
+          editState: doc.dirty ? 'editableModified' : 'editableClean',
+          editError: null,
+        };
+      });
+      return released;
+    },
+    [bumpTabGen, updateTab],
+  );
+
+  const executeSave = useCallback(
+    async (documentId: string, session: SftpSessionInfo): Promise<TransferJob | null> => {
+      if (closeAdmissionFrozenRef.current) return null;
+      const target = documentsRef.current.find((doc) => doc.id === documentId);
+      const pending = target?.savePlan ?? null;
+      if (
+        !target ||
+        !pending ||
+        target.disconnected ||
+        target.refreshPending ||
+        target.reloadPending ||
+        target.activeSaveOpId !== null ||
+        target.editState !== 'savePreparation' ||
+        activeSaveAttemptByTabRef.current.has(documentId) ||
+        activeRefreshByTabRef.current.has(documentId) ||
+        activeReloadByTabRef.current.has(documentId)
+      ) {
+        return null;
+      }
+
+      if (
+        !sameSessionTuple(target, {
+          hostId: session.hostId,
+          hostSessionId: session.hostSessionId,
+          sftpSessionId: session.id,
+        }) ||
+        pending.session.id !== session.id ||
+        pending.session.hostSessionId !== session.hostSessionId ||
+        !isSessionLive(session) ||
+        target.bufferGeneration !== pending.bufferGeneration ||
+        target.draftText !== pending.snapshotText
+      ) {
+        bestEffortDiscardPlan(pending.session, pending.plan.id);
+        updateTab(documentId, (doc) => ({
+          ...doc,
+          savePlan: null,
+          editState: doc.disconnected
+            ? 'disconnected'
+            : doc.dirty
+              ? 'editableModified'
+              : 'editableClean',
+          editError:
+            'The approved save snapshot no longer matches the current buffer or session. Prepare save again.',
+        }));
+        return null;
+      }
+
+      const owner = ownerTuple(session);
+      const prevEditDocumentId = target.editDocumentId;
+      const prevAuthority: EditorAuthorityHandle | null =
+        target.retainedAuthority ??
+        (prevEditDocumentId
+          ? {
+              documentId: prevEditDocumentId,
+              session: owner,
+              path: target.path,
+              authorityGeneration: -1,
+              usable: true,
+              ownershipState: 'active',
+            }
+          : null);
+
+      const saveOpId = ++nextSaveOpIdRef.current;
+      const attempt: SaveAttemptRecord = {
+        saveOpId,
+        tabId: documentId,
+        session: owner,
+        path: target.path,
+        authority: prevAuthority,
+        planId: pending.plan.id,
+        snapshotText: pending.snapshotText,
+        snapshotGeneration: pending.bufferGeneration,
+        jobId: null,
+        expectedDestinationDisplay: canonicalDisplayPath(target.path),
+        phase: 'executing',
+        outcome: 'pending',
+        consecutivePollErrors: 0,
+        missingJobPolls: 0,
+        lastPollSeq: pollSeqRef.current,
+      };
+      activeSaveAttemptByTabRef.current.set(documentId, attempt);
+      bumpTabGen(documentId);
+
+      // Establish fresh operation context without disturbing confirmed baselineText/lastSavedAt.
+      updateTab(documentId, (doc) => ({
+        ...doc,
+        editState: 'saving',
+        activeSaveOpId: saveOpId,
+        activeTransferJobId: null,
+        savePlan: null,
+        lastSaveOutcome: 'none',
+        editError: null,
+      }));
+
+      try {
+        const jobs = await filesApi.execute(owner, pending.plan.id);
+        const job = jobs[0];
+
+        if (
+          attempt.phase !== 'executing' ||
+          activeSaveAttemptByTabRef.current.get(documentId)?.saveOpId !== saveOpId
+        ) {
+          return null;
+        }
+
+        if (jobs.length !== 1 || !job) {
+          const ambiguousAuthority: EditorAuthorityHandle | null = prevAuthority
+            ? {
+                ...prevAuthority,
+                usable: false,
+                ownershipState: 'executionAmbiguous',
+              }
+            : null;
+          await settleSaveAttempt(attempt, 'outcomeUnknown', {
+            errorMessage:
+              'Save execution returned an unexpected transfer status. Reload or verify remote content.',
+            retainedAuthorityOverride: ambiguousAuthority,
+          });
+          return null;
+        }
+
+        // FilePlanStore::consume permanently consumed the document authority when queuing this job.
+        attempt.jobId = job.id;
+        attempt.expectedDestinationDisplay = job.destinationDisplay;
+        attempt.phase = 'transferring';
+        updateTab(documentId, (doc) => {
+          if (doc.activeSaveOpId !== saveOpId) return doc;
+          return {
+            ...doc,
+            activeTransferJobId: job.id,
+            editDocumentId: null,
+            retainedAuthority: null,
+          };
+        });
+
+        if (
+          job.state === 'completed' ||
+          job.state === 'failed' ||
+          job.state === 'cancelled' ||
+          job.state === 'outcomeUnknown'
+        ) {
+          await settleTransferJobRecord(attempt, job);
+        }
+        return job;
+      } catch (reason) {
+        if (
+          attempt.phase !== 'executing' ||
+          activeSaveAttemptByTabRef.current.get(documentId)?.saveOpId !== saveOpId
+        ) {
+          return null;
+        }
+        const classification = classifyExecuteRejection(reason);
+        const preservedAuthority: EditorAuthorityHandle | null = prevAuthority
+          ? {
+              ...prevAuthority,
+              usable: false,
+              ownershipState: classification.ownershipState,
+            }
+          : null;
+        await settleSaveAttempt(attempt, classification.outcome, {
+          errorCode: applicationError(reason).code,
+          errorMessage: classification.message,
+          retainedAuthorityOverride: preservedAuthority,
+        });
+        return null;
+      }
+    },
+    [
+      bumpTabGen,
+      isSessionLive,
+      settleSaveAttempt,
+      settleTransferJobRecord,
+      updateTab,
+    ],
+  );
+
+  const reloadDocument = useCallback(
+    async (
+      documentId: string,
+      session: SftpSessionInfo,
+      options?: { allowDirtyDiscard?: boolean },
+    ): Promise<ReadOnlyDocumentTab | null> => {
+      if (closeAdmissionFrozenRef.current) return null;
+      const target = documentsRef.current.find((doc) => doc.id === documentId);
+      if (!target) return null;
+      if (
+        target.editState === 'savePreparation' ||
+        target.savePlan !== null
+      ) {
+        updateTab(documentId, (doc) => ({
+          ...doc,
+          editError: 'Cancel save preparation or complete saving before reloading this document.',
+        }));
+        return null;
+      }
+      if (
+        target.refreshPending ||
+        target.reloadPending ||
+        target.activeSaveOpId !== null ||
+        activeSaveAttemptByTabRef.current.has(documentId) ||
+        activeRefreshByTabRef.current.has(documentId) ||
+        activeReloadByTabRef.current.has(documentId) ||
+        target.editState === 'saving' ||
+        target.editState === 'cancellingSave' ||
+        target.editState === 'openingForEdit' ||
+        target.editState === 'reloading'
+      ) {
+        return null;
+      }
+      if (target.dirty && !options?.allowDirtyDiscard) {
+        updateTab(documentId, (doc) => ({
+          ...doc,
+          editError:
+            'This document has unsaved edits. Save or explicitly confirm discarding changes before reloading.',
+        }));
+        return null;
+      }
+      if (!isSessionLive(session)) {
+        updateTab(documentId, (doc) => ({
+          ...doc,
+          editError: 'Cannot reload because the SFTP session is no longer connected.',
+        }));
+        return null;
+      }
+
+      const owner = ownerTuple(session);
+      const reloadDestKey = mutationDestinationKey(
+        owner.hostId,
+        owner.hostSessionId,
+        owner.id,
+        target.path,
+      );
+      const destinationMutationFenced = unresolvedMutationFencesRef.current.has(reloadDestKey);
+      const isEditableReload =
+        !destinationMutationFenced &&
+        (target.editable ||
+          target.editDocumentId !== null ||
+          target.retainedAuthority !== null ||
+          target.editState === 'conflictDetected' ||
+          target.editState === 'outcomeUnknown' ||
+          target.editState === 'saveFailed' ||
+          target.editState === 'saveConfirmed' ||
+          target.lastSaveOutcome !== 'none');
+      const existingSlotAlreadyReserved =
+        !target.disconnected &&
+        (target.editable ||
+          target.editDocumentId !== null ||
+          target.retainedAuthority !== null ||
+          target.editState === 'outcomeUnknown');
+      if (isEditableReload && !existingSlotAlreadyReserved && isFenceBudgetExhausted()) {
+        updateTab(documentId, (doc) => ({
+          ...doc,
+          editError: `Cannot reopen editable authority while ${MAX_UNRESOLVED_AUTHORITY_FENCES} authority slots are already in use.`,
+        }));
+        return null;
+      }
+
+      const reloadGen = bumpTabGen(documentId);
+      const reloadOp: ReloadOperationRecord = {
+        reloadOpId: ++nextReloadOpIdRef.current,
+        tabId: documentId,
+        session: owner,
+        path: target.path,
+        superseded: false,
+      };
+      activeReloadByTabRef.current.set(documentId, reloadOp);
+      const fallbackRestoreState = (doc: ReadOnlyDocumentTab): DocumentEditState =>
+        doc.disconnected
+          ? 'disconnected'
+          : doc.lastSaveOutcome === 'outcomeUnknown'
+            ? 'outcomeUnknown'
+            : !doc.editable
+              ? 'readOnly'
+              : doc.dirty
+                ? 'editableModified'
+                : 'editableClean';
+
+      updateTab(documentId, (doc) => ({
+        ...doc,
+        reloadPending: true,
+        editState: 'reloading',
+        editError: null,
+      }));
+
+      const releaseReloadRecord = () => {
+        const currentRec = activeReloadByTabRef.current.get(documentId);
+        if (currentRec?.reloadOpId === reloadOp.reloadOpId) {
+          activeReloadByTabRef.current.delete(documentId);
+        }
+      };
+
+      const authorityToDiscard = effectiveTabAuthority(target);
+      if (authorityToDiscard && isSessionLive(authorityToDiscard.session)) {
+        try {
+          await filesApi.discardTextDocument(
+            authorityToDiscard.session,
+            authorityToDiscard.documentId,
+          );
+          removeFenceIfExactGeneration(
+            authorityFenceKey(authorityToDiscard),
+            authorityToDiscard.authorityGeneration,
+          );
+          updateTab(documentId, (doc) => {
+            if (opGenByTabRef.current.get(documentId) !== reloadGen) return doc;
+            if (
+              doc.retainedAuthority &&
+              doc.retainedAuthority.documentId !== authorityToDiscard.documentId
+            ) {
+              return doc;
+            }
+            return {
+              ...doc,
+              savePlan: null,
+              editDocumentId: null,
+              retainedAuthority: null,
+            };
+          });
+        } catch (reason) {
+          releaseReloadRecord();
+          const message = applicationError(reason).message;
+          updateTab(documentId, (doc) =>
+            opGenByTabRef.current.get(documentId) === reloadGen
+              ? {
+                  ...doc,
+                  reloadPending: false,
+                  staleRevision: true,
+                  editDocumentId: null,
+                  editState: doc.disconnected
+                    ? 'disconnected'
+                    : authorityToDiscard.ownershipState === 'executionAmbiguous'
+                      ? 'outcomeUnknown'
+                      : 'conflictDetected',
+                  retainedAuthority: doc.retainedAuthority
+                    ? {
+                        ...doc.retainedAuthority,
+                        usable: false,
+                      }
+                    : {
+                        ...authorityToDiscard,
+                        usable: false,
+                      },
+                  editError: `Could not release active editor authority (${message}). Retry reload or disconnect the session.`,
+                }
+              : doc,
+          );
+          return null;
+        }
+      }
+
+      const afterDiscardTab = documentsRef.current.find((doc) => doc.id === documentId);
+      if (
+        !mountedRef.current ||
+        reloadOp.superseded ||
+        !afterDiscardTab ||
+        opGenByTabRef.current.get(documentId) !== reloadGen ||
+        !isSessionLive(session)
+      ) {
+        releaseReloadRecord();
+        if (mountedRef.current && afterDiscardTab && opGenByTabRef.current.get(documentId) === reloadGen) {
+          updateTab(documentId, (doc) => ({
+            ...doc,
+            reloadPending: false,
+            editState: fallbackRestoreState(doc),
+          }));
+        }
+        return null;
+      }
+
+      if (isEditableReload) {
+        try {
+          const fresh = await filesApi.openText(owner, target.path);
+          releaseReloadRecord();
+          const freshOwner: SessionOwnerTuple = {
+            hostId: fresh.hostId,
+            hostSessionId: fresh.hostSessionId,
+            id: fresh.sftpSessionId,
+          };
+          const currentAfterAwait = documentsRef.current.find((doc) => doc.id === documentId);
+          if (
+            !mountedRef.current ||
+            reloadOp.superseded ||
+            !currentAfterAwait ||
+            opGenByTabRef.current.get(documentId) !== reloadGen ||
+            !isSessionLive(owner) ||
+            fresh.hostId !== owner.hostId ||
+            fresh.hostSessionId !== owner.hostSessionId ||
+            fresh.sftpSessionId !== owner.id ||
+            fresh.path !== target.path
+          ) {
+            fenceOrDiscardAbandonedAuthority(
+              freshOwner,
+              fresh.id,
+              fresh.path,
+              'staleCleanupRequired',
+            );
+            return null;
+          }
+          const freshAuthority = allocateAuthority(fresh.id, freshOwner, fresh.path);
+          let updatedTab: ReadOnlyDocumentTab | null = null;
+          const nextDocs = documentsRef.current.map((doc) => {
+            if (doc.id !== documentId) return doc;
+            updatedTab = {
+              ...doc,
+              hostId: fresh.hostId,
+              hostSessionId: fresh.hostSessionId,
+              sftpSessionId: fresh.sftpSessionId,
+              disconnected: false,
+              text: fresh.text,
+              baselineText: fresh.text,
+              draftText: fresh.text,
+              originalBytes: fresh.originalBytes,
+              newline: fresh.newline,
+              bom: fresh.bom,
+              maxBytes: fresh.maxBytes,
+              editable: true,
+              editState: 'editableClean',
+              lastSaveOutcome: 'none',
+              activeSaveOpId: null,
+              refreshPending: false,
+              reloadPending: false,
+              editDocumentId: fresh.id,
+              retainedAuthority: freshAuthority,
+              dirty: false,
+              bufferGeneration: doc.bufferGeneration + 1,
+              modelRevision: doc.modelRevision + 1,
+              savePlan: null,
+              activeTransferJobId: null,
+              staleRevision: false,
+              editError: null,
+              canUndo: false,
+              canRedo: false,
+            };
+            return updatedTab;
+          });
+          commitDocuments(nextDocs);
+          return updatedTab;
+        } catch (reason) {
+          releaseReloadRecord();
+          updateTab(documentId, (doc) =>
+            opGenByTabRef.current.get(documentId) === reloadGen
+              ? {
+                  ...doc,
+                  reloadPending: false,
+                  savePlan: null,
+                  editDocumentId: null,
+                  staleRevision: true,
+                  editState: fallbackRestoreState({ ...doc, dirty: doc.draftText !== doc.baselineText }),
+                  editError: applicationError(reason).message,
+                }
+              : doc,
+          );
+          return null;
+        }
+      }
+
+      // Clean read-only reload path.
+      const requestId = nextRequestId();
+      try {
+        const freshRo = await filesApi.openReadOnly(owner, requestId, target.path);
+        releaseReloadRecord();
+        const currentAfterRo = documentsRef.current.find((doc) => doc.id === documentId);
+        if (
+          !mountedRef.current ||
+          reloadOp.superseded ||
+          !currentAfterRo ||
+          opGenByTabRef.current.get(documentId) !== reloadGen ||
+          !isSessionLive(owner) ||
+          freshRo.hostId !== owner.hostId ||
+          freshRo.hostSessionId !== owner.hostSessionId ||
+          freshRo.sftpSessionId !== owner.id ||
+          freshRo.path !== target.path
+        ) {
+          return null;
+        }
+        let updatedTab: ReadOnlyDocumentTab | null = null;
+        const stillFenced = unresolvedMutationFencesRef.current.has(reloadDestKey);
+        const nextDocs = documentsRef.current.map((doc) => {
+          if (doc.id !== documentId) return doc;
+          updatedTab = {
+            ...doc,
+            hostId: freshRo.hostId,
+            hostSessionId: freshRo.hostSessionId,
+            sftpSessionId: freshRo.sftpSessionId,
+            disconnected: false,
+            text: freshRo.text,
+            baselineText: freshRo.text,
+            draftText: freshRo.text,
+            originalBytes: freshRo.originalBytes,
+            newline: freshRo.newline,
+            bom: freshRo.bom,
+            maxBytes: freshRo.maxBytes,
+            modifiedAt: freshRo.modifiedAt,
+            permissions: freshRo.permissions,
+            editable: false,
+            editDocumentId: null,
+            retainedAuthority: null,
+            savePlan: null,
+            activeSaveOpId: null,
+            activeTransferJobId: null,
+            editState: stillFenced ? 'outcomeUnknown' : 'readOnly',
+            reloadPending: false,
+            lastSaveOutcome: stillFenced ? 'outcomeUnknown' : 'none',
+            staleRevision: stillFenced,
+            dirty: false,
+            bufferGeneration: doc.bufferGeneration + 1,
+            modelRevision: doc.modelRevision + 1,
+            editError: stillFenced
+              ? 'Reloaded remote file for read-only inspection. Write access remains locked while the previous save outcome is unresolved.'
+              : null,
+          };
+          return updatedTab;
+        });
+        commitDocuments(nextDocs);
+        return updatedTab;
+      } catch (reason) {
+        releaseReloadRecord();
+        const stillFenced = unresolvedMutationFencesRef.current.has(reloadDestKey);
+        updateTab(documentId, (doc) =>
+          opGenByTabRef.current.get(documentId) === reloadGen
+            ? {
+                ...doc,
+                reloadPending: false,
+                editState: stillFenced
+                  ? 'outcomeUnknown'
+                  : doc.disconnected
+                    ? 'disconnected'
+                    : 'readOnly',
+                editError: applicationError(reason).message,
+              }
+            : doc,
+        );
+        return null;
+      }
+    },
+    [
+      allocateAuthority,
+      bumpTabGen,
+      commitDocuments,
+      fenceOrDiscardAbandonedAuthority,
+      isFenceBudgetExhausted,
+      isSessionLive,
+      removeFenceIfExactGeneration,
+      updateTab,
+    ],
+  );
+
+  const discardChanges = useCallback(
+    async (documentId: string): Promise<boolean> => {
+      if (closeAdmissionFrozenRef.current) return false;
+      const target = documentsRef.current.find((doc) => doc.id === documentId);
+      if (!target) {
+        return false;
+      }
+      if (
+        target.editState === 'savePreparation' ||
+        target.savePlan !== null
+      ) {
+        updateTab(documentId, (doc) => ({
+          ...doc,
+          editError: 'Cancel save preparation or complete saving before discarding changes.',
+        }));
+        return false;
+      }
+      if (
+        target.refreshPending ||
+        target.reloadPending ||
+        target.activeSaveOpId !== null ||
+        activeSaveAttemptByTabRef.current.has(documentId) ||
+        activeRefreshByTabRef.current.has(documentId) ||
+        activeReloadByTabRef.current.has(documentId) ||
+        target.editState === 'saving' ||
+        target.editState === 'cancellingSave' ||
+        target.editState === 'openingForEdit' ||
+        target.editState === 'reloading'
+      ) {
+        return false;
+      }
+      return updateTab(documentId, (doc) => {
+        const restoredState: DocumentEditState =
+          doc.editState === 'outcomeUnknown' || doc.lastSaveOutcome === 'outcomeUnknown'
+            ? 'outcomeUnknown'
+            : doc.disconnected
+              ? 'disconnected'
+              : !doc.editable
+                ? 'readOnly'
+                : doc.staleRevision
+                  ? 'conflictDetected'
+                  : 'editableClean';
+        return {
+          ...doc,
+          draftText: doc.baselineText,
+          dirty: false,
+          bufferGeneration: doc.bufferGeneration + 1,
+          modelRevision: doc.modelRevision + 1,
+          savePlan: null,
+          editDocumentId: doc.editDocumentId,
+          retainedAuthority: doc.retainedAuthority,
+          staleRevision: doc.staleRevision,
+          editState: restoredState,
+          editError: null,
+          canUndo: false,
+          canRedo: false,
+        };
+      });
+    },
+    [updateTab],
   );
 
   const api = useMemo<RegistryApi>(
@@ -407,14 +5006,53 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       pendingOpens,
       activeByHost,
       errorsByHost,
+      unresolvedMutationFences,
+      closeAdmissionFrozen,
+      isCloseAdmissionFrozen,
       openDocument,
+      openEditableDocument,
+      promoteToEditable,
+      updateEditableBuffer,
+      prepareSave,
+      cancelSavePreparation,
+      executeSave,
+      reloadDocument,
+      discardChanges,
+      syncTransfers,
+      reserveExternalEdit,
+      commitExternalEdit,
+      releaseExternalEdit,
+      abandonExternalEdit,
+      abandonExternalAuthority,
+      registerExternalEdit,
+      unregisterExternalEdit,
+      beginExternalOperation,
+      setExternalApprovalPending,
+      bindExternalTransferJob,
+      settleExternalSave,
+      endExternalOperation,
+      replaceExternalAuthority,
+      retireExternalEdit,
+      hasUnresolvedMutationFence,
+      hasActiveEditAuthority,
+      canCloseTab,
+      canPurgeHost,
+      getUnsavedWorkSummary,
+      getProtectedWorkSnapshot,
+      getHostProtectedWork,
+      setExternalEditDirty,
+      protectedWorkVersion,
+      setCloseAdmissionFrozen,
+      getLifecycleDiagnostics,
       cancelOpen,
       selectDocument,
       setDocumentLanguage,
       closeDocument,
       closeHostDocuments,
       clearHostError,
-      syncHostConnection,
+      syncHostConnection: syncHostConnection as RegistryApi['syncHostConnection'],
+      registerHost,
+      syncRegisteredHosts,
       purgeHost,
     }),
     [
@@ -422,7 +5060,44 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       pendingOpens,
       activeByHost,
       errorsByHost,
+      unresolvedMutationFences,
+      closeAdmissionFrozen,
+      isCloseAdmissionFrozen,
       openDocument,
+      openEditableDocument,
+      promoteToEditable,
+      updateEditableBuffer,
+      prepareSave,
+      cancelSavePreparation,
+      executeSave,
+      reloadDocument,
+      discardChanges,
+      syncTransfers,
+      reserveExternalEdit,
+      commitExternalEdit,
+      releaseExternalEdit,
+      abandonExternalEdit,
+      abandonExternalAuthority,
+      registerExternalEdit,
+      unregisterExternalEdit,
+      beginExternalOperation,
+      setExternalApprovalPending,
+      bindExternalTransferJob,
+      settleExternalSave,
+      endExternalOperation,
+      replaceExternalAuthority,
+      retireExternalEdit,
+      hasUnresolvedMutationFence,
+      hasActiveEditAuthority,
+      canCloseTab,
+      canPurgeHost,
+      getUnsavedWorkSummary,
+      getProtectedWorkSnapshot,
+      getHostProtectedWork,
+      setExternalEditDirty,
+      protectedWorkVersion,
+      setCloseAdmissionFrozen,
+      getLifecycleDiagnostics,
       cancelOpen,
       selectDocument,
       setDocumentLanguage,
@@ -430,6 +5105,8 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       closeHostDocuments,
       clearHostError,
       syncHostConnection,
+      registerHost,
+      syncRegisteredHosts,
       purgeHost,
     ],
   );

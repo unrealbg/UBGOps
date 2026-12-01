@@ -43,6 +43,7 @@ pub struct Application {
     pub(crate) remote_operations: RemoteOperationFoundation,
     rotation_plans: Mutex<HashMap<HostId, RotationAuthority>>,
     sessions: Mutex<HashMap<HostId, Arc<SessionSlot>>>,
+    pub(crate) observation_revision: std::sync::atomic::AtomicU64,
     mutation: Mutex<()>,
     _profile_lock: Option<File>,
 }
@@ -145,9 +146,35 @@ impl Application {
             remote_operations: RemoteOperationFoundation::default(),
             rotation_plans: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            observation_revision: std::sync::atomic::AtomicU64::new(1),
             mutation: Mutex::new(()),
             _profile_lock: Some(lock),
         })
+    }
+    pub const MAX_JS_SAFE_OBSERVATION_REVISION: u64 = 9_007_199_254_740_991;
+
+    pub(crate) fn next_observation_revision(&self) -> Result<u64, AppError> {
+        let mut current = self
+            .observation_revision
+            .load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            if current == 0 || current > Self::MAX_JS_SAFE_OBSERVATION_REVISION {
+                return Err(AppError::new(
+                    ErrorCode::Policy,
+                    "Session observation revision space exhausted.",
+                ));
+            }
+            let next = current + 1;
+            match self.observation_revision.compare_exchange_weak(
+                current,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(current),
+                Err(observed) => current = observed,
+            }
+        }
     }
     async fn slot(&self, id: HostId) -> Arc<SessionSlot> {
         self.sessions
@@ -269,6 +296,7 @@ impl Application {
             data.transport = None;
             data.connection_id = None;
             data.view = HostSession::disconnected(data.view.host_id);
+            data.view.observation_revision = self.next_observation_revision()?;
         }
         Ok(())
     }

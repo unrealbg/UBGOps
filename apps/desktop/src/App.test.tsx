@@ -121,7 +121,8 @@ describe('unified SSH workspace', () => {
       hostSessionId: connected.hostSessionId!, label: 'Shell', size, state: 'open', error: null }));
     vi.mocked(filesApi.open).mockImplementation(async (id) => ({ id: `${id}-sftp`, hostId: id,
       hostSessionId: connected.hostSessionId!, protocolVersion: 3, rootPath: '/synthetic', extensions: [],
-      limits: { maxPacketBytes: '262144', maxReadBytes: '65536', maxWriteBytes: '65536', maxOpenHandles: '64', clientChunkBytes: '65536', listingEntryCap: 5000 } }));
+      limits: { maxPacketBytes: '262144', maxReadBytes: '65536', maxWriteBytes: '65536', maxOpenHandles: '64', clientChunkBytes: '65536', listingEntryCap: 5000 },
+      observationRevision: 3 }));
     vi.mocked(filesApi.list).mockImplementation(async (session, path) => ({ hostId: session.hostId,
       hostSessionId: session.hostSessionId, sftpSessionId: session.id, path, partial: false, entryCap: 5000,
       entries: [{ name: 'synthetic-file', displayName: 'synthetic-file', path: `${path}/synthetic-file`,
@@ -861,6 +862,7 @@ describe('workspace flows', () => {
         clientChunkBytes: '65536',
         listingEntryCap: 5000,
       },
+      observationRevision: 3,
     }));
     vi.mocked(filesApi.list).mockImplementation(async (session, path) => ({
       hostId: session.hostId,
@@ -958,6 +960,7 @@ describe('workspace flows', () => {
         clientChunkBytes: '65536',
         listingEntryCap: 5000,
       },
+      observationRevision: 3,
     }));
     vi.mocked(filesApi.list).mockImplementation(async (session, path) => ({
       hostId: session.hostId,
@@ -1091,6 +1094,7 @@ describe('workspace flows', () => {
         clientChunkBytes: '65536',
         listingEntryCap: 5000,
       },
+      observationRevision: 3,
     }));
     vi.mocked(filesApi.list).mockImplementation(async (session, path) => ({
       hostId: session.hostId,
@@ -1147,7 +1151,7 @@ describe('workspace flows', () => {
     expect(shellRoot).toHaveClass('app-shell--editor-focus');
 
     // Disconnect and reconnect while focused: visible Exit focus control remains accessible.
-    sessionsByHost[host.id] = disconnected;
+    sessionsByHost[host.id] = { ...disconnected, observationRevision: 4 };
     await act(async () => {
       await client.invalidateQueries({ queryKey: ['sessions', host.id] });
     });
@@ -1155,7 +1159,11 @@ describe('workspace flows', () => {
     expect(shellRoot).toHaveClass('app-shell--editor-focus');
     expect(screen.getByRole('button', { name: 'Exit focus' })).toBeInTheDocument();
 
-    sessionsByHost[host.id] = { ...connected, hostSessionId: 'session-reconnected' };
+    sessionsByHost[host.id] = {
+      ...connected,
+      hostSessionId: 'session-reconnected',
+      observationRevision: 5,
+    };
     await act(async () => {
       await client.invalidateQueries({ queryKey: ['sessions', host.id] });
     });

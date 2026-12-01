@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type {
   ConflictPolicy, FileOperationPlan, Host, RemoteEntry, RemoteTextDocument, SftpSessionInfo, TransferJob,
 } from '@ubgops/protocol';
@@ -9,6 +9,7 @@ import { Icon } from '../../components/Icon';
 import { buildRemoteBreadcrumbs, parentRemotePath } from './remotePath';
 import { RemoteTextEditor } from './RemoteTextEditor';
 import { ReadOnlyEditorPanel } from '../editor/ReadOnlyEditorPanel';
+import { isValidObservationRevision } from '../editor/editorLifecycle';
 import {
   ReadOnlyEditorProvider,
   useOptionalReadOnlyEditor,
@@ -258,6 +259,15 @@ function FilesWorkspaceInner({
       }
       activeSession.current = session;
       setSftp(session);
+      registry.syncHostConnection({
+        hostId: session.hostId,
+        connected: true,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        sftpChannelState: 'active',
+        observationRevision: session.observationRevision,
+        authoritative: true,
+      });
       void loadDirectory(
         session,
         listing?.path ?? session.rootPath,
@@ -275,9 +285,62 @@ function FilesWorkspaceInner({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [host.id, hostSessionId, connected, connectionOwner, visible]);
 
+  const backendData = connection.data;
   useEffect(() => {
-    registry.syncHostConnection(host.id, connected, hostSessionId, ownsConnection ? sftp.id : null);
-  }, [registry, host.id, connected, hostSessionId, ownsConnection, sftp]);
+    if (
+      !backendData ||
+      connection.isError ||
+      backendData.hostId !== host.id ||
+      !isValidObservationRevision(backendData.observationRevision)
+    ) {
+      return;
+    }
+    const channelRetiredByBackend =
+      sftp !== null &&
+      backendData.observationRevision > sftp.observationRevision &&
+      (!connected ||
+        backendData.hostSessionId !== sftp.hostSessionId ||
+        backendData.sftpChannel.state === 'absent' ||
+        backendData.sftpChannel.state === 'retired' ||
+        (backendData.sftpChannel.state === 'active' &&
+          backendData.sftpChannel.sftpSessionId !== sftp.id));
+    if (channelRetiredByBackend) {
+      requestGeneration.current += 1;
+      approvalGeneration.current += 1;
+      activeSession.current = null;
+      approvalRef.current = null;
+      registry.syncHostConnection({
+        hostId: host.id,
+        connected,
+        hostSessionId,
+        sftpSessionId: backendData.sftpChannel.sftpSessionId,
+        sftpChannelState: backendData.sftpChannel.state,
+        observationRevision: backendData.observationRevision,
+        authoritative: true,
+      });
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (!active) return;
+        setSftp(null);
+        setApproval(null);
+        if (listing) setStale(true);
+      });
+      return () => { active = false; };
+    }
+    const sessionActiveNewer =
+      ownsConnection && sftp !== null && sftp.observationRevision >= backendData.observationRevision;
+    registry.syncHostConnection({
+      hostId: host.id,
+      connected: sessionActiveNewer ? true : connected,
+      hostSessionId: sessionActiveNewer ? sftp.hostSessionId : hostSessionId,
+      sftpSessionId: sessionActiveNewer ? sftp.id : backendData.sftpChannel.sftpSessionId,
+      sftpChannelState: sessionActiveNewer ? 'active' : backendData.sftpChannel.state,
+      observationRevision: sessionActiveNewer
+        ? sftp.observationRevision
+        : backendData.observationRevision,
+      authoritative: true,
+    });
+  }, [registry, host.id, backendData, connection.isError, connected, hostSessionId, ownsConnection, sftp, listing]);
 
   useEffect(() => {
     if (!visible || !connected) return;
@@ -392,32 +455,86 @@ function FilesWorkspaceInner({
   async function showProperties(entry: RemoteEntry) {
     try { setProperties(await filesApi.properties(owner(), entry.path)); } catch (reason) { setError(applicationError(reason).message); }
   }
+  const {
+    registerExternalEdit,
+    unregisterExternalEdit,
+    setExternalEditDirty,
+  } = registry;
+
+  useEffect(() => {
+    registry.syncTransfers(transfers);
+  }, [registry, transfers]);
+
+  useEffect(() => {
+    if (!editor) return;
+    registerExternalEdit(
+      { hostId: editor.hostId, hostSessionId: editor.hostSessionId, id: editor.sftpSessionId },
+      editor.path,
+      editor.id,
+    );
+    return () => {
+      unregisterExternalEdit(editor.id);
+    };
+  }, [editor, registerExternalEdit, unregisterExternalEdit]);
+
+  const handleExternalDirtyChange = useCallback(
+    (dirty: boolean) => {
+      if (editor) {
+        setExternalEditDirty(editor.id, dirty);
+      }
+    },
+    [editor, setExternalEditDirty],
+  );
+
   async function openEditor(entry: RemoteEntry) {
-    if (entry.kind !== 'file' || editor || openingEditorGuard.current) return;
+    if (entry.kind !== 'file' || editor || openingEditorGuard.current || registry.isCloseAdmissionFrozen()) return;
+    const precheckSession = owner();
+    const reservationId = registry.reserveExternalEdit(precheckSession, entry.path);
+    if (!reservationId) {
+      setError('This file already has an active editable Monaco session. Close or save it before opening the modal editor.');
+      return;
+    }
     openingEditorGuard.current = true;
     setOpeningEditor(true);
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
+    let committed = false;
+    let handedOffToAbandon = false;
     try {
       session = owner(); generation = approvalGeneration.current;
       const document = await filesApi.openText(session, entry.path);
-      if (mounted.current && visibleNow.current && isCurrent(session, generation) &&
+      if (mounted.current && visibleNow.current && !registry.isCloseAdmissionFrozen() && isCurrent(session, generation) &&
           document.hostId === session.hostId && document.hostSessionId === session.hostSessionId &&
-          document.sftpSessionId === session.id) {
+          document.sftpSessionId === session.id &&
+          registry.commitExternalEdit(reservationId, document.id)) {
+        committed = true;
         setEditor(document);
         onTextEditorOpenChange?.(true);
         onExitEditorFocus?.();
+      } else {
+        handedOffToAbandon = true;
+        registry.abandonExternalEdit(reservationId, document);
       }
-      else void filesApi.discardTextDocument({ hostId: document.hostId, hostSessionId: document.hostSessionId,
-        id: document.sftpSessionId }, document.id).catch(() => undefined);
     } catch (reason) { if (mounted.current && session && isCurrent(session, generation)) setError(applicationError(reason).message); }
-    finally { openingEditorGuard.current = false; if (mounted.current) setOpeningEditor(false); }
+    finally {
+      if (!committed && !handedOffToAbandon) {
+        registry.releaseExternalEdit(reservationId);
+      }
+      openingEditorGuard.current = false;
+      if (mounted.current) setOpeningEditor(false);
+    }
   }
   async function viewReadOnly(entry: RemoteEntry) {
     if (entry.kind !== 'file' || editor || !sftp || !connected || !ownsConnection || stale) return;
     setError(null);
     updateViewerOpen(true);
     await registry.openDocument(sftp, entry.path);
+  }
+  async function openInMonaco(entry: RemoteEntry) {
+    if (entry.kind !== 'file' || editor || !sftp || !connected || !ownsConnection || stale) return;
+    setError(null);
+    updateViewerOpen(true);
+    await registry.openEditableDocument(sftp, entry.path);
   }
   async function retry(job: TransferJob) {
     let session: SftpSessionInfo | null = null;
@@ -677,6 +794,7 @@ function FilesWorkspaceInner({
         <Button disabled={!canMutate} onClick={() => void upload()}>Upload files…</Button>
         <Button disabled={!canMutate || !selectedEntries.some((entry) => entry.kind === 'file')} onClick={() => void download()}>Download selected…</Button>
         <Button disabled={!canMutate || !!editor || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) void viewReadOnly(entry); }}>View (Read-only)</Button>
+        <Button disabled={!canMutate || !!editor || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) void openInMonaco(entry); }}>Edit in Monaco</Button>
         <Button disabled={!canMutate || !!editor || openingEditor || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) void openEditor(entry); }}>Edit</Button>
         <Button disabled={!canMutate} onClick={() => setDialog({ type: 'mkdir', value: '' })}>New directory</Button>
         <Button disabled={!canMutate || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) setDialog({ type: 'rename', entry, value: entry.name }); }}>Rename</Button>
@@ -697,7 +815,7 @@ function FilesWorkspaceInner({
       )}
       </div>
       )}
-      {editor ? <RemoteTextEditor initial={editor} host={host} session={sftp} connected={connected} visible={visible} transfers={transfers} onClose={() => { setEditor(null); onTextEditorOpenChange?.(false); }} /> : showReadOnlyViewer ? (
+      {editor ? <RemoteTextEditor initial={editor} host={host} session={sftp} connected={connected} visible={visible} transfers={transfers} onDirtyChange={handleExternalDirtyChange} onDocumentChange={(nextDocument) => setEditor(nextDocument)} onClose={() => { setEditor(null); onTextEditorOpenChange?.(false); }} /> : showReadOnlyViewer ? (
         <ReadOnlyEditorPanel
           hostDisplayName={host.displayName}
           tabs={hostTabs}
@@ -705,12 +823,23 @@ function FilesWorkspaceInner({
           activeTab={activeHostTab}
           pendingOpens={hostPending}
           error={hostViewerError}
+          hostConnected={connected && ownsConnection && !stale}
+          canPromoteToEditable={canMutate && !editor}
           onSelectTab={(documentId) => registry.selectDocument(host.id, documentId)}
           onChangeLanguage={registry.setDocumentLanguage}
+          onCanCloseTab={(documentId) => registry.canCloseTab(documentId)}
           onCloseTab={(documentId) => {
             const remainingTabs = hostTabs.filter((tab) => tab.id !== documentId);
-            registry.closeDocument(documentId);
-            if (remainingTabs.length === 0) {
+            if (registry.closeDocument(documentId) && remainingTabs.length === 0) {
+              onExitEditorFocus?.();
+              if (hostPending.length === 0 && !hostViewerError) {
+                updateViewerOpen(false);
+              }
+            }
+          }}
+          onConfirmForceCloseTab={(documentId) => {
+            const remainingTabs = hostTabs.filter((tab) => tab.id !== documentId);
+            if (registry.closeDocument(documentId, { confirmDiscard: true }) && remainingTabs.length === 0) {
               onExitEditorFocus?.();
               if (hostPending.length === 0 && !hostViewerError) {
                 updateViewerOpen(false);
@@ -718,13 +847,45 @@ function FilesWorkspaceInner({
             }
           }}
           onCloseAllHostTabs={() => {
-            registry.closeHostDocuments(host.id);
-            registry.clearHostError(host.id);
-            onExitEditorFocus?.();
-            if (hostPending.length === 0) {
-              updateViewerOpen(false);
+            if (registry.closeHostDocuments(host.id)) {
+              registry.clearHostError(host.id);
+              onExitEditorFocus?.();
+              if (hostPending.length === 0) {
+                updateViewerOpen(false);
+              }
             }
           }}
+          onConfirmForceCloseHostTabs={() => {
+            if (registry.closeHostDocuments(host.id, { confirmDiscard: true })) {
+              registry.clearHostError(host.id);
+              onExitEditorFocus?.();
+              if (hostPending.length === 0) {
+                updateViewerOpen(false);
+              }
+            }
+          }}
+          onPromoteToEditable={(documentId) => {
+            if (sftp && canMutate) {
+              void registry.promoteToEditable(documentId, sftp);
+            }
+          }}
+          onBufferChange={(documentId, nextLfText, undoRedo) => {
+            registry.updateEditableBuffer(documentId, nextLfText, undoRedo);
+          }}
+          onPrepareSave={(documentId) => {
+            if (!sftp || !canMutate) return Promise.resolve(null);
+            return registry.prepareSave(documentId, sftp);
+          }}
+          onCancelSaveApproval={(documentId) => registry.cancelSavePreparation(documentId)}
+          onApproveSave={(documentId) => {
+            if (!sftp || !canMutate) return Promise.resolve(null);
+            return registry.executeSave(documentId, sftp);
+          }}
+          onReloadDocument={(documentId, options) => {
+            if (!sftp || !canMutate) return Promise.resolve(null);
+            return registry.reloadDocument(documentId, sftp, options);
+          }}
+          onDiscardChanges={(documentId) => registry.discardChanges(documentId)}
           onCancelPending={(requestId) => { void registry.cancelOpen(host.id, requestId); }}
           onDismissError={() => {
             registry.clearHostError(host.id);
@@ -785,13 +946,22 @@ function FilesWorkspaceInner({
               <td>{entry.kind}</td><td>{entry.sizeBytes ?? 'Unknown'}</td><td>{entry.modifiedAt ? new Date(entry.modifiedAt).toLocaleString() : 'Unknown'}</td><td>{entry.permissions ?? 'Unknown'}</td>
               <td className="files-row-actions">
                 {!compact && entry.kind === 'file' && (
-                  <button
-                    type="button"
-                    disabled={!canMutate || !!editor}
-                    onClick={() => void viewReadOnly(entry)}
-                  >
-                    View
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={!canMutate || !!editor}
+                      onClick={() => void viewReadOnly(entry)}
+                    >
+                      View
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canMutate || !!editor}
+                      onClick={() => void openInMonaco(entry)}
+                    >
+                      Edit in Monaco
+                    </button>
+                  </>
                 )}
                 <button onClick={() => void showProperties(entry)}>Properties</button>
               </td>

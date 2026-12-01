@@ -11,15 +11,54 @@ impl Application {
         self.repository.get(id)?;
         let slot = self.slot(id).await;
         let needs_remote_close = {
-            let data = slot.data.lock().await;
-            data.transport
-                .as_ref()
-                .is_some_and(|transport| transport.is_closed())
+            let mut data = slot.data.lock().await;
+            if data.transport.as_ref().is_some_and(|t| t.is_closed())
                 && data.view.state == ConnectionState::Connected
+            {
+                true
+            } else {
+                let mut sessions = self.sftp_sessions.lock().await;
+                if data.view.state == ConnectionState::Connected {
+                    match sessions.get(&id).cloned() {
+                        Some(client)
+                            if Some(client.info().host_session_id) == data.connection_id =>
+                        {
+                            let sftp_id = client.info().id;
+                            if client.is_retired() {
+                                self.read_only_ops.seal_sftp_channel(sftp_id);
+                                sessions.remove(&id);
+                                data.view.sftp_channel =
+                                    SftpChannelObservation::retired(Some(sftp_id));
+                                data.view.observation_revision =
+                                    self.next_observation_revision()?;
+                            } else {
+                                let desired = SftpChannelObservation::active(sftp_id);
+                                if data.view.sftp_channel != desired {
+                                    data.view.sftp_channel = desired;
+                                    data.view.observation_revision =
+                                        self.next_observation_revision()?;
+                                }
+                            }
+                        }
+                        _ => {
+                            if data.view.sftp_channel.state == SftpChannelState::Active {
+                                data.view.sftp_channel = SftpChannelObservation::retired(
+                                    data.view.sftp_channel.sftp_session_id,
+                                );
+                                data.view.observation_revision =
+                                    self.next_observation_revision()?;
+                            }
+                        }
+                    }
+                }
+                drop(sessions);
+                if data.view.observation_revision == 0 {
+                    data.view.observation_revision = self.next_observation_revision()?;
+                }
+                return Ok(data.view.clone());
+            }
         };
-        if !needs_remote_close {
-            return Ok(slot.data.lock().await.view.clone());
-        }
+        let _ = needs_remote_close;
         let _host_operation = self.remote_operations.lifecycle_guard(id).await?;
         let mut data = slot.data.lock().await;
         let closed_connection = if data.transport.as_ref().is_some_and(|t| t.is_closed())
@@ -38,6 +77,8 @@ impl Application {
             ));
             data.view.discovery = None;
             data.view.capabilities.clear();
+            data.view.sftp_channel = SftpChannelObservation::absent();
+            data.view.observation_revision = self.next_observation_revision()?;
             connection_id
         } else {
             None
@@ -48,6 +89,7 @@ impl Application {
             self.clear_monitor(id).await;
         }
         if let Some(connection_id) = closed_connection {
+            self.read_only_ops.cancel_session(id, connection_id);
             self.remote_operations.revoke_session(id, connection_id)?;
             self.service_observations
                 .revoke_session(id, connection_id)?;
@@ -87,8 +129,12 @@ impl Application {
             ConnectionState::Connecting | ConnectionState::Connected
         ) {
             data.view.state = state.transition(ConnectionState::Disconnecting)?;
+            data.view.observation_revision = self.next_observation_revision()?;
         }
         drop(data);
+        if let Some(connection_id) = connection_id {
+            self.read_only_ops.cancel_session(id, connection_id);
+        }
         self.clear_monitor(id).await;
         Ok(DisconnectWork {
             started,
@@ -116,6 +162,7 @@ impl Application {
         let transport = data.transport.take();
         data.connection_id = None;
         data.view = HostSession::disconnected(id);
+        data.view.observation_revision = self.next_observation_revision()?;
         drop(data);
         if let Some(transport) = transport {
             transport.disconnect().await?;

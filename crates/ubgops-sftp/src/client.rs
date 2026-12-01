@@ -302,6 +302,7 @@ impl RawSftpClient {
                 extensions,
                 limits,
                 root_path: root,
+                observation_revision: 0,
             },
             extension_map,
             read_chunk,

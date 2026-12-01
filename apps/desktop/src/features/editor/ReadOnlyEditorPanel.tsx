@@ -1,5 +1,5 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Button, Notice, Spinner } from '@ubgops/ui';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Button, Modal, Notice, Spinner } from '@ubgops/ui';
 import { Icon } from '../../components/Icon';
 import type { MonacoViewerHandle } from './MonacoViewerSurface';
 import { SUPPORTED_LANGUAGES } from './languageDetection';
@@ -7,6 +7,7 @@ import {
   MAX_READONLY_DOCUMENTS,
   type PendingReadOnlyOpen,
   type ReadOnlyDocumentTab,
+  useOptionalReadOnlyEditor,
 } from './ReadOnlyEditorRegistry';
 
 const LazyMonacoViewerSurface = lazy(() => import('./MonacoViewerSurface'));
@@ -20,10 +21,94 @@ export interface QuickOpenRemoteFile {
   readonly sizeBytes: string | null;
 }
 
+type SaveAndCloseIntent =
+  | {
+      readonly phase: 'preparing';
+      readonly tabId: string;
+      readonly baselineBufferGeneration: number;
+      readonly authorityDocumentId: string | null;
+      readonly initialLastSaveOpId: number;
+    }
+  | {
+      readonly phase: 'executing';
+      readonly tabId: string;
+      readonly approvedBufferGeneration: number;
+      readonly approvedSnapshotText: string;
+      readonly authorityDocumentId: string | null;
+      readonly initialLastSaveOpId: number;
+    };
+
+type ConfirmDialogState =
+  | { type: 'closeTab'; tab: ReadOnlyDocumentTab }
+  | { type: 'closeAll' }
+  | { type: 'reload'; tab: ReadOnlyDocumentTab }
+  | { type: 'discardChanges'; tab: ReadOnlyDocumentTab }
+  | null;
+
 function basenameDisplay(displayPath: string): string {
   const trimmed = displayPath.trimEnd();
   const slash = trimmed.lastIndexOf('/');
   return slash >= 0 && slash < trimmed.length - 1 ? trimmed.slice(slash + 1) : trimmed;
+}
+
+function getAuthorityStatusLabel(tab: ReadOnlyDocumentTab): {
+  label: string;
+  tone: 'neutral' | 'accent' | 'warning' | 'danger' | 'success';
+  stateKey: string;
+} {
+  if (tab.disconnected || tab.editState === 'disconnected') {
+    return { label: 'Disconnected', tone: 'warning', stateKey: 'disconnected' };
+  }
+  if (tab.reloadPending || tab.editState === 'reloading') {
+    return { label: 'Reloading', tone: 'accent', stateKey: 'reloading' };
+  }
+  if (tab.refreshPending) {
+    return { label: 'Refreshing authority', tone: 'accent', stateKey: 'refreshingAuthority' };
+  }
+  if (tab.editState === 'openingForEdit') {
+    return { label: 'Opening for edit', tone: 'accent', stateKey: 'openingForEdit' };
+  }
+  if (tab.editState === 'savePreparation') {
+    return tab.savePlan
+      ? { label: 'Awaiting approval', tone: 'accent', stateKey: 'awaitingApproval' }
+      : { label: 'Preparing save', tone: 'accent', stateKey: 'preparingSave' };
+  }
+  if (tab.editState === 'cancellingSave') {
+    return { label: 'Cancelling preparation', tone: 'warning', stateKey: 'cancellingSave' };
+  }
+  if (tab.editState === 'saving' || tab.activeSaveOpId !== null) {
+    return { label: 'Saving', tone: 'accent', stateKey: 'saving' };
+  }
+  if (tab.editState === 'outcomeUnknown' || tab.lastSaveOutcome === 'outcomeUnknown') {
+    return { label: 'Outcome unknown', tone: 'danger', stateKey: 'outcomeUnknown' };
+  }
+  if (tab.editState === 'conflictDetected') {
+    return { label: 'Revision conflict', tone: 'warning', stateKey: 'conflictDetected' };
+  }
+  if (tab.editState === 'saveFailed') {
+    return { label: 'Save failed', tone: 'danger', stateKey: 'saveFailed' };
+  }
+  if (!tab.editable) {
+    return { label: 'Read-only', tone: 'neutral', stateKey: 'readOnly' };
+  }
+  if (tab.staleRevision || !tab.editDocumentId) {
+    return { label: 'Stale authority', tone: 'warning', stateKey: 'staleAuthority' };
+  }
+  if (tab.lastSaveOutcome === 'confirmed' && !tab.dirty) {
+    return { label: 'Save confirmed', tone: 'success', stateKey: 'saveConfirmed' };
+  }
+  if (tab.dirty) {
+    return { label: 'Modified', tone: 'warning', stateKey: 'editableModified' };
+  }
+  return { label: 'Editable clean', tone: 'success', stateKey: 'editableClean' };
+}
+
+function getSaveOutcomeLabel(tab: ReadOnlyDocumentTab): string | null {
+  if (tab.lastSaveOutcome === 'confirmed') return 'Save confirmed';
+  if (tab.lastSaveOutcome === 'conflict') return 'Revision conflict';
+  if (tab.lastSaveOutcome === 'failed') return 'Save failed';
+  if (tab.lastSaveOutcome === 'outcomeUnknown') return 'Outcome unknown';
+  return null;
 }
 
 export function ReadOnlyEditorPanel({
@@ -33,13 +118,25 @@ export function ReadOnlyEditorPanel({
   activeTab,
   pendingOpens,
   error,
+  hostConnected = true,
+  canPromoteToEditable = true,
   onSelectTab,
   onCloseTab,
   onCloseAllHostTabs,
+  onConfirmForceCloseTab,
+  onConfirmForceCloseHostTabs,
+  onCanCloseTab,
   onCancelPending,
   onDismissError,
   onBrowseFiles,
   onChangeLanguage,
+  onPromoteToEditable,
+  onBufferChange,
+  onPrepareSave,
+  onCancelSaveApproval,
+  onApproveSave,
+  onReloadDocument,
+  onDiscardChanges,
   focused = false,
   onToggleFocus,
   availableFiles,
@@ -56,13 +153,32 @@ export function ReadOnlyEditorPanel({
   activeTab: ReadOnlyDocumentTab | null;
   pendingOpens: readonly PendingReadOnlyOpen[];
   error: string | null;
+  hostConnected?: boolean;
+  canPromoteToEditable?: boolean;
   onSelectTab: (documentId: string) => void;
   onCloseTab: (documentId: string) => void;
   onCloseAllHostTabs: () => void;
+  onConfirmForceCloseTab?: (documentId: string) => void;
+  onConfirmForceCloseHostTabs?: () => void;
+  onCanCloseTab?: (documentId: string) => { allowed: boolean; reason: string | null };
   onCancelPending: (requestId: string) => void;
   onDismissError: () => void;
   onBrowseFiles: () => void;
   onChangeLanguage?: (documentId: string, languageId: string) => void;
+  onPromoteToEditable?: (documentId: string) => void;
+  onBufferChange?: (
+    documentId: string,
+    nextLfText: string,
+    undoRedo: { canUndo: boolean; canRedo: boolean },
+  ) => void;
+  onPrepareSave?: (documentId: string) => Promise<unknown> | unknown;
+  onCancelSaveApproval?: (documentId: string) => Promise<boolean> | unknown;
+  onApproveSave?: (documentId: string) => Promise<unknown> | unknown;
+  onReloadDocument?: (
+    documentId: string,
+    options?: { allowDirtyDiscard?: boolean },
+  ) => Promise<unknown> | unknown;
+  onDiscardChanges?: (documentId: string) => Promise<boolean> | unknown;
   focused?: boolean;
   onToggleFocus?: () => void;
   availableFiles?: readonly QuickOpenRemoteFile[];
@@ -73,13 +189,62 @@ export function ReadOnlyEditorPanel({
   transfersExpanded?: boolean;
   onToggleTransfers?: () => void;
 }) {
+  const registry = useOptionalReadOnlyEditor();
+  const closeFrozen = registry?.closeAdmissionFrozen ?? false;
   const [fontSize, setFontSize] = useState(13);
   const [wordWrap, setWordWrap] = useState<'off' | 'on'>('off');
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerFilter, setPickerFilter] = useState('');
+  const [cursorPos, setCursorPos] = useState<{ lineNumber: number; column: number }>({
+    lineNumber: 1,
+    column: 1,
+  });
+  const [guardNotice, setGuardNotice] = useState<string | null>(null);
+  const [compactionNotice, setCompactionNotice] = useState<string | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState>(null);
+  const [saveAndCloseIntent, setSaveAndCloseIntent] = useState<SaveAndCloseIntent | null>(null);
+  const [tabOverflow, setTabOverflow] = useState({
+    hasOverflow: false,
+    canScrollLeft: false,
+    canScrollRight: false,
+  });
   const viewerRef = useRef<MonacoViewerHandle | null>(null);
+  const tabListRef = useRef<HTMLDivElement | null>(null);
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const presentationMode: EditorPresentationMode = focused ? 'focus' : 'docked';
+
+  const measureTabOverflow = useCallback(() => {
+    const el = tabListRef.current;
+    if (!el) return;
+    const hasOverflow = el.scrollWidth > el.clientWidth + 1;
+    const canScrollLeft = hasOverflow && el.scrollLeft > 1;
+    const canScrollRight = hasOverflow && el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+    setTabOverflow((current) =>
+      current.hasOverflow === hasOverflow &&
+      current.canScrollLeft === canScrollLeft &&
+      current.canScrollRight === canScrollRight
+        ? current
+        : { hasOverflow, canScrollLeft, canScrollRight },
+    );
+  }, []);
+
+  useEffect(() => {
+    measureTabOverflow();
+    const el = tabListRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => measureTabOverflow());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [measureTabOverflow, tabs.length]);
+
+  useEffect(() => {
+    if (!activeTab?.id) return;
+    const btn = tabButtonRefs.current.get(activeTab.id);
+    if (btn && typeof btn.scrollIntoView === 'function') {
+      btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+    measureTabOverflow();
+  }, [activeTab?.id, measureTabOverflow]);
 
   useEffect(() => {
     const active = tabs.find((t) => t.id === activeTab?.id);
@@ -87,6 +252,104 @@ export function ReadOnlyEditorPanel({
       onSelectTab(tabs[0].id);
     }
   }, [tabs, activeTab, onSelectTab]);
+
+  // Operation-scoped Save-and-Close (DEF-08): closes ONLY when the exact approved operation
+  // confirms with zero subsequent buffer edits (even if later undone) and no reload/failure.
+  useEffect(() => {
+    if (!saveAndCloseIntent) return;
+    let cancelled = false;
+    const target = tabs.find((tab) => tab.id === saveAndCloseIntent.tabId);
+    if (!target) {
+      queueMicrotask(() => {
+        if (!cancelled) setSaveAndCloseIntent(null);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const terminalInvalid =
+      target.disconnected ||
+      target.reloadPending ||
+      target.editState === 'reloading' ||
+      target.editState === 'saveFailed' ||
+      target.editState === 'conflictDetected' ||
+      target.editState === 'outcomeUnknown' ||
+      target.editState === 'disconnected';
+    if (terminalInvalid) {
+      queueMicrotask(() => {
+        if (!cancelled) setSaveAndCloseIntent(null);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (saveAndCloseIntent.phase === 'preparing') {
+      const stillMatchesPreparing =
+        target.bufferGeneration === saveAndCloseIntent.baselineBufferGeneration &&
+        (!target.lastSettledSave ||
+          target.lastSettledSave.saveOpId === saveAndCloseIntent.initialLastSaveOpId);
+      if (!stillMatchesPreparing) {
+        queueMicrotask(() => {
+          if (!cancelled) setSaveAndCloseIntent(null);
+        });
+      }
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // phase === 'executing'
+    if (target.bufferGeneration !== saveAndCloseIntent.approvedBufferGeneration) {
+      queueMicrotask(() => {
+        if (!cancelled) setSaveAndCloseIntent(null);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const settled = target.lastSettledSave;
+    const hasNewSettlement =
+      settled !== null && settled.saveOpId > saveAndCloseIntent.initialLastSaveOpId;
+    if (hasNewSettlement && settled.outcome !== 'confirmed') {
+      queueMicrotask(() => {
+        if (!cancelled) setSaveAndCloseIntent(null);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (
+      hasNewSettlement &&
+      settled.outcome === 'confirmed' &&
+      target.activeSaveOpId === null &&
+      !target.refreshPending &&
+      !target.reloadPending &&
+      target.editState !== 'saving' &&
+      target.editState !== 'savePreparation' &&
+      target.editState !== 'cancellingSave'
+    ) {
+      const exactApprovedMatch =
+        settled.approvedBufferGeneration === saveAndCloseIntent.approvedBufferGeneration &&
+        settled.approvedSnapshotText === saveAndCloseIntent.approvedSnapshotText &&
+        target.bufferGeneration === saveAndCloseIntent.approvedBufferGeneration &&
+        !target.dirty &&
+        target.draftText === saveAndCloseIntent.approvedSnapshotText;
+      queueMicrotask(() => {
+        if (cancelled) return;
+        setSaveAndCloseIntent(null);
+        if (exactApprovedMatch) {
+          onCloseTab(target.id);
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [onCloseTab, saveAndCloseIntent, tabs]);
 
   const openPathSet = useMemo(() => {
     const map = new Map<string, ReadOnlyDocumentTab>();
@@ -135,21 +398,150 @@ export function ReadOnlyEditorPanel({
     setPickerOpen((current) => !current);
   }
 
+  function requestCloseTab(tab: ReadOnlyDocumentTab) {
+    if (
+      tab.editState === 'openingForEdit' ||
+      tab.editState === 'savePreparation' ||
+      tab.editState === 'cancellingSave' ||
+      tab.editState === 'saving' ||
+      tab.activeSaveOpId !== null ||
+      tab.refreshPending ||
+      tab.reloadPending ||
+      tab.editState === 'reloading'
+    ) {
+      onCloseTab(tab.id);
+      return;
+    }
+    if (tab.dirty || tab.editState === 'outcomeUnknown' || tab.lastSaveOutcome === 'outcomeUnknown') {
+      const check = onCanCloseTab?.(tab.id);
+      if (check && !check.allowed) {
+        setConfirmDialog({ type: 'closeTab', tab });
+        return;
+      }
+      setConfirmDialog({ type: 'closeTab', tab });
+      return;
+    }
+    onCloseTab(tab.id);
+  }
+
+  function requestCloseAllTabs() {
+    const blockedActive = tabs.find(
+      (tab) =>
+        tab.editState === 'openingForEdit' ||
+        tab.editState === 'savePreparation' ||
+        tab.editState === 'cancellingSave' ||
+        tab.editState === 'saving' ||
+        tab.activeSaveOpId !== null ||
+        tab.refreshPending ||
+        tab.reloadPending ||
+        tab.editState === 'reloading',
+    );
+    if (blockedActive) {
+      onCloseAllHostTabs();
+      return;
+    }
+    const needsConfirm = tabs.some(
+      (tab) =>
+        tab.dirty ||
+        tab.editState === 'outcomeUnknown' ||
+        tab.lastSaveOutcome === 'outcomeUnknown',
+    );
+    if (needsConfirm) {
+      setConfirmDialog({ type: 'closeAll' });
+      return;
+    }
+    onCloseAllHostTabs();
+  }
+
   const limitReached = totalOpenCount >= MAX_READONLY_DOCUMENTS;
+  const activeStatus = activeTab ? getAuthorityStatusLabel(activeTab) : null;
+  const saveOutcomeLabel = activeTab ? getSaveOutcomeLabel(activeTab) : null;
+  // Separate buffer-editing lock from save/reload/discard lock so concurrent local edits remain
+  // unblocked during active remote save transfer and post-save authority refresh (DEF-09).
+  const editLockedByLifecycle = Boolean(
+    activeTab &&
+      (closeFrozen ||
+        activeTab.editState === 'openingForEdit' ||
+        activeTab.editState === 'savePreparation' ||
+        activeTab.editState === 'cancellingSave' ||
+        activeTab.editState === 'reloading' ||
+        activeTab.reloadPending ||
+        activeTab.editState === 'outcomeUnknown'),
+  );
+  const saveInProgress = Boolean(
+    activeTab &&
+      (activeTab.editState === 'saving' ||
+        activeTab.activeSaveOpId !== null ||
+        activeTab.refreshPending),
+  );
+  const activeBusy = Boolean(editLockedByLifecycle || saveInProgress);
+  const canEditBufferNow = Boolean(
+    activeTab &&
+      activeTab.editable &&
+      !activeTab.disconnected &&
+      !editLockedByLifecycle,
+  );
+  const canPrepareSaveNow = Boolean(
+    activeTab &&
+      onPrepareSave &&
+      activeTab.editable &&
+      hostConnected &&
+      !activeTab.disconnected &&
+      !activeTab.staleRevision &&
+      Boolean(activeTab.editDocumentId) &&
+      activeTab.dirty &&
+      !activeBusy &&
+      activeTab.editState !== 'conflictDetected' &&
+      activeTab.editState !== 'outcomeUnknown',
+  );
+  const canReloadNow = Boolean(
+    activeTab && onReloadDocument && hostConnected && !activeTab.disconnected && !activeBusy,
+  );
+  const canDiscardNow = Boolean(
+    activeTab && onDiscardChanges && activeTab.editable && activeTab.dirty && !activeBusy,
+  );
+  const showEditableActions = Boolean(
+    activeTab && (activeTab.editable || (onPrepareSave && hostConnected && !activeTab.disconnected)),
+  );
+  const pendingApproval =
+    activeTab &&
+    !activeTab.disconnected &&
+    activeTab.editState === 'savePreparation' &&
+    activeTab.savePlan
+      ? activeTab.savePlan
+      : null;
 
   return (
     <section
       className={`readonly-editor-panel readonly-editor-panel--${presentationMode}`}
-      aria-label={`Read-only viewer on ${hostDisplayName}`}
+      aria-label={`${activeTab?.editable ? 'Monaco editor' : 'Read-only viewer'} on ${hostDisplayName}`}
       data-testid="readonly-editor-panel"
       data-presentation-mode={presentationMode}
     >
       <div className="readonly-editor-header">
         <div className="readonly-editor-badges">
-          <span className="readonly-badge" data-testid="readonly-status-badge">
-            Read-Only
+          <span
+            className={`readonly-badge ${activeTab?.editable ? 'readonly-badge--editable' : ''}`}
+            data-testid="readonly-status-badge"
+          >
+            {activeTab?.editable ? 'Editable' : 'Read-Only'}
           </span>
-          <span className="readonly-count" title="Open read-only documents application-wide">
+          {activeStatus && activeTab && (
+            <span
+              className={`editor-state-pill editor-state-pill--${activeStatus.tone}`}
+              data-testid="editor-status-badge"
+              data-edit-state={activeStatus.stateKey}
+            >
+              {activeStatus.label}
+            </span>
+          )}
+          <span
+            className={`editor-conn-pill ${hostConnected && !activeTab?.disconnected ? 'is-online' : 'is-offline'}`}
+            data-testid="editor-connection-status"
+          >
+            {hostConnected && !activeTab?.disconnected ? 'Connected' : 'Disconnected'}
+          </span>
+          <span className="readonly-count" title="Open documents application-wide">
             {totalOpenCount} / {MAX_READONLY_DOCUMENTS} open
           </span>
           {focused && (
@@ -159,6 +551,57 @@ export function ReadOnlyEditorPanel({
           )}
         </div>
         <div className="readonly-editor-controls">
+          {activeTab && !activeTab.editable && onPromoteToEditable && (
+            <Button
+              variant="primary"
+              disabled={
+                !canPromoteToEditable ||
+                !hostConnected ||
+                activeTab.disconnected ||
+                activeBusy
+              }
+              title="Enable editable mode with fresh remote revision"
+              onClick={() => onPromoteToEditable(activeTab.id)}
+            >
+              Edit file
+            </Button>
+          )}
+          {showEditableActions && onPrepareSave && (
+            <Button
+              variant="primary"
+              disabled={!canPrepareSaveNow}
+              title="Review & save changes safely (Ctrl+S)"
+              onClick={() => {
+                if (activeTab) void onPrepareSave(activeTab.id);
+              }}
+            >
+              Save
+            </Button>
+          )}
+          {activeTab?.editable && (
+            <>
+              <Button
+                disabled={!canEditBufferNow || !activeTab.canUndo}
+                title="Undo (Ctrl+Z)"
+                onClick={() => {
+                  viewerRef.current?.undo();
+                  viewerRef.current?.focusEditor();
+                }}
+              >
+                Undo
+              </Button>
+              <Button
+                disabled={!canEditBufferNow || !activeTab.canRedo}
+                title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
+                onClick={() => {
+                  viewerRef.current?.redo();
+                  viewerRef.current?.focusEditor();
+                }}
+              >
+                Redo
+              </Button>
+            </>
+          )}
           <Button
             onClick={() => viewerRef.current?.openFind()}
             disabled={!activeTab}
@@ -166,6 +609,50 @@ export function ReadOnlyEditorPanel({
           >
             Find
           </Button>
+          {activeTab?.editable && (
+            <Button
+              onClick={() => viewerRef.current?.openReplace()}
+              disabled={!canEditBufferNow}
+              title="Find and Replace (Ctrl+H)"
+            >
+              Replace
+            </Button>
+          )}
+          {onReloadDocument && (
+            <Button
+              disabled={!canReloadNow}
+              title="Reload remote file content and refresh authority"
+              onClick={() => {
+                if (!activeTab) return;
+                if (
+                  activeTab.dirty ||
+                  activeTab.editState === 'conflictDetected' ||
+                  activeTab.editState === 'outcomeUnknown' ||
+                  activeTab.lastSaveOutcome === 'outcomeUnknown'
+                ) {
+                  setConfirmDialog({ type: 'reload', tab: activeTab });
+                } else {
+                  void onReloadDocument(activeTab.id);
+                }
+              }}
+            >
+              Reload
+            </Button>
+          )}
+          {activeTab?.editable && onDiscardChanges && (
+            <Button
+              variant="ghost"
+              disabled={!canDiscardNow}
+              title="Revert local unsaved edits back to last saved baseline"
+              onClick={() => {
+                if (activeTab) {
+                  setConfirmDialog({ type: 'discardChanges', tab: activeTab });
+                }
+              }}
+            >
+              Discard changes
+            </Button>
+          )}
           <Button
             aria-pressed={wordWrap === 'on'}
             onClick={() => setWordWrap((current) => (current === 'off' ? 'on' : 'off'))}
@@ -208,7 +695,7 @@ export function ReadOnlyEditorPanel({
           )}
           <Button onClick={onBrowseFiles}>Browse files</Button>
           {tabs.length > 1 && (
-            <Button variant="ghost" onClick={onCloseAllHostTabs}>
+            <Button variant="ghost" onClick={requestCloseAllTabs}>
               Close all
             </Button>
           )}
@@ -220,6 +707,24 @@ export function ReadOnlyEditorPanel({
           {error}
           <div className="notice-action">
             <Button onClick={onDismissError}>Dismiss</Button>
+          </div>
+        </Notice>
+      )}
+
+      {guardNotice && (
+        <Notice>
+          {guardNotice}
+          <div className="notice-action">
+            <Button onClick={() => setGuardNotice(null)}>Dismiss</Button>
+          </div>
+        </Notice>
+      )}
+
+      {compactionNotice && (
+        <Notice tone="neutral">
+          {compactionNotice}
+          <div className="notice-action">
+            <Button onClick={() => setCompactionNotice(null)}>Dismiss</Button>
           </div>
         </Notice>
       )}
@@ -237,19 +742,44 @@ export function ReadOnlyEditorPanel({
 
       {(tabs.length > 0 || availableFiles !== undefined) && (
         <div className="readonly-tabs-bar">
+          {tabOverflow.hasOverflow && (
+            <button
+              type="button"
+              className="readonly-tabs-scroll-btn readonly-tabs-scroll-btn--left"
+              aria-label="Scroll tabs left"
+              title="Scroll tabs left"
+              disabled={!tabOverflow.canScrollLeft}
+              onClick={() => {
+                tabListRef.current?.scrollBy({ left: -180, behavior: 'smooth' });
+              }}
+            >
+              ‹
+            </button>
+          )}
           <div
+            ref={tabListRef}
             className="readonly-tabs"
             role="tablist"
-            aria-label="Open read-only documents"
+            aria-label="Open remote documents"
             onKeyDown={handleTabListKeyDown}
+            onScroll={measureTabOverflow}
+            onWheel={(event) => {
+              const el = tabListRef.current;
+              if (!el || el.scrollWidth <= el.clientWidth) return;
+              if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+                el.scrollLeft += event.deltaY;
+              }
+            }}
           >
             {tabs.map((tab) => {
               const selected = tab.id === activeTab?.id;
               const label = basenameDisplay(tab.displayName);
+              const tabUnknown =
+                tab.editState === 'outcomeUnknown' || tab.lastSaveOutcome === 'outcomeUnknown';
               return (
                 <div
                   key={tab.id}
-                  className={`readonly-tab ${selected ? 'is-active' : 'is-inactive'} ${tab.disconnected ? 'is-disconnected' : ''}`}
+                  className={`readonly-tab ${selected ? 'is-active' : 'is-inactive'} ${tab.disconnected ? 'is-disconnected' : ''} ${tab.dirty ? 'is-dirty' : ''}`}
                 >
                   <button
                     ref={(el) => {
@@ -264,10 +794,20 @@ export function ReadOnlyEditorPanel({
                     title={tab.displayName}
                     onClick={() => onSelectTab(tab.id)}
                   >
+                    {tab.dirty && (
+                      <span className="readonly-tab-dirty" aria-label="Modified" title="Unsaved changes">
+                        ●
+                      </span>
+                    )}
                     <span className="readonly-tab-name">{label}</span>
                     <span className="readonly-tab-lang">{tab.languageLabel}</span>
+                    {tabUnknown && (
+                      <span className="readonly-tab-stale" title="Save outcome unknown">
+                        Unknown
+                      </span>
+                    )}
                     {tab.disconnected && (
-                      <span className="readonly-tab-stale" title="Disconnected read-only snapshot">
+                      <span className="readonly-tab-stale" title="Disconnected snapshot">
                         Offline
                       </span>
                     )}
@@ -277,7 +817,7 @@ export function ReadOnlyEditorPanel({
                     className="readonly-tab-close"
                     aria-label={`Close ${label}`}
                     title={`Close ${label}`}
-                    onClick={() => onCloseTab(tab.id)}
+                    onClick={() => requestCloseTab(tab)}
                   >
                     ×
                   </button>
@@ -285,6 +825,20 @@ export function ReadOnlyEditorPanel({
               );
             })}
           </div>
+          {tabOverflow.hasOverflow && (
+            <button
+              type="button"
+              className="readonly-tabs-scroll-btn readonly-tabs-scroll-btn--right"
+              aria-label="Scroll tabs right"
+              title="Scroll tabs right"
+              disabled={!tabOverflow.canScrollRight}
+              onClick={() => {
+                tabListRef.current?.scrollBy({ left: 180, behavior: 'smooth' });
+              }}
+            >
+              ›
+            </button>
+          )}
           <button
             type="button"
             className="readonly-tab-add"
@@ -384,8 +938,8 @@ export function ReadOnlyEditorPanel({
       {activeTab && (
         <>
           <div className="readonly-meta" data-testid="readonly-document-meta">
-            <span className="readonly-meta-path mono" title={activeTab.displayName}>
-              {activeTab.displayName}
+            <span className="readonly-meta-path mono" title={activeTab.path}>
+              {basenameDisplay(activeTab.displayName)} — {activeTab.path} ({hostDisplayName})
             </span>
             <span className="readonly-meta-items">
               {onChangeLanguage ? (
@@ -411,6 +965,29 @@ export function ReadOnlyEditorPanel({
               <span>UTF-8{activeTab.bom ? ' (BOM)' : ''}</span>
               <span>·</span>
               <span>{activeTab.newline === 'crLf' ? 'CRLF' : 'LF'}</span>
+              {activeTab.editable && (
+                <>
+                  <span>·</span>
+                  <span data-testid="editor-cursor-position">
+                    Ln {cursorPos.lineNumber}, Col {cursorPos.column}
+                  </span>
+                  <span>·</span>
+                  <span data-testid="editor-dirty-status">
+                    {activeTab.dirty ? 'Modified' : 'Clean'}
+                  </span>
+                </>
+              )}
+              {saveOutcomeLabel && (
+                <>
+                  <span>·</span>
+                  <span data-testid="editor-save-outcome">
+                    {saveOutcomeLabel}
+                    {activeTab.lastSavedAt
+                      ? ` (${new Date(activeTab.lastSavedAt).toLocaleTimeString()})`
+                      : ''}
+                  </span>
+                </>
+              )}
               <span>·</span>
               <span>{activeTab.originalBytes} B</span>
               {activeTab.permissions && (
@@ -421,25 +998,309 @@ export function ReadOnlyEditorPanel({
               )}
             </span>
           </div>
-          {activeTab.disconnected && (
+
+          {activeTab.editError && (
             <Notice>
-              Disconnected read-only snapshot. Reconnect and reopen the file from Files to refresh its contents.
+              {activeTab.editError}
+              {(activeTab.editState === 'conflictDetected' ||
+                activeTab.editState === 'outcomeUnknown') &&
+                onReloadDocument &&
+                hostConnected &&
+                !activeTab.disconnected && (
+                  <div className="notice-action">
+                    <Button
+                      onClick={() => setConfirmDialog({ type: 'reload', tab: activeTab })}
+                    >
+                      Reload remote file…
+                    </Button>
+                  </div>
+                )}
             </Notice>
           )}
+
+          {activeTab.editState === 'outcomeUnknown' && !activeTab.editError && (
+            <Notice>
+              Remote save settlement could not be established. Retry and authority reuse are disabled; your local buffer is retained, and destination fencing remains active until reload or session retirement.
+            </Notice>
+          )}
+
+          {activeTab.refreshPending && (
+            <Notice tone="neutral">
+              <Spinner label="Save confirmed remotely. Refreshing write authority…" />
+            </Notice>
+          )}
+
+          {activeTab.reloadPending && (
+            <Notice tone="neutral">
+              <Spinner label="Reloading remote file content and authority…" />
+            </Notice>
+          )}
+
+          {activeTab.disconnected && !activeTab.editError && (
+            <Notice>
+              {activeTab.editable
+                ? 'Disconnected session. Local edits are preserved read-only; reconnect to reload before saving.'
+                : 'Disconnected read-only snapshot. Reconnect and reopen the file from Files to refresh its contents.'}
+            </Notice>
+          )}
+
           <div className="readonly-viewer-frame">
             <Suspense fallback={<Spinner label="Loading Monaco viewer…" />}>
               <LazyMonacoViewerSurface
                 documentId={activeTab.id}
-                text={activeTab.text}
+                text={activeTab.editable ? activeTab.draftText : activeTab.text}
                 languageId={activeTab.languageId}
                 fontSize={fontSize}
                 wordWrap={wordWrap}
-                ariaLabel={`Read-only view of ${basenameDisplay(activeTab.displayName)}`}
+                ariaLabel={`${activeTab.editable ? 'Editable Monaco buffer for' : 'Read-only view of'} ${basenameDisplay(activeTab.displayName)}`}
                 viewerRef={viewerRef}
+                editable={canEditBufferNow}
+                modelRevision={activeTab.modelRevision}
+                newline={activeTab.newline}
+                bom={activeTab.bom}
+                onCursorChange={setCursorPos}
+                onContentChange={
+                  onBufferChange && activeTab.editable
+                    ? (nextLfText, _altVer, undoRedo) =>
+                        onBufferChange(activeTab.id, nextLfText, undoRedo)
+                    : undefined
+                }
+                onSaveShortcut={() => {
+                  if (canPrepareSaveNow && activeTab && onPrepareSave) {
+                    void onPrepareSave(activeTab.id);
+                  }
+                }}
+                onBufferGuardRejected={(reason) => setGuardNotice(reason)}
+                onUndoHistoryCompacted={(reason) => setCompactionNotice(reason)}
               />
             </Suspense>
           </div>
         </>
+      )}
+
+      {pendingApproval && activeTab && onApproveSave && onCancelSaveApproval && (
+        <Modal
+          title="Approve remote text save"
+          onClose={() => {
+            setSaveAndCloseIntent(null);
+            void onCancelSaveApproval(activeTab.id);
+          }}
+        >
+          <p className="dialog-description">
+            Host: <strong>{hostDisplayName}</strong> · Target path:{' '}
+            <code className="mono">{activeTab.path}</code>
+          </p>
+          <dl className="properties">
+            <dt>Operation</dt>
+            <dd>Safe-save remote text replace ({pendingApproval.plan.risk} risk)</dd>
+            <dt>Revision validation</dt>
+            <dd>
+              Valid against opened baseline ({activeTab.originalBytes} B remote →{' '}
+              {pendingApproval.plan.items[0]?.sizeBytes ?? '0'} B new)
+            </dd>
+            <dt>Encoding &amp; newlines</dt>
+            <dd>
+              UTF-8 · {activeTab.bom ? 'BOM preserved' : 'No BOM'} ·{' '}
+              {activeTab.newline === 'crLf' ? 'CRLF' : 'LF'}
+            </dd>
+            <dt>Plan expiration</dt>
+            <dd>{new Date(pendingApproval.plan.expiresAt).toLocaleTimeString()}</dd>
+          </dl>
+          <Notice tone="neutral">
+            SFTP v3 safe-save replaces file content atomically where supported; remote permissions, ownership (UID/GID), ACLs/xattrs, and timestamps depend on remote server behavior. Concurrent edits made after approval remain local and will not alter this approved snapshot.
+          </Notice>
+          {saveAndCloseIntent?.tabId === activeTab.id && (
+            <p className="dialog-description">
+              Save and close requested: this tab will close only after confirmed settlement.
+            </p>
+          )}
+          <div className="modal-actions">
+            <Button
+              onClick={() => {
+                setSaveAndCloseIntent(null);
+                void onCancelSaveApproval(activeTab.id);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => {
+                setSaveAndCloseIntent((current) =>
+                  current &&
+                  current.phase === 'preparing' &&
+                  current.tabId === activeTab.id &&
+                  current.baselineBufferGeneration === pendingApproval.bufferGeneration
+                    ? {
+                        phase: 'executing',
+                        tabId: activeTab.id,
+                        approvedBufferGeneration: pendingApproval.bufferGeneration,
+                        approvedSnapshotText: pendingApproval.snapshotText,
+                        authorityDocumentId: activeTab.editDocumentId,
+                        initialLastSaveOpId: current.initialLastSaveOpId,
+                      }
+                    : null,
+                );
+                void onApproveSave(activeTab.id);
+              }}
+            >
+              Approve and Save
+            </Button>
+          </div>
+        </Modal>
+      )}
+
+      {confirmDialog && (
+        <Modal
+          title={
+            confirmDialog.type === 'closeTab'
+              ? confirmDialog.tab.editState === 'outcomeUnknown' ||
+                confirmDialog.tab.lastSaveOutcome === 'outcomeUnknown'
+                ? 'Close document with uncertain save outcome?'
+                : 'Discard unsaved changes?'
+              : confirmDialog.type === 'closeAll'
+                ? 'Close all open editor tabs?'
+                : confirmDialog.type === 'reload'
+                  ? 'Reload remote file?'
+                  : 'Discard local edits?'
+          }
+          onClose={() => setConfirmDialog(null)}
+        >
+          {confirmDialog.type === 'closeTab' && (
+            <>
+              {confirmDialog.tab.editState === 'outcomeUnknown' ||
+              confirmDialog.tab.lastSaveOutcome === 'outcomeUnknown' ? (
+                <p className="dialog-description">
+                  The outcome of the previous remote save for{' '}
+                  <code className="mono">{confirmDialog.tab.path}</code> could not be confirmed.
+                  Closing this tab discards the local buffer without proving whether the remote file
+                  was modified; destination fencing remains active while this session lives.
+                </p>
+              ) : (
+                <p className="dialog-description">
+                  <code className="mono">{confirmDialog.tab.path}</code> has unsaved local edits
+                  that will be lost if you close this tab without saving.
+                </p>
+              )}
+              <div className="modal-actions">
+                <Button onClick={() => setConfirmDialog(null)}>Keep editing</Button>
+                {onPrepareSave &&
+                  confirmDialog.tab.editable &&
+                  confirmDialog.tab.dirty &&
+                  !confirmDialog.tab.disconnected &&
+                  hostConnected &&
+                  !confirmDialog.tab.staleRevision &&
+                  confirmDialog.tab.editState !== 'outcomeUnknown' &&
+                  confirmDialog.tab.lastSaveOutcome !== 'outcomeUnknown' && (
+                    <Button
+                      variant="primary"
+                      onClick={() => {
+                        const targetTab = confirmDialog.tab;
+                        setConfirmDialog(null);
+                        setSaveAndCloseIntent({
+                          phase: 'preparing',
+                          tabId: targetTab.id,
+                          baselineBufferGeneration: targetTab.bufferGeneration,
+                          authorityDocumentId: targetTab.editDocumentId,
+                          initialLastSaveOpId: targetTab.lastSettledSave?.saveOpId ?? 0,
+                        });
+                        void onPrepareSave(targetTab.id);
+                      }}
+                    >
+                      Save and close…
+                    </Button>
+                  )}
+                <Button
+                  variant="danger"
+                  onClick={() => {
+                    const id = confirmDialog.tab.id;
+                    setConfirmDialog(null);
+                    if (onConfirmForceCloseTab) onConfirmForceCloseTab(id);
+                    else onCloseTab(id);
+                  }}
+                >
+                  Discard and close
+                </Button>
+              </div>
+            </>
+          )}
+
+          {confirmDialog.type === 'closeAll' && (
+            <>
+              <p className="dialog-description">
+                One or more open documents on <strong>{hostDisplayName}</strong> have unsaved edits
+                or uncertain save outcomes. Closing all tabs discards retained local buffers without
+                saving or settling remote state.
+              </p>
+              <div className="modal-actions">
+                <Button onClick={() => setConfirmDialog(null)}>Keep editing</Button>
+                <Button
+                  variant="danger"
+                  onClick={() => {
+                    setConfirmDialog(null);
+                    if (onConfirmForceCloseHostTabs) onConfirmForceCloseHostTabs();
+                    else onCloseAllHostTabs();
+                  }}
+                >
+                  Discard all and close
+                </Button>
+              </div>
+            </>
+          )}
+
+          {confirmDialog.type === 'reload' && (
+            <>
+              <p className="dialog-description">
+                Reloading <code className="mono">{confirmDialog.tab.path}</code> fetches fresh
+                remote content and discards local edits
+                {confirmDialog.tab.editState === 'outcomeUnknown' ||
+                confirmDialog.tab.lastSaveOutcome === 'outcomeUnknown'
+                  ? ' without proving earlier remote save settlement'
+                  : ''}
+                .
+              </p>
+              <div className="modal-actions">
+                <Button onClick={() => setConfirmDialog(null)}>Keep editing</Button>
+                <Button
+                  variant="danger"
+                  onClick={() => {
+                    const id = confirmDialog.tab.id;
+                    setConfirmDialog(null);
+                    if (onReloadDocument) {
+                      void onReloadDocument(id, { allowDirtyDiscard: true });
+                    }
+                  }}
+                >
+                  Discard and reload
+                </Button>
+              </div>
+            </>
+          )}
+
+          {confirmDialog.type === 'discardChanges' && (
+            <>
+              <p className="dialog-description">
+                Revert local edits in <code className="mono">{confirmDialog.tab.path}</code> back
+                to the last confirmed baseline?
+              </p>
+              <div className="modal-actions">
+                <Button onClick={() => setConfirmDialog(null)}>Keep editing</Button>
+                <Button
+                  variant="danger"
+                  onClick={() => {
+                    const id = confirmDialog.tab.id;
+                    setConfirmDialog(null);
+                    if (onDiscardChanges) {
+                      void onDiscardChanges(id);
+                    }
+                  }}
+                >
+                  Discard changes
+                </Button>
+              </div>
+            </>
+          )}
+        </Modal>
       )}
     </section>
   );

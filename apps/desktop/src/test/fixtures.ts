@@ -33,6 +33,8 @@ export const disconnected: HostSession = {
   identity: null,
   capabilities: [],
   discovery: null,
+  observationRevision: 1,
+  sftpChannel: { state: 'absent', sftpSessionId: null },
 };
 export const connected: HostSession = {
   ...disconnected,
@@ -44,4 +46,5 @@ export const connected: HostSession = {
   },
   discovery: snapshot,
   capabilities: [{ id: 'linux', available: true }],
+  observationRevision: 2,
 };

@@ -30,6 +30,7 @@ impl Application {
             data.generation += 1;
             data.view = HostSession::disconnected(id);
             data.view.state = state;
+            data.view.observation_revision = self.next_observation_revision()?;
             data.transport = None;
             data.connection_id = None;
             data.refreshing = false;
@@ -56,6 +57,8 @@ impl Application {
                 let connection_id = HostSessionId::new();
                 data.connection_id = Some(connection_id);
                 data.view.host_session_id = Some(connection_id);
+                data.view.sftp_channel = SftpChannelObservation::absent();
+                data.view.observation_revision = self.next_observation_revision()?;
                 self.record(id, "connection.connect", AuditOutcome::Success, started)?;
                 Ok(())
             }
@@ -69,6 +72,8 @@ impl Application {
                             ConnectionState::Failed
                         })?;
                 data.view.error = Some(error.clone());
+                data.view.sftp_channel = SftpChannelObservation::absent();
+                data.view.observation_revision = self.next_observation_revision()?;
                 data.transport = None;
                 tracing::warn!(host_id=%id,code=?error.code,"connection attempt failed");
                 self.record(id, "connection.connect", error_outcome(&error), started)?;

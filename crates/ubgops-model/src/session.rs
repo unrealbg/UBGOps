@@ -77,6 +77,44 @@ pub struct DiscoverySnapshot {
     pub observed_at: String,
     pub warnings: Vec<AppError>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum SftpChannelState {
+    Absent,
+    Active,
+    Retired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpChannelObservation {
+    pub state: SftpChannelState,
+    pub sftp_session_id: Option<crate::SftpSessionId>,
+}
+
+impl SftpChannelObservation {
+    pub fn absent() -> Self {
+        Self {
+            state: SftpChannelState::Absent,
+            sftp_session_id: None,
+        }
+    }
+
+    pub fn active(id: crate::SftpSessionId) -> Self {
+        Self {
+            state: SftpChannelState::Active,
+            sftp_session_id: Some(id),
+        }
+    }
+
+    pub fn retired(id: Option<crate::SftpSessionId>) -> Self {
+        Self {
+            state: SftpChannelState::Retired,
+            sftp_session_id: id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct HostSession {
@@ -87,6 +125,11 @@ pub struct HostSession {
     pub identity: Option<HostIdentity>,
     pub capabilities: Vec<HostCapability>,
     pub discovery: Option<DiscoverySnapshot>,
+    #[serde(default)]
+    #[ts(as = "f64")]
+    pub observation_revision: u64,
+    #[serde(default = "SftpChannelObservation::absent")]
+    pub sftp_channel: SftpChannelObservation,
 }
 impl HostSession {
     pub fn disconnected(host_id: HostId) -> Self {
@@ -98,6 +141,8 @@ impl HostSession {
             identity: None,
             capabilities: vec![],
             discovery: None,
+            observation_revision: 0,
+            sftp_channel: SftpChannelObservation::absent(),
         }
     }
 }

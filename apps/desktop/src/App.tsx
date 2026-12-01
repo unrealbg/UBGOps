@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import type { CredentialInput, Host, HostInput } from '@ubgops/protocol';
 import { SecurityWorkspace } from './features/security/SecurityWorkspace';
 import { Button, Modal, Notice, Spinner } from '@ubgops/ui';
-import { hostApi, applicationError } from './api/client';
+import { hostApi, applicationError, windowCloseApi, type WindowCloseChallenge } from './api/client';
 import { hostKeys, useHosts, useHostSession } from './api/queries';
 import { useSelection } from './state/selection';
 import { CommandPalette } from './components/CommandPalette';
@@ -17,12 +19,25 @@ import { HostOverview } from './features/overview/HostOverview';
 import { LiveMonitoring } from './features/overview/LiveMonitoring';
 import { TerminalWorkspace, type TerminalWorkspaceHandle } from './features/terminal/TerminalWorkspace';
 import { FilesWorkspace } from './features/files/FilesWorkspace';
+import type { ProtectedWorkSnapshot } from './features/editor/editorLifecycle';
 import { ReadOnlyEditorProvider, useReadOnlyEditor } from './features/editor/ReadOnlyEditorRegistry';
 import { ServicesWorkspace } from './features/services/ServicesWorkspace';
 import { LogsWorkspace } from './features/logs/LogsWorkspace';
 import { ContainersWorkspace } from './features/containers/ContainersWorkspace';
 import { NetworkWorkspace } from './features/network/NetworkWorkspace';
 import { CompactMonitorStrip } from './features/overview/CompactMonitorStrip';
+
+export const CLEAN_ACK_RESPONSE_TIMEOUT_MS = 4000;
+
+type ClosePromptPhase = 'confirm' | 'reconciling' | 'committed';
+
+interface ClosePromptState {
+  readonly challenge: WindowCloseChallenge | null;
+  readonly snapshot: ProtectedWorkSnapshot;
+  readonly protectedWorkRevision: number;
+  readonly phase: ClosePromptPhase;
+  readonly error: string | null;
+}
 
 type DialogState =
   | { type: 'add' }
@@ -88,7 +103,21 @@ function SshWorkspace({
   onShowOverview: () => void;
   onShowFiles: () => void;
 }) {
+  const editorRegistry = useReadOnlyEditor();
   const connection = useHostSession(host.id);
+  useEffect(() => {
+    const data = connection.data;
+    if (!data || connection.isError || data.hostId !== host.id) return;
+    editorRegistry.syncHostConnection({
+      hostId: data.hostId,
+      connected: data.state === 'connected',
+      hostSessionId: data.hostSessionId,
+      sftpSessionId: data.sftpChannel.sftpSessionId,
+      sftpChannelState: data.sftpChannel.state,
+      observationRevision: data.observationRevision,
+      authoritative: true,
+    });
+  }, [connection.data, connection.isError, editorRegistry, host.id]);
   const [combined, setCombined] = useState(false);
   const [filesRequested, setFilesRequested] = useState(false);
   const [terminalOpening, setTerminalOpening] = useState(false);
@@ -330,7 +359,18 @@ function AppShellContent({
   initialSection?: WorkspaceSection;
   initialTerminalMonitoring?: boolean;
 }) {
-  const { documents, purgeHost } = useReadOnlyEditor();
+  const {
+    documents,
+    pendingOpens,
+    protectedWorkVersion,
+    canPurgeHost,
+    purgeHost,
+    getProtectedWorkSnapshot,
+    setCloseAdmissionFrozen,
+    syncHostConnection,
+    registerHost,
+    syncRegisteredHosts,
+  } = useReadOnlyEditor();
   const hostsQuery = useHosts();
   const queryClient = useQueryClient();
   const { hostId, select } = useSelection();
@@ -350,10 +390,66 @@ function AppShellContent({
   const [textEditorOpenByHost, setTextEditorOpenByHost] = useState<Record<string, boolean>>({});
   const [systemInfoOpen, setSystemInfoOpen] = useState(false);
   const [terminalMonitoringOpen, setTerminalMonitoringOpen] = useState(initialTerminalMonitoring);
+  const [closeListenerReady, setCloseListenerReady] = useState(false);
+  const [closePrompt, setClosePrompt] = useState<ClosePromptState | null>(null);
+  const [resolvingClose, setResolvingClose] = useState(false);
+  const rendererSessionIdRef = useRef<string | null>(null);
+  function getRendererSessionId(): string {
+    if (!rendererSessionIdRef.current) {
+      rendererSessionIdRef.current =
+        typeof globalThis.crypto?.randomUUID === 'function'
+          ? globalThis.crypto.randomUUID()
+          : `renderer-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    }
+    return rendererSessionIdRef.current;
+  }
+  const guardSeqRef = useRef(0);
+  const latestCloseRequestIdRef = useRef(0);
+  const protectedWorkRevisionRef = useRef(0);
+  const syncCloseGuard = useCallback(
+    async (ready: boolean) => {
+      const snapshot = getProtectedWorkSnapshot();
+      guardSeqRef.current += 1;
+      const ack = await windowCloseApi.setGuard(
+        getRendererSessionId(),
+        guardSeqRef.current,
+        snapshot.hasAnyProtectedWork,
+        snapshot.unbypassableActiveCount > 0,
+        ready,
+      );
+      if (ack && typeof ack.protectedWorkRevision === 'number') {
+        protectedWorkRevisionRef.current = Math.max(
+          protectedWorkRevisionRef.current,
+          ack.protectedWorkRevision,
+        );
+      }
+      return { ack, snapshot };
+    },
+    [getProtectedWorkSnapshot],
+  );
 
   const hosts = hostsQuery.data ?? [];
+  useEffect(() => {
+    if (!hostsQuery.isSuccess) return;
+    syncRegisteredHosts(hostsQuery.data.map((item) => item.id));
+  }, [hostsQuery.data, hostsQuery.isSuccess, syncRegisteredHosts]);
   const selectedHost = hosts.find((host) => host.id === hostId) ?? null;
   const selectedSession = useHostSession(selectedHost?.id ?? '');
+  useEffect(() => {
+    const data = selectedSession.data;
+    if (!selectedHost || !data || selectedSession.isError || data.hostId !== selectedHost.id) {
+      return;
+    }
+    syncHostConnection({
+      hostId: data.hostId,
+      connected: data.state === 'connected',
+      hostSessionId: data.hostSessionId,
+      sftpSessionId: data.sftpChannel.sftpSessionId,
+      sftpChannelState: data.sftpChannel.state,
+      observationRevision: data.observationRevision,
+      authoritative: true,
+    });
+  }, [selectedHost, selectedSession.data, selectedSession.isError, syncHostConnection]);
   const isSelectedConnected = Boolean(selectedHost && selectedSession.data?.state === 'connected');
   const overviewUnifiedMode = Boolean(
     selectedHost && isSelectedConnected && section === 'overview',
@@ -392,6 +488,218 @@ function AppShellContent({
       return true;
     });
   }, [canEditorFocus]);
+
+  const reconcileCloseChallenge = useCallback(
+    async (originalRequestId?: number) => {
+      setCloseAdmissionFrozen(true);
+      setClosePrompt({
+        challenge: null,
+        snapshot: getProtectedWorkSnapshot(),
+        protectedWorkRevision: protectedWorkRevisionRef.current,
+        phase: 'reconciling',
+        error: 'Verifying window close status with the native guard…',
+      });
+      try {
+        const { ack, snapshot: liveSnap } = await syncCloseGuard(true);
+        if (ack.closeCommitted) {
+          setCloseAdmissionFrozen(true);
+          setClosePrompt({
+            challenge: null,
+            snapshot: liveSnap,
+            protectedWorkRevision: ack.protectedWorkRevision,
+            phase: 'committed',
+            error: null,
+          });
+          return;
+        }
+        if (ack.activeRequestId !== null) {
+          const nextChallenge: WindowCloseChallenge = {
+            requestId: ack.activeRequestId,
+            rendererGeneration: ack.rendererGeneration,
+            protectedWorkRevision: ack.protectedWorkRevision,
+          };
+          const errorMessage =
+            originalRequestId !== undefined
+              ? ack.activeRequestId === originalRequestId
+                ? 'Automatic close check timed out before reaching native verification (request still pending). Confirm closing or return to the editor.'
+                : 'Automatic close verification was rejected or updated natively. Review status or return to the editor.'
+              : 'Active close request recovered. Review status or return to the editor.';
+          setClosePrompt({
+            challenge: nextChallenge,
+            snapshot: liveSnap,
+            protectedWorkRevision: ack.protectedWorkRevision,
+            phase: 'confirm',
+            error: errorMessage,
+          });
+          return;
+        }
+        // Authoritatively verified Idle by Rust (no active challenge and not committed).
+        setCloseAdmissionFrozen(false);
+        setClosePrompt(null);
+      } catch (reason) {
+        setCloseAdmissionFrozen(true);
+        setClosePrompt({
+          challenge: null,
+          snapshot: getProtectedWorkSnapshot(),
+          protectedWorkRevision: protectedWorkRevisionRef.current,
+          phase: 'confirm',
+          error: `Could not verify close state with the native guard (${applicationError(reason).message}). Retry status check.`,
+        });
+      }
+    },
+    [getProtectedWorkSnapshot, setCloseAdmissionFrozen, syncCloseGuard],
+  );
+
+  useEffect(() => {
+    if (!isTauri() || !closeListenerReady) return;
+    void syncCloseGuard(true).catch(() => undefined);
+  }, [closeListenerReady, documents, pendingOpens, protectedWorkVersion, syncCloseGuard]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlistenFn: (() => void) | null = null;
+    void listen<WindowCloseChallenge>('ubgops://window-close-requested', async (event) => {
+      if (disposed) return;
+      const incomingChallenge = event.payload;
+      if (incomingChallenge.requestId < latestCloseRequestIdRef.current) return;
+      latestCloseRequestIdRef.current = incomingChallenge.requestId;
+
+      setCloseAdmissionFrozen(true);
+      let activeChallenge: WindowCloseChallenge = incomingChallenge;
+      let syncedRevision =
+        typeof incomingChallenge.protectedWorkRevision === 'number'
+          ? incomingChallenge.protectedWorkRevision
+          : protectedWorkRevisionRef.current;
+      try {
+        const { ack } = await syncCloseGuard(true);
+        if (disposed) return;
+        if (ack.closeCommitted) {
+          setClosePrompt({
+            challenge: null,
+            snapshot: getProtectedWorkSnapshot(),
+            protectedWorkRevision: ack.protectedWorkRevision,
+            phase: 'committed',
+            error: null,
+          });
+          return;
+        }
+        if (typeof ack.protectedWorkRevision === 'number') {
+          syncedRevision = ack.protectedWorkRevision;
+        }
+        if (ack.activeRequestId !== null) {
+          activeChallenge = {
+            requestId: ack.activeRequestId,
+            rendererGeneration: ack.rendererGeneration,
+            protectedWorkRevision: syncedRevision,
+          };
+          latestCloseRequestIdRef.current = Math.max(
+            latestCloseRequestIdRef.current,
+            ack.activeRequestId,
+          );
+        }
+      } catch {
+        // Proceed conservatively with live snapshot inspection
+      }
+      if (disposed) return;
+
+      const latestSnapshot = getProtectedWorkSnapshot();
+      if (!latestSnapshot.hasAnyProtectedWork) {
+        let timerId: number | null = null;
+        try {
+          const raceOutcome = await Promise.race([
+            windowCloseApi
+              .resolve(
+                activeChallenge.requestId,
+                activeChallenge.rendererGeneration,
+                'cleanAck',
+                syncedRevision,
+              )
+              .then((result) => ({ kind: 'resolved' as const, result })),
+            new Promise<{ kind: 'timeout' }>((resolve) => {
+              timerId = window.setTimeout(() => resolve({ kind: 'timeout' }), CLEAN_ACK_RESPONSE_TIMEOUT_MS);
+            }),
+          ]);
+          if (disposed) return;
+          if (raceOutcome.kind === 'timeout') {
+            await reconcileCloseChallenge(activeChallenge.requestId);
+            return;
+          }
+          const result = raceOutcome.result;
+          if (result.status === 'approved' || result.closeCommitted) {
+            setCloseAdmissionFrozen(true);
+            setClosePrompt(null);
+            return;
+          }
+          if (result.activeRequestId !== null) {
+            const refreshed = getProtectedWorkSnapshot();
+            const nextChallenge: WindowCloseChallenge = {
+              requestId: result.activeRequestId,
+              rendererGeneration: result.rendererGeneration,
+              protectedWorkRevision: result.protectedWorkRevision,
+            };
+            latestCloseRequestIdRef.current = Math.max(
+              latestCloseRequestIdRef.current,
+              result.activeRequestId,
+            );
+            const errorMessage =
+              result.status === 'closeFailed'
+                ? 'The native desktop window could not close automatically. Try closing again or return to the editor.'
+                : result.status === 'rejectedBlocked'
+                  ? 'A remote editor operation or cleanup is still active and blocked closing.'
+                  : refreshed.hasAnyProtectedWork
+                    ? null
+                    : result.status === 'rejectedStale'
+                      ? 'Close request state updated natively; confirm closing or return to the editor.'
+                      : 'Close verification detected active protected work. Review status or return to the editor.';
+            setClosePrompt({
+              challenge: nextChallenge,
+              snapshot: refreshed,
+              protectedWorkRevision: result.protectedWorkRevision,
+              phase: 'confirm',
+              error: errorMessage,
+            });
+            return;
+          }
+          // Confirmed Idle (cancelled or stale with no active challenge and not committed)
+          setCloseAdmissionFrozen(false);
+          setClosePrompt(null);
+        } catch {
+          if (!disposed) {
+            await reconcileCloseChallenge(activeChallenge.requestId);
+          }
+        } finally {
+          if (timerId !== null) {
+            window.clearTimeout(timerId);
+          }
+        }
+        return;
+      }
+
+      setClosePrompt({
+        challenge: activeChallenge,
+        snapshot: latestSnapshot,
+        protectedWorkRevision: syncedRevision,
+        phase: 'confirm',
+        error: null,
+      });
+    })
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          unlistenFn = unlisten;
+          setCloseListenerReady(true);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      disposed = true;
+      setCloseListenerReady(false);
+      if (unlistenFn) unlistenFn();
+    };
+  }, [getProtectedWorkSnapshot, reconcileCloseChallenge, setCloseAdmissionFrozen, syncCloseGuard]);
 
   useEffect(() => {
     const handleGlobalKey = (event: KeyboardEvent) => {
@@ -448,12 +756,21 @@ function AppShellContent({
   // Do not move this into useMutation: its cache retains mutation variables, including secrets.
   async function saveHost(input: HostInput, credential: CredentialInput | null) {
     const saved = await hostApi.save(input, credential);
+    registerHost(saved.id);
     await queryClient.invalidateQueries({ queryKey: hostKeys.all });
     await queryClient.invalidateQueries({ queryKey: hostKeys.session(saved.id) });
     select(saved.id);
     if (section === 'terminal') visitTerminal(saved);
   }
   async function deleteHost(host: Host) {
+    const purgeCheck = canPurgeHost(host.id);
+    if (!purgeCheck.allowed) {
+      setDeleteError(
+        purgeCheck.reason ??
+          'Resolve or save unsaved editor work on this host before deleting it.',
+      );
+      return;
+    }
     setDeleting(true);
     setDeleteError(null);
     try {
@@ -779,6 +1096,317 @@ function AppShellContent({
           </div>
         </Modal>
       )}
+      {closePrompt && (() => {
+        const liveSnapshot = getProtectedWorkSnapshot();
+        const blockedByActiveOp = liveSnapshot.unbypassableActiveCount > 0;
+        const hasOutcomeUnknown =
+          liveSnapshot.outcomeUnknownCount > 0 || liveSnapshot.unresolvedFenceCount > 0;
+        const totalDirty = liveSnapshot.dirtyTabCount + liveSnapshot.dirtyExternalCount;
+        const isCommitted = closePrompt.phase === 'committed';
+        const isReconciling = closePrompt.phase === 'reconciling';
+        const hasChallenge = closePrompt.challenge !== null;
+
+        const handleCancelClose = async () => {
+          if (resolvingClose || isCommitted || isReconciling) return;
+          if (!closePrompt.challenge) {
+            setResolvingClose(true);
+            try {
+              await reconcileCloseChallenge();
+            } finally {
+              setResolvingClose(false);
+            }
+            return;
+          }
+          setResolvingClose(true);
+          const pendingChallenge = closePrompt.challenge;
+          try {
+            const result = await windowCloseApi.resolve(
+              pendingChallenge.requestId,
+              pendingChallenge.rendererGeneration,
+              'cancel',
+              closePrompt.protectedWorkRevision,
+            );
+            if (result.closeCommitted) {
+              setCloseAdmissionFrozen(true);
+              setClosePrompt({
+                challenge: null,
+                snapshot: getProtectedWorkSnapshot(),
+                protectedWorkRevision: result.protectedWorkRevision,
+                phase: 'committed',
+                error: null,
+              });
+              return;
+            }
+            if (
+              result.status === 'cancelled' ||
+              (result.status === 'rejectedStale' && result.activeRequestId === null)
+            ) {
+              setCloseAdmissionFrozen(false);
+              setClosePrompt(null);
+              return;
+            }
+            const nextChallenge: WindowCloseChallenge | null =
+              result.activeRequestId !== null
+                ? {
+                    requestId: result.activeRequestId,
+                    rendererGeneration: result.rendererGeneration,
+                    protectedWorkRevision: result.protectedWorkRevision,
+                  }
+                : closePrompt.challenge;
+            if (result.activeRequestId !== null) {
+              latestCloseRequestIdRef.current = Math.max(
+                latestCloseRequestIdRef.current,
+                result.activeRequestId,
+              );
+            }
+            setClosePrompt({
+              challenge: nextChallenge,
+              snapshot: getProtectedWorkSnapshot(),
+              protectedWorkRevision: result.protectedWorkRevision,
+              phase: 'confirm',
+              error: 'Native close cancellation returned an updated state. Try returning to the editor again.',
+            });
+          } catch (reason) {
+            setClosePrompt((current) =>
+              current
+                ? {
+                    ...current,
+                    snapshot: getProtectedWorkSnapshot(),
+                    error: `Failed to cancel pending window close: ${applicationError(reason).message}. Retry returning to the editor.`,
+                  }
+                : null,
+            );
+          } finally {
+            setResolvingClose(false);
+          }
+        };
+
+        const handleConfirmDiscardClose = async () => {
+          if (resolvingClose || isCommitted || isReconciling) return;
+          if (!closePrompt.challenge) {
+            setResolvingClose(true);
+            try {
+              await reconcileCloseChallenge();
+            } finally {
+              setResolvingClose(false);
+            }
+            return;
+          }
+          setResolvingClose(true);
+          setCloseAdmissionFrozen(true);
+          const pendingChallenge = closePrompt.challenge;
+          try {
+            const { ack, snapshot: finalSnap } = await syncCloseGuard(true);
+            if (ack.closeCommitted) {
+              setClosePrompt({
+                challenge: null,
+                snapshot: finalSnap,
+                protectedWorkRevision: ack.protectedWorkRevision,
+                phase: 'committed',
+                error: null,
+              });
+              return;
+            }
+            const currentRev = ack.protectedWorkRevision ?? closePrompt.protectedWorkRevision;
+            const liveChallenge: WindowCloseChallenge | null =
+              ack.activeRequestId !== null
+                ? {
+                    requestId: ack.activeRequestId,
+                    rendererGeneration: ack.rendererGeneration,
+                    protectedWorkRevision: currentRev,
+                  }
+                : pendingChallenge;
+            if (ack.activeRequestId !== null) {
+              latestCloseRequestIdRef.current = Math.max(
+                latestCloseRequestIdRef.current,
+                ack.activeRequestId,
+              );
+            }
+            if (finalSnap.unbypassableActiveCount > 0) {
+              setClosePrompt({
+                challenge: liveChallenge,
+                snapshot: finalSnap,
+                protectedWorkRevision: currentRev,
+                phase: 'confirm',
+                error: null,
+              });
+              return;
+            }
+            if (currentRev !== closePrompt.protectedWorkRevision) {
+              setClosePrompt({
+                challenge: liveChallenge,
+                snapshot: finalSnap,
+                protectedWorkRevision: currentRev,
+                phase: 'confirm',
+                error: 'Protected editor work changed while confirmation was open. Review the updated status and confirm again.',
+              });
+              return;
+            }
+            const decision = finalSnap.hasAnyProtectedWork ? 'confirmedDiscard' : 'cleanAck';
+            const result = await windowCloseApi.resolve(
+              liveChallenge.requestId,
+              liveChallenge.rendererGeneration,
+              decision,
+              currentRev,
+            );
+            if (result.status === 'approved' || result.closeCommitted) {
+              setCloseAdmissionFrozen(true);
+              setClosePrompt({
+                challenge: null,
+                snapshot: getProtectedWorkSnapshot(),
+                protectedWorkRevision: result.protectedWorkRevision,
+                phase: 'committed',
+                error: null,
+              });
+              return;
+            }
+            const refreshedSnap = getProtectedWorkSnapshot();
+            if (result.activeRequestId !== null) {
+              const rotatedChallenge: WindowCloseChallenge = {
+                requestId: result.activeRequestId,
+                rendererGeneration: result.rendererGeneration,
+                protectedWorkRevision: result.protectedWorkRevision,
+              };
+              latestCloseRequestIdRef.current = Math.max(
+                latestCloseRequestIdRef.current,
+                result.activeRequestId,
+              );
+              setClosePrompt({
+                challenge: rotatedChallenge,
+                snapshot: refreshedSnap,
+                protectedWorkRevision: result.protectedWorkRevision,
+                phase: 'confirm',
+                error:
+                  result.status === 'closeFailed'
+                    ? 'The native window close call failed. Retry closing or return to the editor.'
+                    : result.status === 'rejectedBlocked'
+                      ? 'A remote editor operation or cleanup is still active and blocked closing.'
+                      : result.status === 'rejectedStale'
+                        ? 'Close challenge rotated; confirm again to close or return to the editor.'
+                        : 'Protected editor state changed before closing; review the updated warning.',
+              });
+              return;
+            }
+            if (result.status === 'rejectedStale') {
+              setCloseAdmissionFrozen(false);
+              setClosePrompt(null);
+              return;
+            }
+            setClosePrompt({
+              challenge: null,
+              snapshot: refreshedSnap,
+              protectedWorkRevision: result.protectedWorkRevision,
+              phase: 'confirm',
+              error: 'The native window close state needs verification. Retry status check or return to the editor.',
+            });
+          } catch (reason) {
+            setClosePrompt((current) =>
+              current
+                ? {
+                    ...current,
+                    snapshot: getProtectedWorkSnapshot(),
+                    error: `Failed to close UBGOps: ${applicationError(reason).message}`,
+                  }
+                : null,
+            );
+          } finally {
+            setResolvingClose(false);
+          }
+        };
+
+        const activeOpParts = [
+          liveSnapshot.inFlightSaveCount > 0 ? `${liveSnapshot.inFlightSaveCount} saving` : '',
+          liveSnapshot.pendingRefreshCount > 0 ? `${liveSnapshot.pendingRefreshCount} refreshing` : '',
+          liveSnapshot.pendingReloadCount > 0 ? `${liveSnapshot.pendingReloadCount} reloading` : '',
+          liveSnapshot.pendingOpenCount > 0 ? `${liveSnapshot.pendingOpenCount} opening` : '',
+          liveSnapshot.pendingCleanupCount > 0 ? `${liveSnapshot.pendingCleanupCount} cleaning up` : '',
+        ].filter(Boolean);
+
+        return (
+          <Modal
+            title="Confirm closing UBGOps"
+            onClose={() => {
+              void handleCancelClose();
+            }}
+          >
+            {closePrompt.error && <Notice>{closePrompt.error}</Notice>}
+            {isCommitted ? (
+              <div className="loading-inline">
+                <Spinner />
+                <span>Closing UBGOps… Native window shutdown is in progress.</span>
+              </div>
+            ) : isReconciling ? (
+              <div className="loading-inline">
+                <Spinner />
+                <span>Checking native window close status…</span>
+              </div>
+            ) : blockedByActiveOp ? (
+              <Notice>
+                <strong>Cannot close right now:</strong> A remote editor operation is still active (
+                {activeOpParts.join(', ')}
+                ). Return to the editor and wait for the operation to settle before quitting.
+              </Notice>
+            ) : (
+              <>
+                {hasOutcomeUnknown && (
+                  <Notice>
+                    <strong>Unconfirmed remote save or unsettled write authority:</strong>{' '}
+                    {liveSnapshot.outcomeUnknownCount} file
+                    {liveSnapshot.outcomeUnknownCount === 1 ? ' has' : 's have'} an unconfirmed save
+                    outcome
+                    {liveSnapshot.unresolvedFenceCount > 0
+                      ? ` and ${liveSnapshot.unresolvedFenceCount} unsettled write lock${liveSnapshot.unresolvedFenceCount === 1 ? '' : 's'}`
+                      : ''}
+                    . Verify the remote file before quitting, or discard and close anyway.
+                  </Notice>
+                )}
+                {totalDirty > 0 && (
+                  <p className="dialog-description">
+                    You have <strong>{totalDirty}</strong> unsaved edited file
+                    {totalDirty === 1 ? '' : 's'}
+                    {liveSnapshot.dirtyTabCount > 0 && liveSnapshot.dirtyExternalCount > 0
+                      ? ` (${liveSnapshot.dirtyTabCount} in Monaco, ${liveSnapshot.dirtyExternalCount} in the quick editor)`
+                      : ''}
+                    . Closing now will discard those local edits.
+                  </p>
+                )}
+                {!hasOutcomeUnknown && totalDirty === 0 && !closePrompt.error && (
+                  <p className="dialog-description">
+                    Protected editor work has settled. You can safely close or return to the editor.
+                  </p>
+                )}
+              </>
+            )}
+            {!isCommitted && !isReconciling && (
+              <div className="modal-actions">
+                <Button
+                  disabled={resolvingClose}
+                  onClick={() => {
+                    void handleCancelClose();
+                  }}
+                >
+                  {hasChallenge ? 'Return to editor' : 'Retry status check'}
+                </Button>
+                {hasChallenge && !blockedByActiveOp && (
+                  <Button
+                    variant="danger"
+                    disabled={resolvingClose}
+                    onClick={() => {
+                      void handleConfirmDiscardClose();
+                    }}
+                  >
+                    {hasOutcomeUnknown
+                      ? 'Discard and close anyway'
+                      : totalDirty > 0
+                        ? 'Discard unsaved edits and close'
+                        : 'Close UBGOps'}
+                  </Button>
+                )}
+              </div>
+            )}
+          </Modal>
+        );
+      })()}
     </div>
   );
 }

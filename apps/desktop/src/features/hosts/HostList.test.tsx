@@ -33,6 +33,8 @@ function session(hostId: string, state: ConnectionState = 'disconnected'): HostS
     identity: null,
     capabilities: [],
     discovery: null,
+    observationRevision: 1,
+    sftpChannel: { state: 'absent', sftpSessionId: null },
   };
 }
 

@@ -82,6 +82,7 @@ impl Application {
             data.generation += 1;
             data.cancel.cancel();
             data.view = HostSession::disconnected(host.id);
+            data.view.observation_revision = self.next_observation_revision()?;
             data.connection_id = None;
         }
         self.clear_monitor(host.id).await;
