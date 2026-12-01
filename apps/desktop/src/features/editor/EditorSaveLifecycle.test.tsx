@@ -58,6 +58,7 @@ function makeSession(hostId = 'host-1', hostSessionId = 'hs-1', id = 'sftp-1'): 
       listingEntryCap: 5000,
     },
     rootPath: '/etc',
+    observationRevision: 1,
   };
 }
 

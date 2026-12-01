@@ -43,6 +43,7 @@ pub struct Application {
     pub(crate) remote_operations: RemoteOperationFoundation,
     rotation_plans: Mutex<HashMap<HostId, RotationAuthority>>,
     sessions: Mutex<HashMap<HostId, Arc<SessionSlot>>>,
+    pub(crate) observation_revision: std::sync::atomic::AtomicU64,
     mutation: Mutex<()>,
     _profile_lock: Option<File>,
 }
@@ -145,9 +146,14 @@ impl Application {
             remote_operations: RemoteOperationFoundation::default(),
             rotation_plans: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            observation_revision: std::sync::atomic::AtomicU64::new(1),
             mutation: Mutex::new(()),
             _profile_lock: Some(lock),
         })
+    }
+    pub(crate) fn next_observation_revision(&self) -> u64 {
+        self.observation_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     }
     async fn slot(&self, id: HostId) -> Arc<SessionSlot> {
         self.sessions
@@ -269,6 +275,7 @@ impl Application {
             data.transport = None;
             data.connection_id = None;
             data.view = HostSession::disconnected(data.view.host_id);
+            data.view.observation_revision = self.next_observation_revision();
         }
         Ok(())
     }

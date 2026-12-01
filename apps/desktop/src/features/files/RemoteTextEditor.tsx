@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FileOperationPlan, Host, RemoteTextDocument, SftpSessionInfo, TransferJob } from '@ubgops/protocol';
 import { Button, Modal, Notice } from '@ubgops/ui';
 import { applicationError, filesApi } from '../../api/client';
+import { useOptionalReadOnlyEditor } from '../editor/ReadOnlyEditorRegistry';
 
 function owns(session: SftpSessionInfo | null, document: RemoteTextDocument) {
   return !!session && session.hostId === document.hostId &&
@@ -21,6 +22,13 @@ function displayPath(path: string) {
 
 export function RemoteTextEditor({ initial, host, session, connected, visible, transfers, onClose, onDirtyChange }:
   { initial: RemoteTextDocument; host: Host; session: SftpSessionInfo | null; connected: boolean; visible: boolean; transfers: TransferJob[]; onClose: () => void; onDirtyChange?: (dirty: boolean) => void }) {
+  const editorRegistry = useOptionalReadOnlyEditor();
+  const closeFrozen = editorRegistry?.closeAdmissionFrozen ?? false;
+  const closeFrozenRef = useRef(closeFrozen);
+  useLayoutEffect(() => { closeFrozenRef.current = closeFrozen; }, [closeFrozen]);
+  function isFrozenNow() {
+    return closeFrozenRef.current || Boolean(editorRegistry?.isCloseAdmissionFrozen());
+  }
   const [document, setDocument] = useState(initial);
   const [text, setText] = useState(initial.text);
   const [baseline, setBaseline] = useState(initial.text);
@@ -50,15 +58,15 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
   const scopeRef = useRef({ session, connected, visible });
   useLayoutEffect(() => { scopeRef.current = { session, connected, visible }; }, [session, connected, visible]);
   useEffect(() => {
-    if (visible && !confirmationRef.current && !approvalRef.current) textAreaRef.current?.focus();
-  }, [visible]);
+    if (visible && !confirmationRef.current && !approvalRef.current && !closeFrozen) textAreaRef.current?.focus();
+  }, [visible, closeFrozen]);
   const dirty = text !== baseline;
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
   const authorityLive = connected && owns(session, document);
   const stale = !authorityLive || revisionStale;
-  const canPlan = visible && authorityLive && !revisionStale && dirty && !planning && !canceling && !approval && !jobId && !executing && !reloading && !confirm;
+  const canPlan = visible && !closeFrozen && authorityLive && !revisionStale && dirty && !planning && !canceling && !approval && !jobId && !executing && !reloading && !confirm;
 
   function discardPlanOnce(owner: SftpSessionInfo, planId: string) {
     if (discardedPlans.current.has(planId)) return;
@@ -68,6 +76,10 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
   function discardDocumentOnce(value: RemoteTextDocument) {
     if (discardedDocuments.current.has(value.id)) return;
     discardedDocuments.current.add(value.id);
+    if (editorRegistry) {
+      void editorRegistry.abandonExternalAuthority(value);
+      return;
+    }
     void filesApi.discardTextDocument(documentOwner(value), value.id).catch(() => undefined);
   }
 
@@ -175,7 +187,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
   }, [transfers, jobId]);
 
   async function reviewSave() {
-    if (planningGuard.current || !canPlan || !session || !mounted.current || retired.current) return;
+    if (isFrozenNow() || planningGuard.current || !canPlan || !session || !mounted.current || retired.current) return;
     planningGuard.current = true;
     setPlanning(true);
     const requestGeneration = ++generation.current;
@@ -246,6 +258,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
   }
 
   async function reload() {
+    if (isFrozenNow()) return;
     const current = scopeRef.current;
     if (!current.connected || !current.session || !visible || retired.current || !mounted.current) return;
     const requestGeneration = ++generation.current;
@@ -291,6 +304,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
   }
 
   function close() {
+    if (isFrozenNow()) return;
     if (dirty) { confirmationRef.current = 'close'; setConfirm('close'); return; }
     retire();
     onClose();
@@ -301,7 +315,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     onKeyDown={(event) => {
       if (event.code === 'KeyS' && event.ctrlKey && !event.altKey && !event.metaKey &&
           !event.getModifierState('AltGraph') && !event.repeat && canPlan &&
-          !planningGuard.current && !confirmationRef.current) {
+          !isFrozenNow() && !planningGuard.current && !confirmationRef.current) {
         event.preventDefault(); void reviewSave();
       }
     }}>
@@ -313,12 +327,19 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     {error && <Notice>{error}</Notice>}
     {canceling && <Notice tone="neutral">Cancelling save review…</Notice>}
     {cancelNotice && <Notice tone="neutral">Save cancelled. Your unsaved changes are retained.</Notice>}
-    <label className="field"><span>Remote text</span><textarea ref={textAreaRef} aria-label="Remote text" spellCheck={false} value={text} disabled={!!jobId || !!approval || executing || reloading}
-      onChange={(event) => { textRef.current = event.target.value; bufferGeneration.current += 1; setText(event.target.value); }} /></label>
+    <label className="field"><span>Remote text</span><textarea ref={textAreaRef} aria-label="Remote text" spellCheck={false} value={text} disabled={closeFrozen || !!jobId || !!approval || executing || reloading}
+      onChange={(event) => {
+        if (isFrozenNow()) return;
+        const nextValue = event.target.value;
+        textRef.current = nextValue;
+        bufferGeneration.current += 1;
+        onDirtyChange?.(nextValue !== baseline);
+        setText(nextValue);
+      }} /></label>
     <div className="modal-actions">
       <Button disabled={!canPlan} onClick={() => void reviewSave()}>Save / review</Button>
-      <Button disabled={!connected || !session || !!jobId || executing || canceling || reloading} onClick={() => { if (dirty) { confirmationRef.current = 'reload'; setConfirm('reload'); } else void reload(); }}>Reload remote</Button>
-      <Button disabled={!!jobId || executing || reloading} onClick={close}>Close</Button>
+      <Button disabled={closeFrozen || !connected || !session || !!jobId || executing || canceling || reloading} onClick={() => { if (dirty) { confirmationRef.current = 'reload'; setConfirm('reload'); } else void reload(); }}>Reload remote</Button>
+      <Button disabled={closeFrozen || !!jobId || executing || reloading} onClick={close}>Close</Button>
     </div>
     {approval && authorityLive && <Modal title="Approve remote text save" onClose={() => { void cancelApproval(); }}>
       <p>Host: {host.displayName}. Edit / replace content at <code>{displayPath(document.path)}</code>.</p>

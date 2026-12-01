@@ -1419,6 +1419,7 @@ mod tests {
                         listing_entry_cap: 5_000,
                     },
                     root_path: "/tmp".into(),
+                    observation_revision: 0,
                 },
                 upload_calls: AtomicUsize::new(0),
                 download_calls: AtomicUsize::new(0),

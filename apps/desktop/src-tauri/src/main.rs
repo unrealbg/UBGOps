@@ -59,11 +59,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     lifecycle::CloseGateDecision::PreventAndEmitChallenge(challenge) => {
                         api.prevent_close();
-                        let _ = window.emit_to(
+                        if let Err(error) = window.emit_to(
                             window.label(),
                             lifecycle::WINDOW_CLOSE_REQUESTED_EVENT,
                             challenge,
-                        );
+                        ) {
+                            tracing::error!(?error, "Failed to deliver window close challenge");
+                            guard.abort_unemitted_challenge(challenge.request_id);
+                        }
                     }
                 }
             }
@@ -86,14 +89,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 lifecycle::AppExitDecision::PreventAndEmitChallenge(challenge) => {
                     api.prevent_exit();
-                    if let (Some(challenge), Some(main_window)) =
-                        (challenge, app.get_webview_window("main"))
-                    {
-                        let _ = main_window.emit_to(
-                            "main",
-                            lifecycle::WINDOW_CLOSE_REQUESTED_EVENT,
-                            challenge,
-                        );
+                    if let Some(challenge) = challenge {
+                        let delivered = app
+                            .get_webview_window("main")
+                            .map(|main_window| {
+                                main_window.emit_to(
+                                    "main",
+                                    lifecycle::WINDOW_CLOSE_REQUESTED_EVENT,
+                                    challenge,
+                                )
+                            })
+                            .transpose();
+                        if !matches!(delivered, Ok(Some(()))) {
+                            app.state::<lifecycle::WindowCloseGuard>()
+                                .abort_unemitted_challenge(challenge.request_id);
+                        }
                     }
                     return;
                 }

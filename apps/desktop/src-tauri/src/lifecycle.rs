@@ -1,8 +1,8 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     future::Future,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager};
 use tokio::sync::Notify;
@@ -209,11 +209,50 @@ impl ExitCoordinator {
     }
 }
 
+pub const WINDOW_CLOSE_CHALLENGE_STALE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowCloseResolutionKind {
+    CleanAck,
+    ConfirmedDiscard,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowCloseResolutionStatus {
+    Approved,
+    Cancelled,
+    RejectedStale,
+    RejectedProtectedWork,
+    RejectedBlocked,
+    CloseFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowCloseGuardAck {
+    pub renderer_generation: u64,
+    pub protected_work_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowCloseResolutionResult {
+    pub status: WindowCloseResolutionStatus,
+    pub renderer_generation: u64,
+    pub protected_work_revision: u64,
+    pub protected_work: bool,
+    pub unbypassable_active: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowCloseChallenge {
     pub request_id: u64,
     pub renderer_generation: u64,
+    pub protected_work_revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,6 +271,30 @@ pub enum AppExitDecision {
     PreventAndEmitChallenge(Option<WindowCloseChallenge>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum CloseGuardPhase {
+    #[default]
+    Idle,
+    ChallengePending {
+        request_id: u64,
+        renderer_generation: u64,
+        created_at: Instant,
+    },
+    Approved {
+        request_id: u64,
+        renderer_generation: u64,
+        decision: WindowCloseResolutionKind,
+        approved_revision: u64,
+    },
+    CloseCommitted {
+        request_id: u64,
+    },
+    ExitRunning {
+        request_id: u64,
+    },
+    ExitComplete,
+}
+
 #[derive(Default)]
 struct WindowCloseGuardState {
     renderer_session_id: Option<String>,
@@ -239,16 +302,15 @@ struct WindowCloseGuardState {
     renderer_ready: bool,
     last_state_seq: Option<u64>,
     protected_work: bool,
+    unbypassable_active: bool,
+    protected_work_revision: u64,
     next_request_id: u64,
-    pending_request_id: Option<u64>,
-    pending_request_generation: Option<u64>,
-    one_shot_approved_request_id: Option<u64>,
-    exit_armed: bool,
+    phase: CloseGuardPhase,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WindowCloseGuard {
-    state: Mutex<WindowCloseGuardState>,
+    state: Arc<Mutex<WindowCloseGuardState>>,
 }
 
 impl WindowCloseGuard {
@@ -258,8 +320,9 @@ impl WindowCloseGuard {
         renderer_session_id: String,
         state_seq: u64,
         protected_work: bool,
+        unbypassable_active: bool,
         ready: bool,
-    ) -> Result<u64, AppError> {
+    ) -> Result<WindowCloseGuardAck, AppError> {
         if window_label != MAIN_WINDOW_LABEL {
             return Err(AppError::new(
                 ErrorCode::Policy,
@@ -273,6 +336,19 @@ impl WindowCloseGuard {
             ));
         }
         let mut state = self.state.lock().map_err(|_| closing_error())?;
+        if matches!(
+            state.phase,
+            CloseGuardPhase::CloseCommitted { .. }
+                | CloseGuardPhase::ExitRunning { .. }
+                | CloseGuardPhase::ExitComplete
+        ) {
+            // Once close is committed or exit has started, late frontend state must never
+            // re-arm close protection into a windowless zombie state (DEF-02).
+            return Ok(WindowCloseGuardAck {
+                renderer_generation: state.renderer_generation,
+                protected_work_revision: state.protected_work_revision,
+            });
+        }
         if state.renderer_session_id.as_deref() != Some(&renderer_session_id) {
             state.renderer_generation = state
                 .renderer_generation
@@ -282,58 +358,140 @@ impl WindowCloseGuard {
             state.last_state_seq = Some(state_seq);
             state.renderer_ready = ready;
             state.protected_work = protected_work;
-            state.pending_request_id = None;
-            state.pending_request_generation = None;
-            state.one_shot_approved_request_id = None;
-            state.exit_armed = false;
-            return Ok(state.renderer_generation);
+            state.unbypassable_active = unbypassable_active;
+            state.protected_work_revision = state
+                .protected_work_revision
+                .checked_add(1)
+                .filter(|&rev| rev <= MAX_JS_SAFE_INTEGER)
+                .ok_or_else(closing_error)?;
+            state.phase = CloseGuardPhase::Idle;
+            return Ok(WindowCloseGuardAck {
+                renderer_generation: state.renderer_generation,
+                protected_work_revision: state.protected_work_revision,
+            });
         }
         if state.last_state_seq.is_some_and(|prev| state_seq <= prev) {
-            return Ok(state.renderer_generation);
+            return Ok(WindowCloseGuardAck {
+                renderer_generation: state.renderer_generation,
+                protected_work_revision: state.protected_work_revision,
+            });
         }
         state.last_state_seq = Some(state_seq);
         state.renderer_ready = ready;
+        let protection_changed = state.protected_work_revision == 0
+            || state.protected_work != protected_work
+            || state.unbypassable_active != unbypassable_active;
         state.protected_work = protected_work;
-        if protected_work || !ready {
-            state.one_shot_approved_request_id = None;
-            state.exit_armed = false;
+        state.unbypassable_active = unbypassable_active;
+        if protection_changed {
+            state.protected_work_revision = state
+                .protected_work_revision
+                .checked_add(1)
+                .filter(|&rev| rev <= MAX_JS_SAFE_INTEGER)
+                .ok_or_else(closing_error)?;
         }
-        Ok(state.renderer_generation)
+        if let CloseGuardPhase::Approved {
+            decision,
+            approved_revision,
+            ..
+        } = state.phase
+        {
+            let unsafe_now = !ready
+                || state.unbypassable_active
+                || state.protected_work_revision != approved_revision
+                || (decision == WindowCloseResolutionKind::CleanAck && state.protected_work);
+            if unsafe_now {
+                state.phase = CloseGuardPhase::Idle;
+            }
+        }
+        Ok(WindowCloseGuardAck {
+            renderer_generation: state.renderer_generation,
+            protected_work_revision: state.protected_work_revision,
+        })
     }
 
     pub fn on_window_close_requested(&self, window_label: &str) -> CloseGateDecision {
+        self.on_window_close_requested_at(window_label, Instant::now())
+    }
+
+    pub fn on_window_close_requested_at(
+        &self,
+        window_label: &str,
+        now: Instant,
+    ) -> CloseGateDecision {
         if window_label != MAIN_WINDOW_LABEL {
             return CloseGateDecision::AllowNonMain;
         }
         let Ok(mut state) = self.state.lock() else {
             return CloseGateDecision::PreventFailClosed;
         };
-        if state.one_shot_approved_request_id.take().is_some() {
-            state.pending_request_id = None;
-            state.pending_request_generation = None;
-            state.exit_armed = true;
-            return CloseGateDecision::AllowApprovedClose;
+        match state.phase {
+            CloseGuardPhase::CloseCommitted { .. }
+            | CloseGuardPhase::ExitRunning { .. }
+            | CloseGuardPhase::ExitComplete => CloseGateDecision::AllowApprovedClose,
+            CloseGuardPhase::Approved { request_id, .. } => {
+                state.phase = CloseGuardPhase::CloseCommitted { request_id };
+                CloseGateDecision::AllowApprovedClose
+            }
+            CloseGuardPhase::ChallengePending {
+                request_id,
+                created_at,
+                ..
+            } => {
+                if !state.renderer_ready {
+                    state.phase = CloseGuardPhase::Idle;
+                    return CloseGateDecision::PreventFailClosed;
+                }
+                if now.saturating_duration_since(created_at) < WINDOW_CLOSE_CHALLENGE_STALE_TIMEOUT
+                {
+                    return CloseGateDecision::PreventDuplicate { request_id };
+                }
+                // Re-challenge on stale uncommitted pending ID without ever auto-approving (DEF-05).
+                Self::issue_new_challenge(&mut state, now)
+            }
+            CloseGuardPhase::Idle => {
+                if !state.renderer_ready {
+                    return CloseGateDecision::PreventFailClosed;
+                }
+                Self::issue_new_challenge(&mut state, now)
+            }
         }
-        if !state.renderer_ready {
-            return CloseGateDecision::PreventFailClosed;
-        }
-        if let Some(request_id) = state.pending_request_id {
-            return CloseGateDecision::PreventDuplicate { request_id };
-        }
+    }
+
+    fn issue_new_challenge(state: &mut WindowCloseGuardState, now: Instant) -> CloseGateDecision {
         let Some(next_id) = state
             .next_request_id
             .checked_add(1)
             .filter(|&id| id <= MAX_JS_SAFE_INTEGER)
         else {
+            state.phase = CloseGuardPhase::Idle;
             return CloseGateDecision::PreventFailClosed;
         };
         state.next_request_id = next_id;
-        state.pending_request_id = Some(next_id);
-        state.pending_request_generation = Some(state.renderer_generation);
+        state.phase = CloseGuardPhase::ChallengePending {
+            request_id: next_id,
+            renderer_generation: state.renderer_generation,
+            created_at: now,
+        };
         CloseGateDecision::PreventAndEmitChallenge(WindowCloseChallenge {
             request_id: next_id,
             renderer_generation: state.renderer_generation,
+            protected_work_revision: state.protected_work_revision,
         })
+    }
+
+    pub fn abort_unemitted_challenge(&self, request_id: u64) {
+        if let Ok(mut state) = self.state.lock()
+            && matches!(
+                state.phase,
+                CloseGuardPhase::ChallengePending {
+                    request_id: active_id,
+                    ..
+                } if active_id == request_id
+            )
+        {
+            state.phase = CloseGuardPhase::Idle;
+        }
     }
 
     pub fn resolve_close_request(
@@ -341,8 +499,9 @@ impl WindowCloseGuard {
         window_label: &str,
         request_id: u64,
         renderer_generation: u64,
-        proceed: bool,
-    ) -> Result<bool, AppError> {
+        resolution: WindowCloseResolutionKind,
+        expected_protected_work_revision: u64,
+    ) -> Result<WindowCloseResolutionResult, AppError> {
         if window_label != MAIN_WINDOW_LABEL {
             return Err(AppError::new(
                 ErrorCode::Policy,
@@ -350,48 +509,167 @@ impl WindowCloseGuard {
             ));
         }
         let mut state = self.state.lock().map_err(|_| closing_error())?;
-        if state.pending_request_id != Some(request_id)
-            || state.pending_request_generation != Some(renderer_generation)
+        let matches_pending = matches!(
+            state.phase,
+            CloseGuardPhase::ChallengePending {
+                request_id: pending_id,
+                renderer_generation: pending_gen,
+                ..
+            } if pending_id == request_id
+                && pending_gen == renderer_generation
+                && state.renderer_generation == renderer_generation
+                && state.renderer_ready
+        );
+        if !matches_pending {
+            return Ok(WindowCloseResolutionResult {
+                status: WindowCloseResolutionStatus::RejectedStale,
+                renderer_generation: state.renderer_generation,
+                protected_work_revision: state.protected_work_revision,
+                protected_work: state.protected_work,
+                unbypassable_active: state.unbypassable_active,
+            });
+        }
+        state.phase = CloseGuardPhase::Idle;
+        let status = match resolution {
+            WindowCloseResolutionKind::Cancel => WindowCloseResolutionStatus::Cancelled,
+            WindowCloseResolutionKind::CleanAck => {
+                if state.unbypassable_active {
+                    WindowCloseResolutionStatus::RejectedBlocked
+                } else if state.protected_work
+                    || state.protected_work_revision != expected_protected_work_revision
+                {
+                    WindowCloseResolutionStatus::RejectedProtectedWork
+                } else {
+                    state.phase = CloseGuardPhase::Approved {
+                        request_id,
+                        renderer_generation,
+                        decision: resolution,
+                        approved_revision: state.protected_work_revision,
+                    };
+                    WindowCloseResolutionStatus::Approved
+                }
+            }
+            WindowCloseResolutionKind::ConfirmedDiscard => {
+                if state.unbypassable_active {
+                    WindowCloseResolutionStatus::RejectedBlocked
+                } else if state.protected_work_revision != expected_protected_work_revision {
+                    WindowCloseResolutionStatus::RejectedProtectedWork
+                } else {
+                    state.phase = CloseGuardPhase::Approved {
+                        request_id,
+                        renderer_generation,
+                        decision: resolution,
+                        approved_revision: state.protected_work_revision,
+                    };
+                    WindowCloseResolutionStatus::Approved
+                }
+            }
+        };
+        Ok(WindowCloseResolutionResult {
+            status,
+            renderer_generation: state.renderer_generation,
+            protected_work_revision: state.protected_work_revision,
+            protected_work: state.protected_work,
+            unbypassable_active: state.unbypassable_active,
+        })
+    }
+
+    pub fn rollback_failed_window_close(
+        &self,
+        window_label: &str,
+        request_id: u64,
+        renderer_generation: u64,
+    ) {
+        if window_label != MAIN_WINDOW_LABEL {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock()
+            && matches!(
+                state.phase,
+                CloseGuardPhase::Approved {
+                    request_id: approved_id,
+                    renderer_generation: approved_gen,
+                    ..
+                } if approved_id == request_id && approved_gen == renderer_generation
+            )
         {
-            return Ok(false);
+            state.phase = CloseGuardPhase::Idle;
         }
-        state.pending_request_id = None;
-        state.pending_request_generation = None;
-        if !proceed || !state.renderer_ready {
-            state.one_shot_approved_request_id = None;
-            state.exit_armed = false;
-            return Ok(false);
-        }
-        state.one_shot_approved_request_id = Some(request_id);
-        Ok(true)
     }
 
     pub fn on_app_exit_requested(&self, main_window_open: bool) -> AppExitDecision {
+        self.on_app_exit_requested_at(main_window_open, Instant::now())
+    }
+
+    pub fn on_app_exit_requested_at(
+        &self,
+        main_window_open: bool,
+        now: Instant,
+    ) -> AppExitDecision {
         let Ok(mut state) = self.state.lock() else {
             return AppExitDecision::PreventFailClosed;
         };
-        if state.exit_armed {
-            return AppExitDecision::ProceedToExitCoordinator;
-        }
-        if state.one_shot_approved_request_id.take().is_some() {
-            state.exit_armed = true;
-            return AppExitDecision::ProceedToExitCoordinator;
-        }
-        drop(state);
-        if !main_window_open {
-            return AppExitDecision::PreventFailClosed;
-        }
-        match self.on_window_close_requested(MAIN_WINDOW_LABEL) {
-            CloseGateDecision::PreventFailClosed => AppExitDecision::PreventFailClosed,
-            CloseGateDecision::PreventDuplicate { .. } => {
-                AppExitDecision::PreventAndEmitChallenge(None)
-            }
-            CloseGateDecision::PreventAndEmitChallenge(challenge) => {
-                AppExitDecision::PreventAndEmitChallenge(Some(challenge))
-            }
-            CloseGateDecision::AllowApprovedClose | CloseGateDecision::AllowNonMain => {
+        match state.phase {
+            CloseGuardPhase::ExitRunning { .. } | CloseGuardPhase::ExitComplete => {
                 AppExitDecision::ProceedToExitCoordinator
             }
+            CloseGuardPhase::CloseCommitted { request_id } => {
+                state.phase = CloseGuardPhase::ExitRunning { request_id };
+                AppExitDecision::ProceedToExitCoordinator
+            }
+            CloseGuardPhase::Approved { request_id, .. } => {
+                if !main_window_open {
+                    state.phase = CloseGuardPhase::ExitRunning { request_id };
+                    AppExitDecision::ProceedToExitCoordinator
+                } else {
+                    AppExitDecision::PreventAndEmitChallenge(None)
+                }
+            }
+            CloseGuardPhase::ChallengePending { created_at, .. } => {
+                if !main_window_open || !state.renderer_ready {
+                    if !main_window_open {
+                        return AppExitDecision::PreventFailClosed;
+                    }
+                    state.phase = CloseGuardPhase::Idle;
+                    return AppExitDecision::PreventFailClosed;
+                }
+                if now.saturating_duration_since(created_at) >= WINDOW_CLOSE_CHALLENGE_STALE_TIMEOUT
+                {
+                    match Self::issue_new_challenge(&mut state, now) {
+                        CloseGateDecision::PreventAndEmitChallenge(ch) => {
+                            AppExitDecision::PreventAndEmitChallenge(Some(ch))
+                        }
+                        _ => AppExitDecision::PreventFailClosed,
+                    }
+                } else {
+                    AppExitDecision::PreventAndEmitChallenge(None)
+                }
+            }
+            CloseGuardPhase::Idle => {
+                if !main_window_open || !state.renderer_ready {
+                    return AppExitDecision::PreventFailClosed;
+                }
+                match Self::issue_new_challenge(&mut state, now) {
+                    CloseGateDecision::PreventAndEmitChallenge(ch) => {
+                        AppExitDecision::PreventAndEmitChallenge(Some(ch))
+                    }
+                    _ => AppExitDecision::PreventFailClosed,
+                }
+            }
+        }
+    }
+
+    pub fn mark_exit_attempt_failed(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && let CloseGuardPhase::ExitRunning { request_id } = state.phase
+        {
+            state.phase = CloseGuardPhase::CloseCommitted { request_id };
+        }
+    }
+
+    pub fn mark_exit_complete(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.phase = CloseGuardPhase::ExitComplete;
         }
     }
 }
@@ -545,12 +823,20 @@ async fn run_exit_attempt(
 pub async fn run_tauri_exit_attempt(app: AppHandle) -> Result<(), ExitCleanupFailure> {
     let exit_app = app.clone();
     let cleanup_app = app.clone();
-    run_exit_attempt(
+    let complete_guard = app.state::<WindowCloseGuard>().inner().clone();
+    let result = run_exit_attempt(
         &app.state::<ExitCoordinator>(),
         &TauriExitCleanup { app: cleanup_app },
-        move || exit_app.exit(0),
+        move || {
+            complete_guard.mark_exit_complete();
+            exit_app.exit(0);
+        },
     )
-    .await
+    .await;
+    if result.is_err() {
+        app.state::<WindowCloseGuard>().mark_exit_attempt_failed();
+    }
+    result
 }
 
 #[cfg(test)]
@@ -895,15 +1181,21 @@ mod tests {
         );
 
         // Clean startup ready handshake + clean auto-approved close -> one-shot token consumed
-        let gen1 = guard
-            .update_guard_state("main", "sess-a".into(), 1, false, true)
+        let ack1 = guard
+            .update_guard_state("main", "sess-a".into(), 1, false, false, true)
             .unwrap();
+        let gen1 = ack1.renderer_generation;
         assert_eq!(gen1, 1);
+        assert_eq!(ack1.protected_work_revision, 1);
         let challenge1 = match guard.on_window_close_requested("main") {
             CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
             other => panic!("expected challenge, got {other:?}"),
         };
-        // Repeated Alt+F4 / WM_CLOSE deduplicates cleanly
+        assert_eq!(
+            challenge1.protected_work_revision,
+            ack1.protected_work_revision
+        );
+        // Repeated Alt+F4 / WM_CLOSE deduplicates cleanly within bounded window
         assert_eq!(
             guard.on_window_close_requested("main"),
             CloseGateDecision::PreventDuplicate {
@@ -911,76 +1203,143 @@ mod tests {
             }
         );
         // Stale or wrong-generation resolution is rejected
-        assert!(
-            !guard
-                .resolve_close_request("main", challenge1.request_id + 99, gen1, true)
+        assert_eq!(
+            guard
+                .resolve_close_request(
+                    "main",
+                    challenge1.request_id + 99,
+                    gen1,
+                    WindowCloseResolutionKind::CleanAck,
+                    ack1.protected_work_revision,
+                )
                 .unwrap()
+                .status,
+            WindowCloseResolutionStatus::RejectedStale
         );
-        assert!(
-            !guard
-                .resolve_close_request("main", challenge1.request_id, gen1 + 1, true)
+        assert_eq!(
+            guard
+                .resolve_close_request(
+                    "main",
+                    challenge1.request_id,
+                    gen1 + 1,
+                    WindowCloseResolutionKind::CleanAck,
+                    ack1.protected_work_revision,
+                )
                 .unwrap()
+                .status,
+            WindowCloseResolutionStatus::RejectedStale
         );
         // Valid resolution approves one-shot close
-        assert!(
+        assert_eq!(
             guard
-                .resolve_close_request("main", challenge1.request_id, gen1, true)
+                .resolve_close_request(
+                    "main",
+                    challenge1.request_id,
+                    gen1,
+                    WindowCloseResolutionKind::CleanAck,
+                    ack1.protected_work_revision,
+                )
                 .unwrap()
+                .status,
+            WindowCloseResolutionStatus::Approved
         );
         // Duplicate resolution is rejected
-        assert!(
-            !guard
-                .resolve_close_request("main", challenge1.request_id, gen1, true)
+        assert_eq!(
+            guard
+                .resolve_close_request(
+                    "main",
+                    challenge1.request_id,
+                    gen1,
+                    WindowCloseResolutionKind::CleanAck,
+                    ack1.protected_work_revision,
+                )
                 .unwrap()
+                .status,
+            WindowCloseResolutionStatus::RejectedStale
         );
-        // New protected work arriving AFTER approval revokes the one-shot close token!
-        guard
-            .update_guard_state("main", "sess-a".into(), 2, true, true)
+        // New protected work arriving AFTER approval (before CloseCommitted) revokes the close token!
+        let ack2 = guard
+            .update_guard_state("main", "sess-a".into(), 2, true, false, true)
             .unwrap();
+        assert!(ack2.protected_work_revision > ack1.protected_work_revision);
         let challenge2 = match guard.on_window_close_requested("main") {
             CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
             other => panic!("new protected work must re-challenge, got {other:?}"),
         };
         // Stale protected=false with older seq must be ignored
-        guard
-            .update_guard_state("main", "sess-a".into(), 1, false, true)
+        let stale_ack = guard
+            .update_guard_state("main", "sess-a".into(), 1, false, false, true)
             .unwrap();
+        assert_eq!(
+            stale_ack.protected_work_revision,
+            ack2.protected_work_revision
+        );
         // Cancel restores normal operation without arming exit
-        assert!(
-            !guard
-                .resolve_close_request("main", challenge2.request_id, gen1, false)
+        assert_eq!(
+            guard
+                .resolve_close_request(
+                    "main",
+                    challenge2.request_id,
+                    gen1,
+                    WindowCloseResolutionKind::Cancel,
+                    ack2.protected_work_revision,
+                )
                 .unwrap()
+                .status,
+            WindowCloseResolutionStatus::Cancelled
         );
         assert_eq!(
             guard.on_app_exit_requested(true),
             AppExitDecision::PreventAndEmitChallenge(Some(WindowCloseChallenge {
                 request_id: 3,
                 renderer_generation: gen1,
+                protected_work_revision: ack2.protected_work_revision,
             }))
         );
         // Renderer reload invalidates prior session and bumps generation (fail closed until ready)
-        let gen2 = guard
-            .update_guard_state("main", "sess-b".into(), 1, false, false)
+        let ack_reload = guard
+            .update_guard_state("main", "sess-b".into(), 1, false, false, false)
             .unwrap();
+        let gen2 = ack_reload.renderer_generation;
         assert_eq!(gen2, 2);
         assert_eq!(
             guard.on_window_close_requested("main"),
             CloseGateDecision::PreventFailClosed
         );
-        assert!(!guard.resolve_close_request("main", 3, gen1, true).unwrap());
+        assert_eq!(
+            guard
+                .resolve_close_request(
+                    "main",
+                    3,
+                    gen1,
+                    WindowCloseResolutionKind::CleanAck,
+                    ack2.protected_work_revision,
+                )
+                .unwrap()
+                .status,
+            WindowCloseResolutionStatus::RejectedStale
+        );
         // Ready on new generation -> direct exit challenged, approved, consumed -> single ExitCoordinator run
-        guard
-            .update_guard_state("main", "sess-b".into(), 2, false, true)
+        let ack_ready = guard
+            .update_guard_state("main", "sess-b".into(), 2, false, false, true)
             .unwrap();
         let challenge4 = match guard.on_app_exit_requested(true) {
             AppExitDecision::PreventAndEmitChallenge(Some(ch)) => ch,
             other => panic!("expected direct exit challenge, got {other:?}"),
         };
         assert_eq!(challenge4.renderer_generation, gen2);
-        assert!(
+        assert_eq!(
             guard
-                .resolve_close_request("main", challenge4.request_id, gen2, true)
+                .resolve_close_request(
+                    "main",
+                    challenge4.request_id,
+                    gen2,
+                    WindowCloseResolutionKind::CleanAck,
+                    ack_ready.protected_work_revision,
+                )
                 .unwrap()
+                .status,
+            WindowCloseResolutionStatus::Approved
         );
         assert_eq!(
             guard.on_window_close_requested("main"),
@@ -1006,5 +1365,165 @@ mod tests {
         .unwrap();
         assert_eq!(exit_calls.load(Ordering::SeqCst), 1);
         assert_eq!(coordinator.request(), ExitRequest::AllowExit);
+    }
+
+    #[test]
+    fn def01_rejects_clean_ack_when_protected_work_or_revision_raced_and_blocks_unbypassable() {
+        let guard = WindowCloseGuard::default();
+        let clean = guard
+            .update_guard_state("main", "sess-1".into(), 1, false, false, true)
+            .unwrap();
+        let challenge = match guard.on_window_close_requested("main") {
+            CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
+            other => panic!("expected challenge, got {other:?}"),
+        };
+
+        // User/editor became dirty while frontend was about to resolve CleanAck
+        let dirty = guard
+            .update_guard_state("main", "sess-1".into(), 2, true, false, true)
+            .unwrap();
+        assert!(dirty.protected_work_revision > clean.protected_work_revision);
+
+        let rejected = guard
+            .resolve_close_request(
+                "main",
+                challenge.request_id,
+                challenge.renderer_generation,
+                WindowCloseResolutionKind::CleanAck,
+                clean.protected_work_revision,
+            )
+            .unwrap();
+        assert_eq!(
+            rejected.status,
+            WindowCloseResolutionStatus::RejectedProtectedWork
+        );
+        assert!(rejected.protected_work);
+
+        // Next close request must still re-challenge (never approved)
+        let challenge2 = match guard.on_window_close_requested("main") {
+            CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
+            other => panic!("expected fresh challenge, got {other:?}"),
+        };
+        // Unbypassable save/transfer active -> even ConfirmedDiscard must be rejected
+        let blocked = guard
+            .update_guard_state("main", "sess-1".into(), 3, true, true, true)
+            .unwrap();
+        let blocked_res = guard
+            .resolve_close_request(
+                "main",
+                challenge2.request_id,
+                challenge2.renderer_generation,
+                WindowCloseResolutionKind::ConfirmedDiscard,
+                blocked.protected_work_revision,
+            )
+            .unwrap();
+        assert_eq!(
+            blocked_res.status,
+            WindowCloseResolutionStatus::RejectedBlocked
+        );
+    }
+
+    #[test]
+    fn def02_committed_close_never_zombies_and_failed_close_rolls_back() {
+        let guard = WindowCloseGuard::default();
+        let ack = guard
+            .update_guard_state("main", "sess-1".into(), 1, false, false, true)
+            .unwrap();
+        let ch1 = match guard.on_window_close_requested("main") {
+            CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
+            other => panic!("expected challenge, got {other:?}"),
+        };
+        assert_eq!(
+            guard
+                .resolve_close_request(
+                    "main",
+                    ch1.request_id,
+                    ch1.renderer_generation,
+                    WindowCloseResolutionKind::CleanAck,
+                    ack.protected_work_revision,
+                )
+                .unwrap()
+                .status,
+            WindowCloseResolutionStatus::Approved
+        );
+
+        // Simulated failed window.close() rolls back Approved -> Idle so app is not stuck
+        guard.rollback_failed_window_close("main", ch1.request_id, ch1.renderer_generation);
+        let ch2 = match guard.on_window_close_requested("main") {
+            CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
+            other => panic!("rollback should allow re-challenge, got {other:?}"),
+        };
+        assert_eq!(
+            guard
+                .resolve_close_request(
+                    "main",
+                    ch2.request_id,
+                    ch2.renderer_generation,
+                    WindowCloseResolutionKind::CleanAck,
+                    ack.protected_work_revision,
+                )
+                .unwrap()
+                .status,
+            WindowCloseResolutionStatus::Approved
+        );
+        // WindowEvent::CloseRequested commits close irreversibly
+        assert_eq!(
+            guard.on_window_close_requested("main"),
+            CloseGateDecision::AllowApprovedClose
+        );
+        // Late dirty update after CloseCommitted must NOT revert exit eligibility
+        guard
+            .update_guard_state("main", "sess-1".into(), 99, true, true, true)
+            .unwrap();
+        assert_eq!(
+            guard.on_app_exit_requested(false),
+            AppExitDecision::ProceedToExitCoordinator
+        );
+        // Cleanup retry works if first exit attempt failed
+        guard.mark_exit_attempt_failed();
+        assert_eq!(
+            guard.on_app_exit_requested(false),
+            AppExitDecision::ProceedToExitCoordinator
+        );
+    }
+
+    #[test]
+    fn def05_stale_uncommitted_challenge_expires_to_rechallenge_without_auto_approve() {
+        let guard = WindowCloseGuard::default();
+        guard
+            .update_guard_state("main", "sess-1".into(), 1, true, false, true)
+            .unwrap();
+        let t0 = Instant::now();
+        let ch1 = match guard.on_window_close_requested_at("main", t0) {
+            CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
+            other => panic!("expected ch1, got {other:?}"),
+        };
+        // Within bounded window: duplicate suppressed
+        assert_eq!(
+            guard.on_window_close_requested_at("main", t0 + Duration::from_secs(1)),
+            CloseGateDecision::PreventDuplicate {
+                request_id: ch1.request_id
+            }
+        );
+        // After stale timeout: re-challenges with a fresh request_id and never auto-approves
+        let ch2 = match guard.on_window_close_requested_at(
+            "main",
+            t0 + WINDOW_CLOSE_CHALLENGE_STALE_TIMEOUT + Duration::from_millis(1),
+        ) {
+            CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
+            other => panic!("expected fresh challenge after timeout, got {other:?}"),
+        };
+        assert_ne!(ch2.request_id, ch1.request_id);
+        assert_eq!(
+            guard.on_app_exit_requested_at(true, t0 + Duration::from_secs(6)),
+            AppExitDecision::PreventAndEmitChallenge(None)
+        );
+        // If emit delivery fails, abort_unemitted_challenge resets phase cleanly
+        guard.abort_unemitted_challenge(ch2.request_id);
+        let ch3 = match guard.on_window_close_requested_at("main", t0 + Duration::from_secs(6)) {
+            CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
+            other => panic!("expected ch3 after abort, got {other:?}"),
+        };
+        assert!(ch3.request_id > ch2.request_id);
     }
 }

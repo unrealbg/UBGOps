@@ -374,6 +374,7 @@ fn setup(stall: bool) -> (tempfile::TempDir, Arc<Application>, Arc<TestProvider>
         rotation_plans: Mutex::new(HashMap::new()),
         mutation: Mutex::new(()),
         sessions: Mutex::new(HashMap::new()),
+        observation_revision: std::sync::atomic::AtomicU64::new(1),
         _profile_lock: None,
     };
     (dir, Arc::new(application), provider)
@@ -2805,6 +2806,7 @@ impl LifecycleSftpClient {
                     listing_entry_cap: 5_000,
                 },
                 root_path: "/tmp".into(),
+                observation_revision: 0,
             },
             closes: AtomicUsize::new(0),
             identity_calls: AtomicUsize::new(0),
@@ -4701,6 +4703,7 @@ async fn readonly_supervisor_holds_permits_through_cleanup_protects_reused_reque
                 listing_entry_cap: 5000,
             },
             root_path: "/".into(),
+            observation_revision: 0,
         },
         entered: Notify::new(),
         release_cleanup: Notify::new(),
@@ -5174,4 +5177,57 @@ async fn editor_plan_conflict_and_active_transfer_lockout_recovery_preserves_sin
         .await
         .unwrap_err();
     assert_eq!(still_blocked.code, ErrorCode::Conflict);
+}
+
+#[tokio::test]
+async fn def03_host_session_reports_monotonic_observation_revision_and_sftp_retirement() {
+    let (_profile, app, host, connection, client) = setup_editor_lifecycle().await;
+
+    let initial = app.get_session(host).await.unwrap();
+    assert_eq!(initial.state, ConnectionState::Connected);
+    assert_eq!(initial.host_session_id, Some(connection));
+    assert_eq!(
+        initial.sftp_channel,
+        SftpChannelObservation::active(client.info.id)
+    );
+    assert!(initial.observation_revision > 0);
+
+    // Repeat identical observation should stay monotonic without dropping revision
+    let repeat = app.get_session(host).await.unwrap();
+    assert!(repeat.observation_revision >= initial.observation_revision);
+
+    // Retire the SFTP channel while keeping the SSH session connected
+    client.retire_channel().await;
+    let after_retire = app.get_session(host).await.unwrap();
+    assert_eq!(after_retire.state, ConnectionState::Connected);
+    assert_eq!(after_retire.host_session_id, Some(connection));
+    assert!(after_retire.observation_revision > initial.observation_revision);
+    assert_eq!(
+        after_retire.sftp_channel,
+        SftpChannelObservation::retired(Some(client.info.id))
+    );
+
+    // Install a replacement SFTP channel on the same SSH session
+    let replacement = LifecycleSftpClient::new(host, connection);
+    app.sftp_sessions
+        .lock()
+        .await
+        .insert(host, replacement.clone());
+    let after_reopen = app.get_session(host).await.unwrap();
+    assert!(after_reopen.observation_revision > after_retire.observation_revision);
+    assert_eq!(
+        after_reopen.sftp_channel,
+        SftpChannelObservation::active(replacement.info.id)
+    );
+
+    // Disconnect bumps revision again and resets sftp_channel to Absent
+    app.disconnect_host(host).await.unwrap();
+    let after_disconnect = app.get_session(host).await.unwrap();
+    assert_eq!(after_disconnect.state, ConnectionState::Disconnected);
+    assert!(after_disconnect.host_session_id.is_none());
+    assert_eq!(
+        after_disconnect.sftp_channel,
+        SftpChannelObservation::absent()
+    );
+    assert!(after_disconnect.observation_revision > after_reopen.observation_revision);
 }

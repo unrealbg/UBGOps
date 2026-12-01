@@ -165,6 +165,7 @@ const session: SftpSessionInfo = {
     listingEntryCap: 5000,
   },
   rootPath: '/etc',
+  observationRevision: 3,
 };
 
 const listing: DirectoryListing = {
@@ -482,6 +483,7 @@ describe('Milestone 02B.2C Unified Monaco Editing UI', () => {
       canUndo: false,
       canRedo: false,
       lastSavedAt: null,
+      lastSettledSave: null,
     };
 
     const cases: Array<{

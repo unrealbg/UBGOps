@@ -3856,8 +3856,39 @@ input[type='checkbox'] {
   display: flex;
   align-items: stretch;
   flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
   border-bottom: 1px solid var(--border-soft);
   background: rgba(8, 15, 28, 0.78);
+}
+
+.readonly-tabs-scroll-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  border: 0;
+  border-right: 1px solid var(--border-soft);
+  background: rgba(11, 22, 39, 0.92);
+  color: var(--accent);
+  font-size: 16px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.readonly-tabs-scroll-btn--right {
+  border-right: 0;
+  border-left: 1px solid var(--border-soft);
+}
+
+.readonly-tabs-scroll-btn:hover:not(:disabled) {
+  background: rgba(34, 211, 238, 0.14);
+}
+
+.readonly-tabs-scroll-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
 .readonly-tabs {
@@ -3868,6 +3899,8 @@ input[type='checkbox'] {
   gap: 4px;
   padding: 6px 6px 0 10px;
   overflow-x: auto;
+  overflow-y: hidden;
+  scroll-behavior: smooth;
   scrollbar-width: thin;
 }
 
@@ -3876,6 +3909,7 @@ input[type='checkbox'] {
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
+  max-width: 220px;
   border: 1px solid var(--border-soft);
   border-bottom: 0;
   border-radius: var(--radius) var(--radius) 0 0;

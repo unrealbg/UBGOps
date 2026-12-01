@@ -162,6 +162,7 @@ const session: SftpSessionInfo = {
     listingEntryCap: 5000,
   },
   rootPath: '/etc',
+  observationRevision: 3,
 };
 
 const listing: DirectoryListing = {
@@ -277,8 +278,19 @@ beforeEach(() => {
     verifiedArtifactId: null,
     installationSupported: false,
   });
-  vi.mocked(windowCloseApi.setGuard).mockResolvedValue(1);
-  vi.mocked(windowCloseApi.resolve).mockResolvedValue(true);
+  vi.mocked(windowCloseApi.setGuard).mockResolvedValue({
+    rendererGeneration: 1,
+    protectedWorkRevision: 1,
+  });
+  vi.mocked(windowCloseApi.resolve).mockImplementation(
+    async (_requestId, rendererGeneration, resolution, expectedProtectedWorkRevision) => ({
+      status: resolution === 'cancel' ? 'cancelled' : 'approved',
+      rendererGeneration,
+      protectedWorkRevision: expectedProtectedWorkRevision,
+      protectedWork: false,
+      unbypassableActive: false,
+    }),
+  );
 });
 
 describe('Task 7 Option A Native Window Close Guard Handshake', () => {
@@ -295,15 +307,23 @@ describe('Task 7 Option A Native Window Close Guard Handshake', () => {
     });
 
     await waitFor(() =>
-      expect(windowCloseApi.setGuard).toHaveBeenCalledWith(expect.any(String), expect.any(Number), false, true),
+      expect(windowCloseApi.setGuard).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(Number),
+        false,
+        false,
+        true,
+      ),
     );
 
-    // Clean window-close challenge resolves proceed=true and freezes admission
+    // Clean window-close challenge resolves cleanAck and freezes admission
     await act(async () => {
-      await tauriMockState.listenHandler?.({ payload: { requestId: 10, rendererGeneration: 1 } });
+      await tauriMockState.listenHandler?.({
+        payload: { requestId: 10, rendererGeneration: 1, protectedWorkRevision: 1 },
+      });
     });
 
-    expect(windowCloseApi.resolve).toHaveBeenCalledWith(10, 1, true);
+    expect(windowCloseApi.resolve).toHaveBeenCalledWith(10, 1, 'cleanAck', 1);
     expect(screen.queryByText('Confirm closing UBGOps')).toBeNull();
   });
 
@@ -331,21 +351,35 @@ describe('Task 7 Option A Native Window Close Guard Handshake', () => {
         expect.any(String),
         expect.any(Number),
         true,
+        false,
         true,
       ),
     );
 
     // Close requested while dirty -> prompts modal, does NOT approve close yet
     await act(async () => {
-      await tauriMockState.listenHandler?.({ payload: { requestId: 21, rendererGeneration: 1 } });
+      await tauriMockState.listenHandler?.({
+        payload: { requestId: 21, rendererGeneration: 1, protectedWorkRevision: 1 },
+      });
     });
-    expect(windowCloseApi.resolve).not.toHaveBeenCalledWith(21, 1, true);
+    expect(windowCloseApi.resolve).not.toHaveBeenCalledWith(
+      21,
+      1,
+      'cleanAck',
+      expect.any(Number),
+    );
+    expect(windowCloseApi.resolve).not.toHaveBeenCalledWith(
+      21,
+      1,
+      'confirmedDiscard',
+      expect.any(Number),
+    );
     await screen.findByText('Confirm closing UBGOps');
     expect(screen.getByText(/unsaved edited file/)).toBeInTheDocument();
 
-    // Cancel preserves dirty buffer and calls resolve(21, 1, false)
+    // Cancel preserves dirty buffer and calls resolve(21, 1, 'cancel', rev)
     await userEvent.click(screen.getByRole('button', { name: 'Return to editor' }));
-    expect(windowCloseApi.resolve).toHaveBeenLastCalledWith(21, 1, false);
+    expect(windowCloseApi.resolve).toHaveBeenLastCalledWith(21, 1, 'cancel', 1);
     expect(
       screen.getByRole('textbox', { name: 'Editable Monaco buffer for guard.conf' }),
     ).toHaveValue('k=2\n');
@@ -359,13 +393,15 @@ describe('Task 7 Option A Native Window Close Guard Handshake', () => {
     await screen.findByText('Saving');
 
     await act(async () => {
-      await tauriMockState.listenHandler?.({ payload: { requestId: 22, rendererGeneration: 1 } });
+      await tauriMockState.listenHandler?.({
+        payload: { requestId: 22, rendererGeneration: 1, protectedWorkRevision: 1 },
+      });
     });
     const closeModal = await screen.findByRole('dialog', { name: 'Confirm closing UBGOps' });
     expect(within(closeModal).getByText(/Cannot close right now:/)).toBeInTheDocument();
     expect(within(closeModal).queryByRole('button', { name: /Discard/i })).toBeNull();
     await userEvent.click(within(closeModal).getByRole('button', { name: 'Return to editor' }));
-    expect(windowCloseApi.resolve).toHaveBeenLastCalledWith(22, 1, false);
+    expect(windowCloseApi.resolve).toHaveBeenLastCalledWith(22, 1, 'cancel', 1);
   });
 
   it('protects outcomeUnknown settlement and dirty Goal 02C RemoteTextEditor buffers', async () => {
@@ -390,17 +426,20 @@ describe('Task 7 Option A Native Window Close Guard Handshake', () => {
         expect.any(String),
         expect.any(Number),
         true,
+        false,
         true,
       ),
     );
 
     await act(async () => {
-      await tauriMockState.listenHandler?.({ payload: { requestId: 31, rendererGeneration: 1 } });
+      await tauriMockState.listenHandler?.({
+        payload: { requestId: 31, rendererGeneration: 1, protectedWorkRevision: 1 },
+      });
     });
     await screen.findByText('Confirm closing UBGOps');
     expect(screen.getByText(/unsaved edited file/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Discard unsaved edits and close' }));
-    expect(windowCloseApi.resolve).toHaveBeenLastCalledWith(31, 1, true);
+    expect(windowCloseApi.resolve).toHaveBeenLastCalledWith(31, 1, 'confirmedDiscard', 1);
   });
 
   it('warns distinctly on outcomeUnknown remote save and requires explicit discard-anyway confirmation', async () => {
@@ -435,11 +474,13 @@ describe('Task 7 Option A Native Window Close Guard Handshake', () => {
     );
 
     await act(async () => {
-      await tauriMockState.listenHandler?.({ payload: { requestId: 41, rendererGeneration: 1 } });
+      await tauriMockState.listenHandler?.({
+        payload: { requestId: 41, rendererGeneration: 1, protectedWorkRevision: 1 },
+      });
     });
     await screen.findByText('Confirm closing UBGOps');
     expect(screen.getByText(/Unconfirmed remote save or unsettled write authority:/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Discard and close anyway' }));
-    expect(windowCloseApi.resolve).toHaveBeenLastCalledWith(41, 1, true);
+    expect(windowCloseApi.resolve).toHaveBeenLastCalledWith(41, 1, 'confirmedDiscard', 1);
   });
 });

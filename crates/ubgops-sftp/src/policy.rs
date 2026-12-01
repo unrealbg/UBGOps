@@ -1343,6 +1343,7 @@ mod tests {
                         listing_entry_cap: 5_000,
                     },
                     root_path: "/home/test".into(),
+                    observation_revision: 0,
                 },
                 editor_bytes: Mutex::new(b"data".to_vec()),
                 editor_read_gate: Mutex::new(None),

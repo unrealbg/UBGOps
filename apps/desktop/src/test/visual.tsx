@@ -416,6 +416,7 @@ const sftpSession: SftpSessionInfo = {
     clientChunkBytes: '65536',
     listingEntryCap: 5000,
   },
+  observationRevision: 1,
 };
 
 filesApi.open = async () => sftpSession;

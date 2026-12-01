@@ -285,6 +285,30 @@ export const filesApi = {
 export interface WindowCloseChallenge {
   readonly requestId: number;
   readonly rendererGeneration: number;
+  readonly protectedWorkRevision: number;
+}
+
+export type WindowCloseResolutionKind = 'cleanAck' | 'confirmedDiscard' | 'cancel';
+
+export type WindowCloseResolutionStatus =
+  | 'approved'
+  | 'cancelled'
+  | 'rejectedStale'
+  | 'rejectedProtectedWork'
+  | 'rejectedBlocked'
+  | 'closeFailed';
+
+export interface WindowCloseGuardAck {
+  readonly rendererGeneration: number;
+  readonly protectedWorkRevision: number;
+}
+
+export interface WindowCloseResolutionResult {
+  readonly status: WindowCloseResolutionStatus;
+  readonly rendererGeneration: number;
+  readonly protectedWorkRevision: number;
+  readonly protectedWork: boolean;
+  readonly unbypassableActive: boolean;
 }
 
 /** Narrow non-mutating native window-close guard coordination for dirty-buffer protection. */
@@ -293,18 +317,26 @@ export const windowCloseApi = {
     rendererSessionId: string,
     stateSeq: number,
     protectedWork: boolean,
+    unbypassableActive: boolean,
     ready: boolean,
   ) =>
-    request<number>('set_window_close_guard', {
+    request<WindowCloseGuardAck>('set_window_close_guard', {
       rendererSessionId,
       stateSeq,
       protectedWork,
+      unbypassableActive,
       ready,
     }),
-  resolve: (requestId: number, rendererGeneration: number, proceed: boolean) =>
-    request<boolean>('resolve_window_close', {
+  resolve: (
+    requestId: number,
+    rendererGeneration: number,
+    resolution: WindowCloseResolutionKind,
+    expectedProtectedWorkRevision: number,
+  ) =>
+    request<WindowCloseResolutionResult>('resolve_window_close', {
       requestId,
       rendererGeneration,
-      proceed,
+      resolution,
+      expectedProtectedWorkRevision,
     }),
 };

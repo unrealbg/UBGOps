@@ -131,7 +131,6 @@ function FilesWorkspaceInner({
   const connected = connection.data?.state === 'connected' && hostSessionId !== null;
   const connectionOwner = `${host.id}:${connected ? hostSessionId : ''}`;
   const previousOwner = useRef(connectionOwner);
-  const connectionEpochRef = useRef(0);
   const compact = presentation === 'compact';
   const ownsConnection = !!sftp && sftp.hostId === host.id && sftp.hostSessionId === hostSessionId;
   const canMutate = connected && ownsConnection && !stale && !loading;
@@ -140,7 +139,6 @@ function FilesWorkspaceInner({
   useLayoutEffect(() => {
     if (previousOwner.current === connectionOwner) return;
     previousOwner.current = connectionOwner;
-    connectionEpochRef.current += 1;
     requestGeneration.current += 1;
     approvalGeneration.current += 1;
     activeSession.current = null;
@@ -260,6 +258,15 @@ function FilesWorkspaceInner({
       }
       activeSession.current = session;
       setSftp(session);
+      registry.syncHostConnection({
+        hostId: session.hostId,
+        connected: true,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        sftpChannelState: 'active',
+        observationRevision: session.observationRevision,
+        authoritative: true,
+      });
       void loadDirectory(
         session,
         listing?.path ?? session.rootPath,
@@ -277,15 +284,44 @@ function FilesWorkspaceInner({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [host.id, hostSessionId, connected, connectionOwner, visible]);
 
+  const backendData = connection.data;
   useEffect(() => {
-    registry.syncHostConnection(
-      host.id,
-      connected,
-      hostSessionId,
-      ownsConnection ? sftp.id : null,
-      connectionEpochRef.current,
-    );
-  }, [registry, host.id, connected, hostSessionId, ownsConnection, sftp]);
+    if (!backendData || connection.isError || backendData.hostId !== host.id) return;
+    const channelRetiredByBackend =
+      sftp !== null &&
+      backendData.observationRevision > sftp.observationRevision &&
+      (!connected ||
+        backendData.sftpChannel.state === 'retired' ||
+        (backendData.sftpChannel.state === 'active' &&
+          backendData.sftpChannel.sftpSessionId !== sftp.id));
+    if (channelRetiredByBackend) {
+      requestGeneration.current += 1;
+      approvalGeneration.current += 1;
+      activeSession.current = null;
+      approvalRef.current = null;
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (!active) return;
+        setSftp(null);
+        setApproval(null);
+        if (listing) setStale(true);
+      });
+      return () => { active = false; };
+    }
+    const sessionActiveNewer =
+      ownsConnection && sftp !== null && sftp.observationRevision >= backendData.observationRevision;
+    registry.syncHostConnection({
+      hostId: host.id,
+      connected: sessionActiveNewer ? true : connected,
+      hostSessionId: sessionActiveNewer ? sftp.hostSessionId : hostSessionId,
+      sftpSessionId: sessionActiveNewer ? sftp.id : backendData.sftpChannel.sftpSessionId,
+      sftpChannelState: sessionActiveNewer ? 'active' : backendData.sftpChannel.state,
+      observationRevision: sessionActiveNewer
+        ? sftp.observationRevision
+        : backendData.observationRevision,
+      authoritative: true,
+    });
+  }, [registry, host.id, backendData, connection.isError, connected, hostSessionId, ownsConnection, sftp, listing]);
 
   useEffect(() => {
     if (!visible || !connected) return;
@@ -432,7 +468,7 @@ function FilesWorkspaceInner({
   );
 
   async function openEditor(entry: RemoteEntry) {
-    if (entry.kind !== 'file' || editor || openingEditorGuard.current) return;
+    if (entry.kind !== 'file' || editor || openingEditorGuard.current || registry.isCloseAdmissionFrozen()) return;
     const precheckSession = owner();
     const reservationId = registry.reserveExternalEdit(precheckSession, entry.path);
     if (!reservationId) {
@@ -444,10 +480,11 @@ function FilesWorkspaceInner({
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
     let committed = false;
+    let handedOffToAbandon = false;
     try {
       session = owner(); generation = approvalGeneration.current;
       const document = await filesApi.openText(session, entry.path);
-      if (mounted.current && visibleNow.current && isCurrent(session, generation) &&
+      if (mounted.current && visibleNow.current && !registry.isCloseAdmissionFrozen() && isCurrent(session, generation) &&
           document.hostId === session.hostId && document.hostSessionId === session.hostSessionId &&
           document.sftpSessionId === session.id &&
           registry.commitExternalEdit(reservationId, document.id)) {
@@ -455,12 +492,13 @@ function FilesWorkspaceInner({
         setEditor(document);
         onTextEditorOpenChange?.(true);
         onExitEditorFocus?.();
+      } else {
+        handedOffToAbandon = true;
+        registry.abandonExternalEdit(reservationId, document);
       }
-      else void filesApi.discardTextDocument({ hostId: document.hostId, hostSessionId: document.hostSessionId,
-        id: document.sftpSessionId }, document.id).catch(() => undefined);
     } catch (reason) { if (mounted.current && session && isCurrent(session, generation)) setError(applicationError(reason).message); }
     finally {
-      if (!committed) {
+      if (!committed && !handedOffToAbandon) {
         registry.releaseExternalEdit(reservationId);
       }
       openingEditorGuard.current = false;

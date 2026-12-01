@@ -66,6 +66,38 @@ export interface ReloadOperationRecord {
   superseded: boolean;
 }
 
+export type SftpChannelStateObservation = 'absent' | 'active' | 'retired';
+
+export interface HostConnectionObservation {
+  readonly hostId: string;
+  readonly connected: boolean;
+  readonly hostSessionId: string | null;
+  readonly sftpSessionId: string | null;
+  readonly sftpChannelState?: SftpChannelStateObservation;
+  readonly observationRevision: number;
+  readonly authoritative?: boolean;
+}
+
+export interface UnresolvedMutationFence {
+  readonly key: string;
+  readonly hostId: string;
+  readonly hostSessionId: string;
+  readonly sftpSessionId: string;
+  readonly path: string;
+  readonly saveOpId: number;
+  readonly jobId: string | null;
+  readonly reason: string;
+  readonly createdAtMs: number;
+}
+
+export interface LastSettledSaveRecord {
+  readonly saveOpId: number;
+  readonly outcome: 'confirmed' | 'failed' | 'cancelled' | 'conflict' | 'outcomeUnknown';
+  readonly approvedSnapshotText: string;
+  readonly approvedBufferGeneration: number;
+  readonly authorityDocumentId: string | null;
+}
+
 export interface AuthorityFenceRecord {
   readonly key: string;
   readonly authority: EditorAuthorityHandle;
@@ -92,6 +124,7 @@ export interface EditorLifecycleDiagnostics {
   readonly activeRefreshes: number;
   readonly activeReloads: number;
   readonly unresolvedAuthorityFences: number;
+  readonly unresolvedMutationFences: number;
   readonly reservedAuthoritySlots: number;
   readonly authorityCapacityCeiling: number;
   readonly settledJobHistorySize: number;
@@ -203,6 +236,15 @@ export function authorityFenceKey(
   authority: Pick<EditorAuthorityHandle, 'session' | 'path' | 'documentId'>,
 ): string {
   return `${authority.session.hostId}:${authority.session.hostSessionId}:${authority.session.id}:${authority.path}:${authority.documentId}`;
+}
+
+export function mutationDestinationKey(
+  hostId: string,
+  hostSessionId: string,
+  sftpSessionId: string,
+  path: string,
+): string {
+  return `${hostId}:${hostSessionId}:${sftpSessionId}:${path}`;
 }
 
 export function isSessionOwnerMatching(

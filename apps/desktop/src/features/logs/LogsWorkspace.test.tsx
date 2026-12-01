@@ -19,7 +19,7 @@ const B = 'session-b';
 const host = { id: 'host-a', displayName: 'Alpha' } as Host;
 const otherHost = { id: 'host-b', displayName: 'Beta' } as Host;
 function session(hostId = host.id, hostSessionId: string | null = A, state: HostSession['state'] = 'connected'): HostSession {
-  return { hostId, hostSessionId, state, error: null, identity: null, capabilities: [], discovery: null };
+  return { hostId, hostSessionId, state, error: null, identity: null, capabilities: [], discovery: null, observationRevision: 1, sftpChannel: { state: 'absent', sftpSessionId: null } };
 }
 function snapshot(hostId = host.id, hostSessionId = A, message = 'synthetic journal row'): SystemJournalSnapshot {
   return { hostId, hostSessionId, observedAt: '2026-09-27T10:00:00Z', entries: [

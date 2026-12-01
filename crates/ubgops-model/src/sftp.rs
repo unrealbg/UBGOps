@@ -99,6 +99,9 @@ pub struct SftpSessionInfo {
     pub extensions: Vec<SftpExtension>,
     pub limits: SftpLimits,
     pub root_path: String,
+    #[serde(default)]
+    #[ts(as = "f64")]
+    pub observation_revision: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

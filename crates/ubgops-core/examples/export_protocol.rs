@@ -27,6 +27,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         HostCapability::decl(&config),
         ConnectionState::decl(&config),
         DiscoverySnapshot::decl(&config),
+        SftpChannelState::decl(&config),
+        SftpChannelObservation::decl(&config),
         HostSession::decl(&config),
         DiskDeviceKind::decl(&config),
         DiskIoDeviceSample::decl(&config),

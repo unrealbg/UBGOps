@@ -37,6 +37,7 @@ const session: SftpSessionInfo = {
   extensions: [{ name: 'posix-rename@openssh.com', version: '1' }],
   limits: { maxPacketBytes: '262144', maxReadBytes: '65536', maxWriteBytes: '65536', maxOpenHandles: '64', clientChunkBytes: '65536', listingEntryCap: 5000 },
   rootPath: '/home/test',
+  observationRevision: 2,
 };
 
 function listing(path: string, owner: Pick<SftpSessionInfo, 'id' | 'hostId' | 'hostSessionId'> = session): DirectoryListing {

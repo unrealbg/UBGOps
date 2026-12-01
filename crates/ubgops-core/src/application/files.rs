@@ -29,31 +29,46 @@ impl Application {
                 data.generation,
             )
         };
-        if let Some(existing) = self.sftp_sessions.lock().await.get(&host_id).cloned()
-            && existing.info().host_session_id == connection_id
-            && !existing.is_retired()
         {
-            return Ok(existing.info());
+            let mut data = slot.data.lock().await;
+            let sessions = self.sftp_sessions.lock().await;
+            if let Some(existing) = sessions.get(&host_id).cloned()
+                && existing.info().host_session_id == connection_id
+                && !existing.is_retired()
+                && data.view.state == ConnectionState::Connected
+                && data.connection_id == Some(connection_id)
+            {
+                let mut info = existing.info();
+                let desired = SftpChannelObservation::active(info.id);
+                if data.view.sftp_channel != desired || data.view.observation_revision == 0 {
+                    data.view.sftp_channel = desired;
+                    data.view.observation_revision = self.next_observation_revision();
+                }
+                info.observation_revision = data.view.observation_revision;
+                return Ok(info);
+            }
         }
         let client = transport.open_sftp(host_id, connection_id).await?;
-        let data = slot.data.lock().await;
-        if data.generation != generation
-            || data.connection_id != Some(connection_id)
-            || data.view.state != ConnectionState::Connected
-        {
-            drop(data);
-            client.close().await;
-            return Err(cancelled());
-        }
-        drop(data);
-        let (old, old_receivers) = {
+        let (old, old_receivers, rev) = {
+            let mut data = slot.data.lock().await;
+            if data.generation != generation
+                || data.connection_id != Some(connection_id)
+                || data.view.state != ConnectionState::Connected
+            {
+                drop(data);
+                client.close().await;
+                return Err(cancelled());
+            }
             let mut sessions = self.sftp_sessions.lock().await;
             let old = sessions.insert(host_id, client.clone());
             let receivers = old
                 .as_ref()
                 .map(|prev| self.read_only_ops.cancel_sftp_channel(prev.info().id))
                 .unwrap_or_default();
-            (old, receivers)
+            let rev = self.next_observation_revision();
+            data.view.observation_revision = rev;
+            data.view.sftp_channel = SftpChannelObservation::active(client.info().id);
+            (old, receivers, rev)
         };
         if let Some(old) = old {
             old.close().await;
@@ -63,7 +78,9 @@ impl Application {
             )
             .await;
         }
-        Ok(client.info())
+        let mut info = client.info();
+        info.observation_revision = rev;
+        Ok(info)
     }
 
     pub async fn list_remote_directory(
@@ -182,7 +199,7 @@ impl Application {
                 ));
             }
             let slot = self.slot(host_id).await;
-            let data = slot.data.lock().await;
+            let mut data = slot.data.lock().await;
             if data.view.state != ConnectionState::Connected {
                 return Err(AppError::new(
                     ErrorCode::Cancelled,
@@ -229,6 +246,10 @@ impl Application {
                     .is_some_and(|session| session.info().id == sftp_session_id)
                 {
                     sessions.remove(&host_id);
+                }
+                if data.connection_id == Some(host_session_id) {
+                    data.view.sftp_channel = SftpChannelObservation::retired(Some(sftp_session_id));
+                    data.view.observation_revision = self.next_observation_revision();
                 }
                 return Err(AppError::new(
                     ErrorCode::SftpUnavailable,
@@ -616,13 +637,31 @@ impl Application {
             .quiesce_session(host_id, host_session_id)
             .await?;
         let session = {
+            let slot = self.slot(host_id).await;
+            let mut data = slot.data.lock().await;
             let mut sessions = self.sftp_sessions.lock().await;
-            match sessions.get(&host_id) {
+            let removed = match sessions.get(&host_id) {
                 Some(value) if value.info().host_session_id == host_session_id => {
                     sessions.remove(&host_id)
                 }
                 _ => None,
+            };
+            if let Some(ref removed_session) = removed {
+                let sftp_id = removed_session.info().id;
+                if data.connection_id == Some(host_session_id)
+                    && data.view.state == ConnectionState::Connected
+                {
+                    data.view.sftp_channel = SftpChannelObservation::retired(Some(sftp_id));
+                    data.view.observation_revision = self.next_observation_revision();
+                }
+            } else if data.connection_id == Some(host_session_id)
+                && data.view.sftp_channel.state == SftpChannelState::Active
+            {
+                data.view.sftp_channel =
+                    SftpChannelObservation::retired(data.view.sftp_channel.sftp_session_id);
+                data.view.observation_revision = self.next_observation_revision();
             }
+            removed
         };
         if let Some(session) = session {
             session.close().await;
@@ -662,16 +701,17 @@ impl Application {
         sftp_session_id: SftpSessionId,
     ) -> Result<Arc<dyn SftpClient>, AppError> {
         let slot = self.slot(host_id).await;
-        let data = slot.data.lock().await;
-        if data.view.state != ConnectionState::Connected
-            || data.connection_id != Some(host_session_id)
         {
-            return Err(AppError::new(
-                ErrorCode::Connection,
-                "This file operation belongs to an old SSH connection.",
-            ));
+            let data = slot.data.lock().await;
+            if data.view.state != ConnectionState::Connected
+                || data.connection_id != Some(host_session_id)
+            {
+                return Err(AppError::new(
+                    ErrorCode::Connection,
+                    "This file operation belongs to an old SSH connection.",
+                ));
+            }
         }
-        drop(data);
         let client = self
             .sftp_sessions
             .lock()
@@ -691,13 +731,18 @@ impl Application {
             ));
         }
         if client.is_retired() {
-            self.read_only_ops.seal_sftp_channel(sftp_session_id);
+            let mut data = slot.data.lock().await;
             let mut sessions = self.sftp_sessions.lock().await;
+            self.read_only_ops.seal_sftp_channel(sftp_session_id);
             if sessions
                 .get(&host_id)
                 .is_some_and(|session| session.info().id == sftp_session_id)
             {
                 sessions.remove(&host_id);
+            }
+            if data.connection_id == Some(host_session_id) {
+                data.view.sftp_channel = SftpChannelObservation::retired(Some(sftp_session_id));
+                data.view.observation_revision = self.next_observation_revision();
             }
             return Err(AppError::new(
                 ErrorCode::SftpUnavailable,

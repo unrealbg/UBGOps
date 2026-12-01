@@ -14,7 +14,7 @@ vi.mock('../../api/client', async (original) => ({
 const session: SftpSessionInfo = {
   id: 'sftp-a', hostId: host.id, hostSessionId: 'connection-a', protocolVersion: 3,
   extensions: [], limits: { maxPacketBytes: null, maxReadBytes: null, maxWriteBytes: null,
-    maxOpenHandles: null, clientChunkBytes: '65536', listingEntryCap: 5000 }, rootPath: '/home/test',
+    maxOpenHandles: null, clientChunkBytes: '65536', listingEntryCap: 5000 }, rootPath: '/home/test', observationRevision: 1,
 };
 const document: RemoteTextDocument = {
   id: 'document-a', hostId: host.id, hostSessionId: session.hostSessionId, sftpSessionId: session.id,
