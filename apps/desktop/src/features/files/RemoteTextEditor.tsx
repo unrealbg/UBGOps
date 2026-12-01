@@ -3,6 +3,7 @@ import type { FileOperationPlan, Host, RemoteTextDocument, SftpSessionInfo, Tran
 import { Button, Modal, Notice } from '@ubgops/ui';
 import { applicationError, filesApi } from '../../api/client';
 import { useOptionalReadOnlyEditor } from '../editor/ReadOnlyEditorRegistry';
+import { canonicalDisplayPath, isExactTransferJobMatch } from '../editor/editorLifecycle';
 
 function owns(session: SftpSessionInfo | null, document: RemoteTextDocument) {
   return !!session && session.hostId === document.hostId &&
@@ -11,17 +12,19 @@ function owns(session: SftpSessionInfo | null, document: RemoteTextDocument) {
 function documentOwner(document: RemoteTextDocument) {
   return { hostId: document.hostId, hostSessionId: document.hostSessionId, id: document.sftpSessionId };
 }
-function displayPath(path: string) {
-  return [...path].map((character) => {
-    const code = character.codePointAt(0)!;
-    return code < 32 || code === 127 || code === 0x061c || code === 0x200e || code === 0x200f ||
-      (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)
-      ? `\\u{${code.toString(16).toUpperCase().padStart(4, '0')}}` : character;
-  }).join('');
-}
 
-export function RemoteTextEditor({ initial, host, session, connected, visible, transfers, onClose, onDirtyChange }:
-  { initial: RemoteTextDocument; host: Host; session: SftpSessionInfo | null; connected: boolean; visible: boolean; transfers: TransferJob[]; onClose: () => void; onDirtyChange?: (dirty: boolean) => void }) {
+export function RemoteTextEditor({ initial, host, session, connected, visible, transfers, onClose, onDirtyChange, onDocumentChange }:
+  {
+    initial: RemoteTextDocument;
+    host: Host;
+    session: SftpSessionInfo | null;
+    connected: boolean;
+    visible: boolean;
+    transfers: TransferJob[];
+    onClose: () => void;
+    onDirtyChange?: (dirty: boolean) => void;
+    onDocumentChange?: (document: RemoteTextDocument) => void;
+  }) {
   const editorRegistry = useOptionalReadOnlyEditor();
   const closeFrozen = editorRegistry?.closeAdmissionFrozen ?? false;
   const closeFrozenRef = useRef(closeFrozen);
@@ -44,6 +47,14 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
   const [confirm, setConfirm] = useState<'close' | 'reload' | null>(null);
   const planningGuard = useRef(false);
   const submittedText = useRef<string | null>(null);
+  const activeSaveOpIdRef = useRef<number | null>(null);
+  const expectedJobMetaRef = useRef<{
+    jobId: string;
+    destinationDisplay: string;
+    path: string;
+    owner: { hostId: string; hostSessionId: string; id: string };
+    saveOpId: number;
+  } | null>(null);
   const approvalRef = useRef<typeof approval>(null);
   const generation = useRef(0);
   const bufferGeneration = useRef(0);
@@ -60,13 +71,24 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
   useEffect(() => {
     if (visible && !confirmationRef.current && !approvalRef.current && !closeFrozen) textAreaRef.current?.focus();
   }, [visible, closeFrozen]);
+  useEffect(() => {
+    if (!editorRegistry) return;
+    const doc = documentRef.current;
+    editorRegistry.registerExternalEdit(documentOwner(doc), doc.path, doc.id);
+  }, [editorRegistry]);
   const dirty = text !== baseline;
   useEffect(() => {
     onDirtyChange?.(dirty);
-  }, [dirty, onDirtyChange]);
+    if (editorRegistry) {
+      editorRegistry.setExternalEditDirty(document.id, dirty);
+    }
+  }, [dirty, document.id, editorRegistry, onDirtyChange]);
   const authorityLive = connected && owns(session, document);
-  const stale = !authorityLive || revisionStale;
-  const canPlan = visible && !closeFrozen && authorityLive && !revisionStale && dirty && !planning && !canceling && !approval && !jobId && !executing && !reloading && !confirm;
+  const destinationFenced = Boolean(
+    editorRegistry && session && owns(session, document) && editorRegistry.hasUnresolvedMutationFence(documentOwner(document), document.path),
+  );
+  const stale = !authorityLive || revisionStale || destinationFenced;
+  const canPlan = visible && !closeFrozen && authorityLive && !revisionStale && !destinationFenced && dirty && !planning && !canceling && !approval && !jobId && !executing && !reloading && !confirm;
 
   function discardPlanOnce(owner: SftpSessionInfo, planId: string) {
     if (discardedPlans.current.has(planId)) return;
@@ -74,13 +96,17 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     void filesApi.discardPlan(owner, planId).catch(() => undefined);
   }
   function discardDocumentOnce(value: RemoteTextDocument) {
-    if (discardedDocuments.current.has(value.id)) return;
-    discardedDocuments.current.add(value.id);
+    const alreadyDiscarded = discardedDocuments.current.has(value.id);
+    if (!alreadyDiscarded) {
+      discardedDocuments.current.add(value.id);
+    }
     if (editorRegistry) {
-      void editorRegistry.abandonExternalAuthority(value);
+      editorRegistry.retireExternalEdit(value, { alreadyDiscarded });
       return;
     }
-    void filesApi.discardTextDocument(documentOwner(value), value.id).catch(() => undefined);
+    if (!alreadyDiscarded) {
+      void filesApi.discardTextDocument(documentOwner(value), value.id).catch(() => undefined);
+    }
   }
 
   function forgetApproval(updateState = true) {
@@ -88,6 +114,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     approvalRef.current = null;
     if (updateState && mounted.current) setApproval(null);
     if (pending) {
+      editorRegistry?.setExternalApprovalPending(documentRef.current.id, null);
       if (updateState && mounted.current) setRevisionStale(true);
       discardPlanOnce(pending.session, pending.plan.id);
     }
@@ -103,6 +130,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     setError(null);
     const requestGeneration = generation.current;
     const requestDocumentId = documentRef.current.id;
+    editorRegistry?.beginExternalOperation(requestDocumentId, 'cancellingPlan', { planId: pending.plan.id });
     try {
       const released = await filesApi.discardEditorPlan(pending.session, pending.plan.id);
       if (!released) {
@@ -128,6 +156,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
         setError(`Save cancellation could not be confirmed: ${applicationError(reason).message} Reload the remote file before saving again.`);
       }
     } finally {
+      editorRegistry?.endExternalOperation(requestDocumentId, 'cancellingPlan');
       if (mounted.current && !retired.current) setCanceling(false);
     }
   }
@@ -172,26 +201,62 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
 
   useEffect(() => {
     if (!jobId) return;
-    const job = transfers.find((value) => value.id === jobId);
+    const expectedMeta = expectedJobMetaRef.current;
+    const job = expectedMeta && expectedMeta.jobId === jobId
+      ? transfers.find((value) =>
+          isExactTransferJobMatch(value, {
+            hostId: expectedMeta.owner.hostId,
+            hostSessionId: expectedMeta.owner.hostSessionId,
+            sftpSessionId: expectedMeta.owner.id,
+            path: expectedMeta.path,
+            jobId,
+            expectedDestinationDisplay: expectedMeta.destinationDisplay,
+          }),
+        )
+      : editorRegistry
+        ? undefined
+        : transfers.find((value) => value.id === jobId);
     if (!job) return;
+    const saveOpId = activeSaveOpIdRef.current ?? expectedMeta?.saveOpId ?? 0;
     if (job.state === 'completed') {
       if (submittedText.current !== null) setBaseline(submittedText.current);
       submittedText.current = null;
+      activeSaveOpIdRef.current = null;
+      expectedJobMetaRef.current = null;
+      editorRegistry?.settleExternalSave(documentRef.current.id, saveOpId, 'confirmed', {
+        jobId: job.id,
+        expectedDestinationDisplay: job.destinationDisplay,
+      });
       setRevisionStale(true); // A new open is required before another save.
       setJobId(null);
-    } else if (['failed', 'cancelled', 'outcomeUnknown'].includes(job.state)) {
+    } else if (job.state === 'failed' || job.state === 'cancelled' || job.state === 'outcomeUnknown') {
+      const outcome = job.state === 'outcomeUnknown' ? 'outcomeUnknown' : job.state === 'cancelled' ? 'cancelled' : 'failed';
+      const msg = job.error?.message ?? `Editor save ended as ${job.state}. Reload before another save.`;
+      activeSaveOpIdRef.current = null;
+      expectedJobMetaRef.current = null;
+      editorRegistry?.settleExternalSave(documentRef.current.id, saveOpId, outcome, {
+        jobId: job.id,
+        expectedDestinationDisplay: job.destinationDisplay,
+        terminalOutcomeUnknown: job.state === 'outcomeUnknown',
+        reason: msg,
+      });
       setRevisionStale(true);
-      setError(job.error?.message ?? `Editor save ended as ${job.state}. Reload before another save.`);
+      setError(msg);
       setJobId(null);
     }
-  }, [transfers, jobId]);
+  }, [transfers, jobId, editorRegistry]);
 
   async function reviewSave() {
     if (isFrozenNow() || planningGuard.current || !canPlan || !session || !mounted.current || retired.current) return;
+    const requestDocument = document;
+    const opStart = editorRegistry?.beginExternalOperation(requestDocument.id, 'planning');
+    if (opStart && !opStart.ok) {
+      setError(opStart.reason);
+      return;
+    }
     planningGuard.current = true;
     setPlanning(true);
     const requestGeneration = ++generation.current;
-    const requestDocument = document;
     const requestText = textRef.current;
     const requestBufferGeneration = bufferGeneration.current;
     const owner = session;
@@ -203,7 +268,9 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
       if (!mounted.current || retired.current || generation.current !== requestGeneration ||
           !current.connected || !current.visible || !owns(current.session, requestDocument) ||
           requestDocument.id !== documentRef.current.id || confirmationRef.current ||
-          textRef.current !== requestText || bufferGeneration.current !== requestBufferGeneration) {
+          textRef.current !== requestText || bufferGeneration.current !== requestBufferGeneration ||
+          isFrozenNow()) {
+        editorRegistry?.endExternalOperation(requestDocument.id, 'planning');
         discardPlanOnce(owner, plan.id);
         if (mounted.current && !retired.current && generation.current === requestGeneration) {
           setRevisionStale(true);
@@ -213,8 +280,10 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
       }
       const next = { session: owner, plan, text: requestText, bufferGeneration: requestBufferGeneration };
       approvalRef.current = next;
+      editorRegistry?.setExternalApprovalPending(requestDocument.id, plan.id);
       setApproval(next);
     } catch (reason) {
+      editorRegistry?.endExternalOperation(requestDocument.id, 'planning');
       if (mounted.current && !retired.current && generation.current === requestGeneration) {
         const failure = applicationError(reason);
         setError(failure.message);
@@ -229,30 +298,101 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
   }
 
   async function approve() {
+    if (isFrozenNow()) return;
     const pending = approvalRef.current;
     if (!pending) return;
+    const current = scopeRef.current;
+    const activeDoc = documentRef.current;
+    if (!mounted.current || retired.current || !current.connected || !current.visible ||
+        !owns(current.session, activeDoc) || current.session?.id !== pending.session.id ||
+        pending.text !== textRef.current || pending.bufferGeneration !== bufferGeneration.current) {
+      forgetApproval(true);
+      return;
+    }
+    const opStart = editorRegistry?.beginExternalOperation(activeDoc.id, 'executing', { planId: pending.plan.id });
+    if (opStart && !opStart.ok) {
+      forgetApproval(false);
+      if (mounted.current) {
+        setApproval(null);
+        setRevisionStale(true);
+        setError(opStart.reason);
+      }
+      discardPlanOnce(pending.session, pending.plan.id);
+      return;
+    }
     approvalRef.current = null;
     if (mounted.current) setApproval(null);
     setCancelNotice(false);
-    const current = scopeRef.current;
-    if (!mounted.current || retired.current || !current.connected || !current.visible ||
-        !owns(current.session, documentRef.current) || current.session?.id !== pending.session.id ||
-        pending.text !== textRef.current || pending.bufferGeneration !== bufferGeneration.current) {
-      discardPlanOnce(pending.session, pending.plan.id);
-      if (mounted.current) setRevisionStale(true);
-      return;
-    }
+    const saveOpId = opStart ? opStart.saveOpId : 0;
+    activeSaveOpIdRef.current = saveOpId;
     try {
       submittedText.current = pending.text;
       setExecuting(true);
       const jobs = await filesApi.execute(pending.session, pending.plan.id);
-      if (!mounted.current || retired.current) return;
-      if (jobs.length !== 1) throw new Error('The editor save did not return one transfer job.');
-      setJobId(jobs[0]!.id);
+      if (!mounted.current || retired.current) {
+        if (jobs.length === 1 && jobs[0]) {
+          editorRegistry?.bindExternalTransferJob(activeDoc.id, saveOpId, jobs[0]);
+        } else {
+          editorRegistry?.settleExternalSave(activeDoc.id, saveOpId, 'outcomeUnknown', {
+            jobId: null,
+            expectedDestinationDisplay: null,
+            terminalOutcomeUnknown: false,
+            reason: 'The editor unmounted before save execution status could be read.',
+          });
+        }
+        return;
+      }
+      const job = jobs[0];
+      if (jobs.length !== 1 || !job) {
+        const reason = 'The editor save did not return one transfer job.';
+        activeSaveOpIdRef.current = null;
+        editorRegistry?.settleExternalSave(activeDoc.id, saveOpId, 'outcomeUnknown', {
+          jobId: null,
+          expectedDestinationDisplay: null,
+          terminalOutcomeUnknown: false,
+          reason,
+        });
+        setRevisionStale(true);
+        setError(reason);
+        return;
+      }
+      expectedJobMetaRef.current = {
+        jobId: job.id,
+        destinationDisplay: job.destinationDisplay,
+        path: activeDoc.path,
+        owner: documentOwner(activeDoc),
+        saveOpId,
+      };
+      editorRegistry?.bindExternalTransferJob(activeDoc.id, saveOpId, job);
+      if (job.state === 'completed') {
+        submittedText.current = null;
+        activeSaveOpIdRef.current = null;
+        expectedJobMetaRef.current = null;
+        setBaseline(pending.text);
+        setRevisionStale(true);
+        return;
+      }
+      if (job.state === 'failed' || job.state === 'cancelled' || job.state === 'outcomeUnknown') {
+        activeSaveOpIdRef.current = null;
+        expectedJobMetaRef.current = null;
+        setRevisionStale(true);
+        setError(job.error?.message ?? `Editor save ended as ${job.state}. Reload before another save.`);
+        return;
+      }
+      setJobId(job.id);
     } catch (reason) {
+      const msg = applicationError(reason).message;
+      activeSaveOpIdRef.current = null;
+      expectedJobMetaRef.current = null;
+      editorRegistry?.settleExternalSave(activeDoc.id, saveOpId, 'outcomeUnknown', {
+        jobId: null,
+        expectedDestinationDisplay: null,
+        terminalOutcomeUnknown: false,
+        reason: msg,
+      });
       if (mounted.current && !retired.current) {
         setRevisionStale(true);
-        setError(applicationError(reason).message);
+        setError(msg);
       }
     } finally { if (mounted.current && !retired.current) setExecuting(false); }
   }
@@ -261,6 +401,17 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     if (isFrozenNow()) return;
     const current = scopeRef.current;
     if (!current.connected || !current.session || !visible || retired.current || !mounted.current) return;
+    const oldDocument = documentRef.current;
+    if (editorRegistry?.hasUnresolvedMutationFence(current.session, oldDocument.path)) {
+      setRevisionStale(true);
+      setError('Cannot reopen writable authority while a prior save outcome is unresolved on this file. Reconnect to clear write locks.');
+      return;
+    }
+    const opStart = editorRegistry?.beginExternalOperation(oldDocument.id, 'reloading');
+    if (opStart && !opStart.ok) {
+      setError(opStart.reason);
+      return;
+    }
     const requestGeneration = ++generation.current;
     const pending = approvalRef.current;
     approvalRef.current = null;
@@ -270,14 +421,23 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     setCancelNotice(false);
     setReloading(true);
     try {
-      const oldDocument = documentRef.current;
       if (pending && !discardedPlans.current.has(pending.plan.id)) {
         discardedPlans.current.add(pending.plan.id);
         await filesApi.discardPlan(pending.session, pending.plan.id).catch(() => undefined);
       }
-      if (!discardedDocuments.current.has(oldDocument.id)) {
+      let oldAlreadyDiscarded = discardedDocuments.current.has(oldDocument.id);
+      if (!oldAlreadyDiscarded) {
         discardedDocuments.current.add(oldDocument.id);
-        await filesApi.discardTextDocument(documentOwner(oldDocument), oldDocument.id).catch(() => undefined);
+        try {
+          await filesApi.discardTextDocument(documentOwner(oldDocument), oldDocument.id);
+          oldAlreadyDiscarded = true;
+        } catch (discardReason) {
+          editorRegistry?.abandonExternalAuthority(oldDocument);
+          if (mounted.current && !retired.current && generation.current === requestGeneration) {
+            setError(`Could not release previous editor authority: ${applicationError(discardReason).message}`);
+          }
+          return;
+        }
       }
       const afterDiscard = scopeRef.current;
       if (!mounted.current || retired.current || generation.current !== requestGeneration ||
@@ -287,8 +447,13 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
       const next = await filesApi.openText(afterDiscard.session, oldDocument.path);
       const latest = scopeRef.current;
       if (!mounted.current || retired.current || generation.current !== requestGeneration ||
-          !latest.connected || !latest.visible || !owns(latest.session, next)) {
+          !latest.connected || !latest.visible || !owns(latest.session, next) || isFrozenNow()) {
         discardDocumentOnce(next);
+        return;
+      }
+      if (editorRegistry && !editorRegistry.replaceExternalAuthority(oldDocument, next, { oldAlreadyDiscarded })) {
+        setRevisionStale(true);
+        setError('Could not bind refreshed editor authority in coordinator.');
         return;
       }
       documentRef.current = next;
@@ -299,8 +464,13 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
       setBaseline(next.text);
       setRevisionStale(false);
       setJobId(null);
-    } catch (reason) { if (mounted.current && !retired.current && generation.current === requestGeneration) setError(applicationError(reason).message); }
-    finally { if (mounted.current && !retired.current && generation.current === requestGeneration) setReloading(false); }
+      onDocumentChange?.(next);
+    } catch (reason) {
+      if (mounted.current && !retired.current && generation.current === requestGeneration) setError(applicationError(reason).message);
+    } finally {
+      editorRegistry?.endExternalOperation(documentRef.current.id, 'reloading');
+      if (mounted.current && !retired.current && generation.current === requestGeneration) setReloading(false);
+    }
   }
 
   function close() {
@@ -319,8 +489,8 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
         event.preventDefault(); void reviewSave();
       }
     }}>
-    <header><h2>{displayPath(document.path.split('/').at(-1) ?? document.path)}</h2><span>{dirty ? 'Unsaved changes' : 'No unsaved changes'}</span></header>
-    <p>Host: {host.displayName} · Path: <code>{displayPath(document.path)}</code></p>
+    <header><h2>{canonicalDisplayPath(document.path.split('/').at(-1) ?? document.path)}</h2><span>{dirty ? 'Unsaved changes' : 'No unsaved changes'}</span></header>
+    <p>Host: {host.displayName} · Path: <code>{canonicalDisplayPath(document.path)}</code></p>
     <p>UTF-8 · {document.newline === 'crLf' ? 'CRLF' : 'LF'} · {document.bom ? 'BOM' : 'No BOM'} · 1 MiB maximum</p>
     {stale && <Notice>Remote authority is stale or disconnected. Local text is retained; reload the remote file before saving.</Notice>}
     {jobId && <Notice>Saving staged text; wait for the transfer result.</Notice>}
@@ -334,6 +504,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
         textRef.current = nextValue;
         bufferGeneration.current += 1;
         onDirtyChange?.(nextValue !== baseline);
+        editorRegistry?.setExternalEditDirty(documentRef.current.id, nextValue !== baseline);
         setText(nextValue);
       }} /></label>
     <div className="modal-actions">
@@ -342,10 +513,10 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
       <Button disabled={closeFrozen || !!jobId || executing || reloading} onClick={close}>Close</Button>
     </div>
     {approval && authorityLive && <Modal title="Approve remote text save" onClose={() => { void cancelApproval(); }}>
-      <p>Host: {host.displayName}. Edit / replace content at <code>{displayPath(document.path)}</code>.</p>
+      <p>Host: {host.displayName}. Edit / replace content at <code>{canonicalDisplayPath(document.path)}</code>.</p>
       <p>Risk: {approval.plan.risk}. Original: {document.originalBytes} bytes. New: {approval.plan.items[0]?.sizeBytes} bytes.</p>
       <p>The one-time plan expires at {new Date(approval.plan.expiresAt).toLocaleTimeString()}.</p>
-      <div className="modal-actions"><Button onClick={() => void cancelApproval()}>Cancel</Button><Button onClick={() => void approve()}>Approve and save</Button></div>
+      <div className="modal-actions"><Button disabled={closeFrozen || executing || canceling} onClick={() => void cancelApproval()}>Cancel</Button><Button disabled={closeFrozen || executing || canceling || !authorityLive} onClick={() => void approve()}>Approve and save</Button></div>
     </Modal>}
     {confirm && <Modal title={confirm === 'close' ? 'Discard unsaved changes?' : 'Reload remote text?'} onClose={() => { confirmationRef.current = null; setConfirm(null); }}>
       <p>Unsaved local text will be lost.</p>

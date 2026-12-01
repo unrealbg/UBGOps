@@ -281,6 +281,8 @@ beforeEach(() => {
   vi.mocked(windowCloseApi.setGuard).mockResolvedValue({
     rendererGeneration: 1,
     protectedWorkRevision: 1,
+    activeRequestId: null,
+    closeCommitted: false,
   });
   vi.mocked(windowCloseApi.resolve).mockImplementation(
     async (_requestId, rendererGeneration, resolution, expectedProtectedWorkRevision) => ({
@@ -289,6 +291,8 @@ beforeEach(() => {
       protectedWorkRevision: expectedProtectedWorkRevision,
       protectedWork: false,
       unbypassableActive: false,
+      activeRequestId: null,
+      closeCommitted: resolution !== 'cancel',
     }),
   );
 });

@@ -235,6 +235,8 @@ pub enum WindowCloseResolutionStatus {
 pub struct WindowCloseGuardAck {
     pub renderer_generation: u64,
     pub protected_work_revision: u64,
+    pub active_request_id: Option<u64>,
+    pub close_committed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +247,8 @@ pub struct WindowCloseResolutionResult {
     pub protected_work_revision: u64,
     pub protected_work: bool,
     pub unbypassable_active: bool,
+    pub active_request_id: Option<u64>,
+    pub close_committed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -308,6 +312,40 @@ struct WindowCloseGuardState {
     phase: CloseGuardPhase,
 }
 
+impl WindowCloseGuardState {
+    fn active_request_id(&self) -> Option<u64> {
+        match self.phase {
+            CloseGuardPhase::ChallengePending {
+                request_id,
+                renderer_generation,
+                ..
+            } if self.renderer_ready && renderer_generation == self.renderer_generation => {
+                Some(request_id)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_close_committed(&self) -> bool {
+        matches!(
+            self.phase,
+            CloseGuardPhase::Approved { .. }
+                | CloseGuardPhase::CloseCommitted { .. }
+                | CloseGuardPhase::ExitRunning { .. }
+                | CloseGuardPhase::ExitComplete
+        )
+    }
+
+    fn ack(&self) -> WindowCloseGuardAck {
+        WindowCloseGuardAck {
+            renderer_generation: self.renderer_generation,
+            protected_work_revision: self.protected_work_revision,
+            active_request_id: self.active_request_id(),
+            close_committed: self.is_close_committed(),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct WindowCloseGuard {
     state: Arc<Mutex<WindowCloseGuardState>>,
@@ -344,10 +382,7 @@ impl WindowCloseGuard {
         ) {
             // Once close is committed or exit has started, late frontend state must never
             // re-arm close protection into a windowless zombie state (DEF-02).
-            return Ok(WindowCloseGuardAck {
-                renderer_generation: state.renderer_generation,
-                protected_work_revision: state.protected_work_revision,
-            });
+            return Ok(state.ack());
         }
         if state.renderer_session_id.as_deref() != Some(&renderer_session_id) {
             state.renderer_generation = state
@@ -365,16 +400,10 @@ impl WindowCloseGuard {
                 .filter(|&rev| rev <= MAX_JS_SAFE_INTEGER)
                 .ok_or_else(closing_error)?;
             state.phase = CloseGuardPhase::Idle;
-            return Ok(WindowCloseGuardAck {
-                renderer_generation: state.renderer_generation,
-                protected_work_revision: state.protected_work_revision,
-            });
+            return Ok(state.ack());
         }
         if state.last_state_seq.is_some_and(|prev| state_seq <= prev) {
-            return Ok(WindowCloseGuardAck {
-                renderer_generation: state.renderer_generation,
-                protected_work_revision: state.protected_work_revision,
-            });
+            return Ok(state.ack());
         }
         state.last_state_seq = Some(state_seq);
         state.renderer_ready = ready;
@@ -404,10 +433,7 @@ impl WindowCloseGuard {
                 state.phase = CloseGuardPhase::Idle;
             }
         }
-        Ok(WindowCloseGuardAck {
-            renderer_generation: state.renderer_generation,
-            protected_work_revision: state.protected_work_revision,
-        })
+        Ok(state.ack())
     }
 
     pub fn on_window_close_requested(&self, window_label: &str) -> CloseGateDecision {
@@ -458,20 +484,31 @@ impl WindowCloseGuard {
         }
     }
 
-    fn issue_new_challenge(state: &mut WindowCloseGuardState, now: Instant) -> CloseGateDecision {
+    fn rotate_pending_challenge(state: &mut WindowCloseGuardState, now: Instant) -> Option<u64> {
+        if !state.renderer_ready {
+            state.phase = CloseGuardPhase::Idle;
+            return None;
+        }
         let Some(next_id) = state
             .next_request_id
             .checked_add(1)
             .filter(|&id| id <= MAX_JS_SAFE_INTEGER)
         else {
             state.phase = CloseGuardPhase::Idle;
-            return CloseGateDecision::PreventFailClosed;
+            return None;
         };
         state.next_request_id = next_id;
         state.phase = CloseGuardPhase::ChallengePending {
             request_id: next_id,
             renderer_generation: state.renderer_generation,
             created_at: now,
+        };
+        Some(next_id)
+    }
+
+    fn issue_new_challenge(state: &mut WindowCloseGuardState, now: Instant) -> CloseGateDecision {
+        let Some(next_id) = Self::rotate_pending_challenge(state, now) else {
+            return CloseGateDecision::PreventFailClosed;
         };
         CloseGateDecision::PreventAndEmitChallenge(WindowCloseChallenge {
             request_id: next_id,
@@ -502,6 +539,25 @@ impl WindowCloseGuard {
         resolution: WindowCloseResolutionKind,
         expected_protected_work_revision: u64,
     ) -> Result<WindowCloseResolutionResult, AppError> {
+        self.resolve_close_request_at(
+            window_label,
+            request_id,
+            renderer_generation,
+            resolution,
+            expected_protected_work_revision,
+            Instant::now(),
+        )
+    }
+
+    pub fn resolve_close_request_at(
+        &self,
+        window_label: &str,
+        request_id: u64,
+        renderer_generation: u64,
+        resolution: WindowCloseResolutionKind,
+        expected_protected_work_revision: u64,
+        now: Instant,
+    ) -> Result<WindowCloseResolutionResult, AppError> {
         if window_label != MAIN_WINDOW_LABEL {
             return Err(AppError::new(
                 ErrorCode::Policy,
@@ -527,17 +583,23 @@ impl WindowCloseGuard {
                 protected_work_revision: state.protected_work_revision,
                 protected_work: state.protected_work,
                 unbypassable_active: state.unbypassable_active,
+                active_request_id: state.active_request_id(),
+                close_committed: state.is_close_committed(),
             });
         }
-        state.phase = CloseGuardPhase::Idle;
         let status = match resolution {
-            WindowCloseResolutionKind::Cancel => WindowCloseResolutionStatus::Cancelled,
+            WindowCloseResolutionKind::Cancel => {
+                state.phase = CloseGuardPhase::Idle;
+                WindowCloseResolutionStatus::Cancelled
+            }
             WindowCloseResolutionKind::CleanAck => {
                 if state.unbypassable_active {
+                    Self::rotate_pending_challenge(&mut state, now);
                     WindowCloseResolutionStatus::RejectedBlocked
                 } else if state.protected_work
                     || state.protected_work_revision != expected_protected_work_revision
                 {
+                    Self::rotate_pending_challenge(&mut state, now);
                     WindowCloseResolutionStatus::RejectedProtectedWork
                 } else {
                     state.phase = CloseGuardPhase::Approved {
@@ -551,8 +613,10 @@ impl WindowCloseGuard {
             }
             WindowCloseResolutionKind::ConfirmedDiscard => {
                 if state.unbypassable_active {
+                    Self::rotate_pending_challenge(&mut state, now);
                     WindowCloseResolutionStatus::RejectedBlocked
                 } else if state.protected_work_revision != expected_protected_work_revision {
+                    Self::rotate_pending_challenge(&mut state, now);
                     WindowCloseResolutionStatus::RejectedProtectedWork
                 } else {
                     state.phase = CloseGuardPhase::Approved {
@@ -571,6 +635,8 @@ impl WindowCloseGuard {
             protected_work_revision: state.protected_work_revision,
             protected_work: state.protected_work,
             unbypassable_active: state.unbypassable_active,
+            active_request_id: state.active_request_id(),
+            close_committed: state.is_close_committed(),
         })
     }
 
@@ -579,22 +645,24 @@ impl WindowCloseGuard {
         window_label: &str,
         request_id: u64,
         renderer_generation: u64,
-    ) {
+    ) -> (Option<u64>, bool) {
         if window_label != MAIN_WINDOW_LABEL {
-            return;
+            return (None, false);
         }
-        if let Ok(mut state) = self.state.lock()
-            && matches!(
-                state.phase,
-                CloseGuardPhase::Approved {
-                    request_id: approved_id,
-                    renderer_generation: approved_gen,
-                    ..
-                } if approved_id == request_id && approved_gen == renderer_generation
-            )
-        {
-            state.phase = CloseGuardPhase::Idle;
+        let Ok(mut state) = self.state.lock() else {
+            return (None, false);
+        };
+        if matches!(
+            state.phase,
+            CloseGuardPhase::Approved {
+                request_id: approved_id,
+                renderer_generation: approved_gen,
+                ..
+            } if approved_id == request_id && approved_gen == renderer_generation
+        ) {
+            Self::rotate_pending_challenge(&mut state, Instant::now());
         }
+        (state.active_request_id(), state.is_close_committed())
     }
 
     pub fn on_app_exit_requested(&self, main_window_open: bool) -> AppExitDecision {
@@ -1398,21 +1466,43 @@ mod tests {
             WindowCloseResolutionStatus::RejectedProtectedWork
         );
         assert!(rejected.protected_work);
+        assert!(!rejected.close_committed);
+        let rotated_id = rejected
+            .active_request_id
+            .expect("rejected close must rotate directly into an active request id");
+        assert!(rotated_id > challenge.request_id);
 
-        // Next close request must still re-challenge (never approved)
-        let challenge2 = match guard.on_window_close_requested("main") {
-            CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
-            other => panic!("expected fresh challenge, got {other:?}"),
-        };
-        // Unbypassable save/transfer active -> even ConfirmedDiscard must be rejected
+        // Replaying the consumed challenge id must return RejectedStale with the live rotated id
+        let replay = guard
+            .resolve_close_request(
+                "main",
+                challenge.request_id,
+                challenge.renderer_generation,
+                WindowCloseResolutionKind::ConfirmedDiscard,
+                dirty.protected_work_revision,
+            )
+            .unwrap();
+        assert_eq!(replay.status, WindowCloseResolutionStatus::RejectedStale);
+        assert_eq!(replay.active_request_id, Some(rotated_id));
+        assert!(!replay.close_committed);
+
+        // Immediate duplicate WM_CLOSE deduplicates to the rotated challenge id (never approved)
+        assert_eq!(
+            guard.on_window_close_requested("main"),
+            CloseGateDecision::PreventDuplicate {
+                request_id: rotated_id
+            }
+        );
+
+        // Unbypassable save/transfer active -> ConfirmedDiscard is rejected AND rotates cleanly again
         let blocked = guard
             .update_guard_state("main", "sess-1".into(), 3, true, true, true)
             .unwrap();
         let blocked_res = guard
             .resolve_close_request(
                 "main",
-                challenge2.request_id,
-                challenge2.renderer_generation,
+                rotated_id,
+                challenge.renderer_generation,
                 WindowCloseResolutionKind::ConfirmedDiscard,
                 blocked.protected_work_revision,
             )
@@ -1421,6 +1511,42 @@ mod tests {
             blocked_res.status,
             WindowCloseResolutionStatus::RejectedBlocked
         );
+        assert!(!blocked_res.close_committed);
+        let rotated_id2 = blocked_res
+            .active_request_id
+            .expect("blocked close must also rotate into a live request id");
+        assert!(rotated_id2 > rotated_id);
+
+        // Multiple consecutive blocked retries keep rotating without resetting to Idle
+        let blocked_retry = guard
+            .resolve_close_request(
+                "main",
+                rotated_id2,
+                challenge.renderer_generation,
+                WindowCloseResolutionKind::ConfirmedDiscard,
+                blocked.protected_work_revision,
+            )
+            .unwrap();
+        assert_eq!(
+            blocked_retry.status,
+            WindowCloseResolutionStatus::RejectedBlocked
+        );
+        let rotated_id3 = blocked_retry.active_request_id.unwrap();
+        assert!(rotated_id3 > rotated_id2);
+
+        // Cancel using the latest live rotated id succeeds cleanly
+        let cancelled = guard
+            .resolve_close_request(
+                "main",
+                rotated_id3,
+                challenge.renderer_generation,
+                WindowCloseResolutionKind::Cancel,
+                blocked.protected_work_revision,
+            )
+            .unwrap();
+        assert_eq!(cancelled.status, WindowCloseResolutionStatus::Cancelled);
+        assert_eq!(cancelled.active_request_id, None);
+        assert!(!cancelled.close_committed);
     }
 
     #[test]
@@ -1429,36 +1555,61 @@ mod tests {
         let ack = guard
             .update_guard_state("main", "sess-1".into(), 1, false, false, true)
             .unwrap();
+        assert_eq!(ack.active_request_id, None);
+        assert!(!ack.close_committed);
         let ch1 = match guard.on_window_close_requested("main") {
             CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
             other => panic!("expected challenge, got {other:?}"),
         };
-        assert_eq!(
-            guard
-                .resolve_close_request(
-                    "main",
-                    ch1.request_id,
-                    ch1.renderer_generation,
-                    WindowCloseResolutionKind::CleanAck,
-                    ack.protected_work_revision,
-                )
-                .unwrap()
-                .status,
-            WindowCloseResolutionStatus::Approved
-        );
+        let ack_pending = guard
+            .update_guard_state("main", "sess-1".into(), 2, false, false, true)
+            .unwrap();
+        assert_eq!(ack_pending.active_request_id, Some(ch1.request_id));
+        assert!(!ack_pending.close_committed);
 
-        // Simulated failed window.close() rolls back Approved -> Idle so app is not stuck
-        guard.rollback_failed_window_close("main", ch1.request_id, ch1.renderer_generation);
-        let ch2 = match guard.on_window_close_requested("main") {
-            CloseGateDecision::PreventAndEmitChallenge(ch) => ch,
-            other => panic!("rollback should allow re-challenge, got {other:?}"),
-        };
+        let approved1 = guard
+            .resolve_close_request(
+                "main",
+                ch1.request_id,
+                ch1.renderer_generation,
+                WindowCloseResolutionKind::CleanAck,
+                ack.protected_work_revision,
+            )
+            .unwrap();
+        assert_eq!(approved1.status, WindowCloseResolutionStatus::Approved);
+        assert!(approved1.close_committed);
+        assert_eq!(approved1.active_request_id, None);
+
+        // Simulated failed window.close() rotates Approved -> live ChallengePending so user can retry immediately or cancel
+        let (retry_id1, committed1) =
+            guard.rollback_failed_window_close("main", ch1.request_id, ch1.renderer_generation);
+        let retry_id1 = retry_id1.expect("rollback must issue live retry request id");
+        assert!(!committed1);
+        assert!(retry_id1 > ch1.request_id);
+
+        // Second failed retry also approves cleanly and rotates again on rollback
+        let approved2 = guard
+            .resolve_close_request(
+                "main",
+                retry_id1,
+                ch1.renderer_generation,
+                WindowCloseResolutionKind::CleanAck,
+                ack.protected_work_revision,
+            )
+            .unwrap();
+        assert_eq!(approved2.status, WindowCloseResolutionStatus::Approved);
+        let (retry_id2, committed2) =
+            guard.rollback_failed_window_close("main", retry_id1, ch1.renderer_generation);
+        let retry_id2 = retry_id2.expect("second rollback must also issue live retry request id");
+        assert!(!committed2);
+        assert!(retry_id2 > retry_id1);
+
         assert_eq!(
             guard
                 .resolve_close_request(
                     "main",
-                    ch2.request_id,
-                    ch2.renderer_generation,
+                    retry_id2,
+                    ch1.renderer_generation,
                     WindowCloseResolutionKind::CleanAck,
                     ack.protected_work_revision,
                 )
@@ -1471,10 +1622,17 @@ mod tests {
             guard.on_window_close_requested("main"),
             CloseGateDecision::AllowApprovedClose
         );
+        // Late rollback attempt after CloseCommitted must remain a no-op and report committed=true
+        assert_eq!(
+            guard.rollback_failed_window_close("main", retry_id2, ch1.renderer_generation),
+            (None, true)
+        );
         // Late dirty update after CloseCommitted must NOT revert exit eligibility
-        guard
+        let late_ack = guard
             .update_guard_state("main", "sess-1".into(), 99, true, true, true)
             .unwrap();
+        assert!(late_ack.close_committed);
+        assert_eq!(late_ack.active_request_id, None);
         assert_eq!(
             guard.on_app_exit_requested(false),
             AppExitDecision::ProceedToExitCoordinator

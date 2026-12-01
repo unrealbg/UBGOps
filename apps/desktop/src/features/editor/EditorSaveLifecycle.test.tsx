@@ -132,6 +132,7 @@ function makeJob(
   state: TransferJob['state'],
   session: SftpSessionInfo,
   error: TransferJob['error'] = null,
+  destinationDisplay = '/etc/app.conf',
 ): TransferJob {
   return {
     id,
@@ -140,7 +141,7 @@ function makeJob(
     sftpSessionId: session.id,
     direction: 'upload',
     sourceDisplay: 'Edited text',
-    destinationDisplay: '/etc/app.conf',
+    destinationDisplay,
     state,
     confirmedBytes: '12',
     totalBytes: '12',
@@ -455,11 +456,15 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
 
   it('6. handles conflicts, safe pre-dispatch rejections, async transfer failures & strict outcomeUnknown settlement', async () => {
     const session = makeSession();
+    const session2: SftpSessionInfo = {
+      ...makeSession('host-1', 'hs-2', 'sftp-2'),
+      observationRevision: 2,
+    };
     vi.mocked(filesApi.openText)
       .mockResolvedValueOnce(makeRemoteTextDoc('ed-1', '/etc/app.conf', 'a\n', session))
       .mockResolvedValueOnce(makeRemoteTextDoc('ed-2', '/etc/app.conf', 'remote-b\n', session))
       .mockResolvedValueOnce(makeRemoteTextDoc('ed-3', '/etc/app.conf', 'remote-c\n', session))
-      .mockResolvedValueOnce(makeRemoteTextDoc('ed-4', '/etc/app.conf', 'remote-d\n', session));
+      .mockResolvedValueOnce(makeRemoteTextDoc('ed-4', '/etc/app.conf', 'remote-d\n', session2));
 
     const { result } = renderHook(() => useReadOnlyEditor(), { wrapper });
     await act(async () => {
@@ -552,21 +557,25 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
     });
 
     // Raw IPC error / connection loss during execute -> STRICT outcomeUnknown!
+    // Reconnecting to a new SFTP session retires the prior session's terminal outcomeUnknown fence.
+    act(() => {
+      result.current.syncHostConnection('host-1', true, session2.hostSessionId, session2.id, 2);
+    });
     await act(async () => {
-      await result.current.reloadDocument(tabId, session, { allowDirtyDiscard: true });
+      await result.current.reloadDocument(tabId, session2, { allowDirtyDiscard: true });
     });
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
-      makePlan('plan-ipc', '/etc/app.conf', session),
+      makePlan('plan-ipc', '/etc/app.conf', session2),
     );
     vi.mocked(filesApi.execute).mockRejectedValueOnce(new Error('IPC channel closed'));
     await act(async () => {
       result.current.updateEditableBuffer(tabId, 'ambiguous-edit\n');
     });
     await act(async () => {
-      await result.current.prepareSave(tabId, session);
+      await result.current.prepareSave(tabId, session2);
     });
     await act(async () => {
-      await result.current.executeSave(tabId, session);
+      await result.current.executeSave(tabId, session2);
     });
     expect(result.current.documents[0]).toMatchObject({
       editState: 'outcomeUnknown',
@@ -1117,7 +1126,9 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
       makePlan('plan-10b', '/etc/ro-10.conf', session),
     );
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-10', 'transferring', session)]);
+    vi.mocked(filesApi.execute).mockResolvedValueOnce([
+      makeJob('job-10', 'transferring', session, null, '/etc/ro-10.conf'),
+    ]);
     await act(async () => {
       await result.current.prepareSave('ro-10', session);
       await result.current.executeSave('ro-10', session);
@@ -1131,11 +1142,17 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
     // conflictDetected
     await act(async () => {
       result.current.syncTransfers([
-        makeJob('job-10', 'failed', session, {
-          code: 'conflict',
-          message: 'Remote file changed since open.',
-          hostKey: null,
-        }),
+        makeJob(
+          'job-10',
+          'failed',
+          session,
+          {
+            code: 'conflict',
+            message: 'Remote file changed since open.',
+            hostKey: null,
+          },
+          '/etc/ro-10.conf',
+        ),
       ]);
     });
     expect(result.current.documents[0]?.editState).toBe('conflictDetected');
@@ -1214,11 +1231,11 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
     let resolveStalePoll!: (jobs: TransferJob[]) => void;
     vi.mocked(filesApi.transfers)
       .mockImplementationOnce(() => new Promise((r) => { resolveStalePoll = r; }))
-      .mockResolvedValueOnce([makeJob('job-11a', 'completed', session)])
+      .mockResolvedValueOnce([makeJob('job-11a', 'completed', session, null, '/etc/m.conf')])
       .mockRejectedValue(new Error('Poll failure'));
 
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(makePlan('plan-11a', '/etc/m.conf', session));
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-11a', 'transferring', session)]);
+    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-11a', 'transferring', session, null, '/etc/m.conf')]);
     await act(async () => {
       await result.current.prepareSave(tabId, session);
       await result.current.executeSave(tabId, session);
@@ -1235,7 +1252,7 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
     });
 
     // Stale non-terminal poll resolves after completion AND >5 poll errors fire while refresh awaits
-    resolveStalePoll([makeJob('job-11a', 'transferring', session)]);
+    resolveStalePoll([makeJob('job-11a', 'transferring', session, null, '/etc/m.conf')]);
     for (let i = 0; i < 6; i += 1) {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(400);
@@ -1281,7 +1298,7 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
 
     // Scenario B: Superseded slow refresh after host disconnect must keep lastSaveOutcome: 'confirmed'
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(makePlan('plan-11b', '/etc/m.conf', session));
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-11b', 'completed', session)]);
+    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-11b', 'completed', session, null, '/etc/m.conf')]);
     let resolveSuperseded!: (doc: RemoteTextDocument) => void;
     vi.mocked(filesApi.openText).mockImplementationOnce(
       () => new Promise((r) => { resolveSuperseded = r; }),
@@ -1370,7 +1387,7 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
         await result.current.prepareSave(tabId, session);
       });
       vi.mocked(filesApi.execute).mockResolvedValueOnce([
-        makeJob(`j1-${kind}`, 'completed', session),
+        makeJob(`j1-${kind}`, 'completed', session, null, `/etc/${kind}.conf`),
       ]);
       await act(async () => {
         await result.current.executeSave(tabId, session);
@@ -1392,7 +1409,7 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
 
       if (kind === 'completed') {
         vi.mocked(filesApi.execute).mockResolvedValueOnce([
-          makeJob(`j2-${kind}`, 'completed', session),
+          makeJob(`j2-${kind}`, 'completed', session, null, `/etc/${kind}.conf`),
         ]);
         await act(async () => {
           await result.current.executeSave(tabId, session);
@@ -1449,27 +1466,31 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
         });
       } else {
         vi.mocked(filesApi.execute).mockResolvedValueOnce([
-          makeJob(`j2-${kind}`, 'transferring', session),
+          makeJob(`j2-${kind}`, 'transferring', session, null, `/etc/${kind}.conf`),
         ]);
         await act(async () => {
           await result.current.executeSave(tabId, session);
         });
         // Delayed Save #1 terminal event during Save #2 MUST be ignored!
         await act(async () => {
-          result.current.syncTransfers([makeJob(`j1-${kind}`, 'completed', session)]);
+          result.current.syncTransfers([
+            makeJob(`j1-${kind}`, 'completed', session, null, `/etc/${kind}.conf`),
+          ]);
         });
         expect(result.current.documents[0]?.editState).toBe('saving');
 
         if (kind === 'failed' || kind === 'cancelled' || kind === 'outcomeUnknown') {
           vi.mocked(filesApi.transfers).mockResolvedValueOnce([
-            makeJob(`j2-${kind}`, kind, session),
+            makeJob(`j2-${kind}`, kind, session, null, `/etc/${kind}.conf`),
           ]);
           await act(async () => {
             await vi.advanceTimersByTimeAsync(400);
           });
           // Duplicate terminal observation stays idempotent
           await act(async () => {
-            result.current.syncTransfers([makeJob(`j2-${kind}`, 'completed', session)]);
+            result.current.syncTransfers([
+              makeJob(`j2-${kind}`, 'completed', session, null, `/etc/${kind}.conf`),
+            ]);
           });
           const expectedState = kind === 'outcomeUnknown' ? 'outcomeUnknown' : 'saveFailed';
           const expectedOutcome = kind === 'outcomeUnknown' ? 'outcomeUnknown' : 'failed';
@@ -1532,7 +1553,7 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
           makePlan(`p3-${kind}`, `/etc/${kind}.conf`, session),
         );
         vi.mocked(filesApi.execute).mockResolvedValueOnce([
-          makeJob(`j3-${kind}`, 'completed', session),
+          makeJob(`j3-${kind}`, 'completed', session, null, `/etc/${kind}.conf`),
         ]);
         vi.mocked(filesApi.openText).mockResolvedValueOnce(
           makeRemoteTextDoc('ed-4', `/etc/${kind}.conf`, 'T3\n', session),

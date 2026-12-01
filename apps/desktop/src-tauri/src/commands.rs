@@ -914,9 +914,12 @@ pub async fn resolve_window_close(
         && let Err(error) = window.close()
     {
         tracing::error!(?error, "Native main window close request failed");
-        guard.rollback_failed_window_close(window.label(), request_id, renderer_generation);
+        let (active_request_id, close_committed) =
+            guard.rollback_failed_window_close(window.label(), request_id, renderer_generation);
         return Ok(crate::lifecycle::WindowCloseResolutionResult {
             status: crate::lifecycle::WindowCloseResolutionStatus::CloseFailed,
+            active_request_id,
+            close_committed,
             ..result
         });
     }

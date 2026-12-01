@@ -29,13 +29,14 @@ impl Application {
                                 sessions.remove(&id);
                                 data.view.sftp_channel =
                                     SftpChannelObservation::retired(Some(sftp_id));
-                                data.view.observation_revision = self.next_observation_revision();
+                                data.view.observation_revision =
+                                    self.next_observation_revision()?;
                             } else {
                                 let desired = SftpChannelObservation::active(sftp_id);
                                 if data.view.sftp_channel != desired {
                                     data.view.sftp_channel = desired;
                                     data.view.observation_revision =
-                                        self.next_observation_revision();
+                                        self.next_observation_revision()?;
                                 }
                             }
                         }
@@ -44,14 +45,15 @@ impl Application {
                                 data.view.sftp_channel = SftpChannelObservation::retired(
                                     data.view.sftp_channel.sftp_session_id,
                                 );
-                                data.view.observation_revision = self.next_observation_revision();
+                                data.view.observation_revision =
+                                    self.next_observation_revision()?;
                             }
                         }
                     }
                 }
                 drop(sessions);
                 if data.view.observation_revision == 0 {
-                    data.view.observation_revision = self.next_observation_revision();
+                    data.view.observation_revision = self.next_observation_revision()?;
                 }
                 return Ok(data.view.clone());
             }
@@ -76,7 +78,7 @@ impl Application {
             data.view.discovery = None;
             data.view.capabilities.clear();
             data.view.sftp_channel = SftpChannelObservation::absent();
-            data.view.observation_revision = self.next_observation_revision();
+            data.view.observation_revision = self.next_observation_revision()?;
             connection_id
         } else {
             None
@@ -127,7 +129,7 @@ impl Application {
             ConnectionState::Connecting | ConnectionState::Connected
         ) {
             data.view.state = state.transition(ConnectionState::Disconnecting)?;
-            data.view.observation_revision = self.next_observation_revision();
+            data.view.observation_revision = self.next_observation_revision()?;
         }
         drop(data);
         if let Some(connection_id) = connection_id {
@@ -160,7 +162,7 @@ impl Application {
         let transport = data.transport.take();
         data.connection_id = None;
         data.view = HostSession::disconnected(id);
-        data.view.observation_revision = self.next_observation_revision();
+        data.view.observation_revision = self.next_observation_revision()?;
         drop(data);
         if let Some(transport) = transport {
             transport.disconnect().await?;

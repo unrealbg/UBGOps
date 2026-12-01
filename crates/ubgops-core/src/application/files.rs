@@ -42,7 +42,7 @@ impl Application {
                 let desired = SftpChannelObservation::active(info.id);
                 if data.view.sftp_channel != desired || data.view.observation_revision == 0 {
                     data.view.sftp_channel = desired;
-                    data.view.observation_revision = self.next_observation_revision();
+                    data.view.observation_revision = self.next_observation_revision()?;
                 }
                 info.observation_revision = data.view.observation_revision;
                 return Ok(info);
@@ -65,7 +65,7 @@ impl Application {
                 .as_ref()
                 .map(|prev| self.read_only_ops.cancel_sftp_channel(prev.info().id))
                 .unwrap_or_default();
-            let rev = self.next_observation_revision();
+            let rev = self.next_observation_revision()?;
             data.view.observation_revision = rev;
             data.view.sftp_channel = SftpChannelObservation::active(client.info().id);
             (old, receivers, rev)
@@ -249,7 +249,7 @@ impl Application {
                 }
                 if data.connection_id == Some(host_session_id) {
                     data.view.sftp_channel = SftpChannelObservation::retired(Some(sftp_session_id));
-                    data.view.observation_revision = self.next_observation_revision();
+                    data.view.observation_revision = self.next_observation_revision()?;
                 }
                 return Err(AppError::new(
                     ErrorCode::SftpUnavailable,
@@ -652,14 +652,14 @@ impl Application {
                     && data.view.state == ConnectionState::Connected
                 {
                     data.view.sftp_channel = SftpChannelObservation::retired(Some(sftp_id));
-                    data.view.observation_revision = self.next_observation_revision();
+                    data.view.observation_revision = self.next_observation_revision()?;
                 }
             } else if data.connection_id == Some(host_session_id)
                 && data.view.sftp_channel.state == SftpChannelState::Active
             {
                 data.view.sftp_channel =
                     SftpChannelObservation::retired(data.view.sftp_channel.sftp_session_id);
-                data.view.observation_revision = self.next_observation_revision();
+                data.view.observation_revision = self.next_observation_revision()?;
             }
             removed
         };
@@ -742,7 +742,7 @@ impl Application {
             }
             if data.connection_id == Some(host_session_id) {
                 data.view.sftp_channel = SftpChannelObservation::retired(Some(sftp_session_id));
-                data.view.observation_revision = self.next_observation_revision();
+                data.view.observation_revision = self.next_observation_revision()?;
             }
             return Err(AppError::new(
                 ErrorCode::SftpUnavailable,

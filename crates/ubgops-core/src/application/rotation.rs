@@ -185,7 +185,7 @@ impl Application {
             data.transport = None;
             data.connection_id = None;
             data.view = HostSession::disconnected(id);
-            data.view.observation_revision = self.next_observation_revision();
+            data.view.observation_revision = self.next_observation_revision()?;
             Ok(())
         }
         .await;

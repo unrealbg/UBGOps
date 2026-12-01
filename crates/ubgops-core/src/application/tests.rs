@@ -5231,3 +5231,23 @@ async fn def03_host_session_reports_monotonic_observation_revision_and_sftp_reti
     );
     assert!(after_disconnect.observation_revision > after_reopen.observation_revision);
 }
+
+#[tokio::test]
+async fn observation_revision_enforces_js_safe_integer_ceiling_and_fails_closed() {
+    let (_profile, app, host, _connection, client) = setup_editor_lifecycle().await;
+    app.observation_revision.store(
+        Application::MAX_JS_SAFE_OBSERVATION_REVISION,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    assert_eq!(
+        app.next_observation_revision().unwrap(),
+        Application::MAX_JS_SAFE_OBSERVATION_REVISION
+    );
+    let err = app.next_observation_revision().unwrap_err();
+    assert_eq!(err.code, ErrorCode::Policy);
+
+    // Exhausted counter must also fail closed on get_session transition without wrapping
+    client.retire_channel().await;
+    let session_err = app.get_session(host).await.unwrap_err();
+    assert_eq!(session_err.code, ErrorCode::Policy);
+}

@@ -9,6 +9,7 @@ import { Icon } from '../../components/Icon';
 import { buildRemoteBreadcrumbs, parentRemotePath } from './remotePath';
 import { RemoteTextEditor } from './RemoteTextEditor';
 import { ReadOnlyEditorPanel } from '../editor/ReadOnlyEditorPanel';
+import { isValidObservationRevision } from '../editor/editorLifecycle';
 import {
   ReadOnlyEditorProvider,
   useOptionalReadOnlyEditor,
@@ -286,11 +287,20 @@ function FilesWorkspaceInner({
 
   const backendData = connection.data;
   useEffect(() => {
-    if (!backendData || connection.isError || backendData.hostId !== host.id) return;
+    if (
+      !backendData ||
+      connection.isError ||
+      backendData.hostId !== host.id ||
+      !isValidObservationRevision(backendData.observationRevision)
+    ) {
+      return;
+    }
     const channelRetiredByBackend =
       sftp !== null &&
       backendData.observationRevision > sftp.observationRevision &&
       (!connected ||
+        backendData.hostSessionId !== sftp.hostSessionId ||
+        backendData.sftpChannel.state === 'absent' ||
         backendData.sftpChannel.state === 'retired' ||
         (backendData.sftpChannel.state === 'active' &&
           backendData.sftpChannel.sftpSessionId !== sftp.id));
@@ -299,6 +309,15 @@ function FilesWorkspaceInner({
       approvalGeneration.current += 1;
       activeSession.current = null;
       approvalRef.current = null;
+      registry.syncHostConnection({
+        hostId: host.id,
+        connected,
+        hostSessionId,
+        sftpSessionId: backendData.sftpChannel.sftpSessionId,
+        sftpChannelState: backendData.sftpChannel.state,
+        observationRevision: backendData.observationRevision,
+        authoritative: true,
+      });
       let active = true;
       void Promise.resolve().then(() => {
         if (!active) return;
@@ -796,7 +815,7 @@ function FilesWorkspaceInner({
       )}
       </div>
       )}
-      {editor ? <RemoteTextEditor initial={editor} host={host} session={sftp} connected={connected} visible={visible} transfers={transfers} onDirtyChange={handleExternalDirtyChange} onClose={() => { setEditor(null); onTextEditorOpenChange?.(false); }} /> : showReadOnlyViewer ? (
+      {editor ? <RemoteTextEditor initial={editor} host={host} session={sftp} connected={connected} visible={visible} transfers={transfers} onDirtyChange={handleExternalDirtyChange} onDocumentChange={(nextDocument) => setEditor(nextDocument)} onClose={() => { setEditor(null); onTextEditorOpenChange?.(false); }} /> : showReadOnlyViewer ? (
         <ReadOnlyEditorPanel
           hostDisplayName={host.displayName}
           tabs={hostTabs}

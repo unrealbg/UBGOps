@@ -1,9 +1,40 @@
-import type { SftpSessionInfo, TextNewline } from '@ubgops/protocol';
+import type { SftpSessionInfo, TextNewline, TransferJob } from '@ubgops/protocol';
 
+export const MAX_JS_SAFE_INTEGER = 9_007_199_254_740_991;
 export const MAX_SETTLED_JOB_HISTORY = 256;
 export const MAX_UNRESOLVED_AUTHORITY_FENCES = 64;
 export const MAX_TRACKED_RETIRED_HOSTS = 64;
 export const MAX_RETIRED_SESSION_KEYS = 256;
+
+export function isValidObservationRevision(revision: number): boolean {
+  return Number.isSafeInteger(revision) && revision >= 0;
+}
+
+export function canonicalDisplayPath(path: string): string {
+  return [...path]
+    .map((character) => {
+      const code = character.codePointAt(0)!;
+      return code < 32 ||
+        code === 127 ||
+        code === 0x061c ||
+        code === 0x200e ||
+        code === 0x200f ||
+        (code >= 0x202a && code <= 0x202e) ||
+        (code >= 0x2066 && code <= 0x2069)
+        ? `\\u{${code.toString(16).toUpperCase().padStart(4, '0')}}`
+        : character;
+    })
+    .join('');
+}
+
+export type ExternalOperationPhase =
+  | 'idle'
+  | 'planning'
+  | 'awaitingApproval'
+  | 'cancellingPlan'
+  | 'executing'
+  | 'transferring'
+  | 'reloading';
 
 export type SessionOwnerTuple = Pick<SftpSessionInfo, 'hostId' | 'hostSessionId' | 'id'>;
 
@@ -38,11 +69,31 @@ export interface SaveAttemptRecord {
   readonly snapshotText: string;
   readonly snapshotGeneration: number;
   jobId: string | null;
+  expectedDestinationDisplay: string | null;
   phase: SaveAttemptPhase;
   outcome: SaveAttemptOutcome;
   consecutivePollErrors: number;
   missingJobPolls: number;
   lastPollSeq: number;
+}
+
+export interface ExternalEditRecord {
+  readonly id: string;
+  readonly hostId: string;
+  readonly hostSessionId: string;
+  readonly sftpSessionId: string;
+  readonly path: string;
+  dirty: boolean;
+  disconnected: boolean;
+  phase: ExternalOperationPhase;
+  activeSaveOpId: number | null;
+  activePlanId: string | null;
+  activeJobId: string | null;
+  expectedDestinationDisplay: string | null;
+  consecutivePollErrors: number;
+  missingJobPolls: number;
+  lastPollSeq: number;
+  outcomeUnknown: boolean;
 }
 
 export interface PostSaveRefreshRecord {
@@ -86,8 +137,38 @@ export interface UnresolvedMutationFence {
   readonly path: string;
   readonly saveOpId: number;
   readonly jobId: string | null;
+  readonly expectedDestinationDisplay: string | null;
+  terminalOutcomeUnknown: boolean;
   readonly reason: string;
   readonly createdAtMs: number;
+}
+
+export interface ExactTransferJobExpectation {
+  readonly hostId: string;
+  readonly hostSessionId: string;
+  readonly sftpSessionId: string;
+  readonly path: string;
+  readonly jobId: string | null;
+  readonly expectedDestinationDisplay: string | null;
+}
+
+export function isExactTransferJobMatch(
+  job: TransferJob,
+  expected: ExactTransferJobExpectation,
+): boolean {
+  if (!expected.jobId || !expected.expectedDestinationDisplay) {
+    return false;
+  }
+  return (
+    job.id === expected.jobId &&
+    job.hostId === expected.hostId &&
+    job.hostSessionId === expected.hostSessionId &&
+    job.sftpSessionId === expected.sftpSessionId &&
+    job.direction === 'upload' &&
+    job.sourceDisplay === 'Edited text' &&
+    job.destinationDisplay === expected.expectedDestinationDisplay &&
+    expected.expectedDestinationDisplay === canonicalDisplayPath(expected.path)
+  );
 }
 
 export interface LastSettledSaveRecord {
@@ -112,6 +193,7 @@ export interface ProtectedWorkSnapshot {
   readonly inFlightSaveCount: number;
   readonly pendingRefreshCount: number;
   readonly pendingReloadCount: number;
+  readonly pendingCleanupCount: number;
   readonly outcomeUnknownCount: number;
   readonly unresolvedFenceCount: number;
   readonly unbypassableActiveCount: number;

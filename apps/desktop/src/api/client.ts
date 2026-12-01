@@ -301,6 +301,8 @@ export type WindowCloseResolutionStatus =
 export interface WindowCloseGuardAck {
   readonly rendererGeneration: number;
   readonly protectedWorkRevision: number;
+  readonly activeRequestId: number | null;
+  readonly closeCommitted: boolean;
 }
 
 export interface WindowCloseResolutionResult {
@@ -309,6 +311,8 @@ export interface WindowCloseResolutionResult {
   readonly protectedWorkRevision: number;
   readonly protectedWork: boolean;
   readonly unbypassableActive: boolean;
+  readonly activeRequestId: number | null;
+  readonly closeCommitted: boolean;
 }
 
 /** Narrow non-mutating native window-close guard coordination for dirty-buffer protection. */

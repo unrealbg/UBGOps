@@ -357,6 +357,8 @@ beforeEach(() => {
   vi.mocked(windowCloseApi.setGuard).mockResolvedValue({
     rendererGeneration: 1,
     protectedWorkRevision: 1,
+    activeRequestId: null,
+    closeCommitted: false,
   });
   vi.mocked(windowCloseApi.resolve).mockImplementation(
     async (_requestId, rendererGeneration, resolution, expectedProtectedWorkRevision) => ({
@@ -365,6 +367,8 @@ beforeEach(() => {
       protectedWorkRevision: expectedProtectedWorkRevision,
       protectedWork: false,
       unbypassableActive: false,
+      activeRequestId: null,
+      closeCommitted: resolution !== 'cancel',
     }),
   );
 });
@@ -429,13 +433,15 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
     });
     expect(monacoArea).not.toHaveAttribute('readonly');
 
-    // Clean challenge sees rejectedProtectedWork because dirty work beat it: unfreezes cleanly and shows confirm modal
+    // Clean challenge sees rejectedProtectedWork because dirty work beat it: rotates challenge and shows confirm modal
     vi.mocked(windowCloseApi.resolve).mockResolvedValueOnce({
       status: 'rejectedProtectedWork',
       rendererGeneration: 1,
       protectedWorkRevision: 2,
       protectedWork: true,
       unbypassableActive: false,
+      activeRequestId: 11,
+      closeCommitted: false,
     });
 
     await act(async () => {
@@ -446,7 +452,7 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
 
     const closeModal = await screen.findByRole('dialog', { name: 'Confirm closing UBGOps' });
 
-    // DEF-05: Return to editor failing IPC leaves modal visible with error and retries cleanly
+    // DEF-05: Return to editor failing IPC leaves modal visible with error and retries cleanly with rotated id 1001
     vi.mocked(windowCloseApi.resolve).mockRejectedValueOnce({
       code: 'transportError',
       message: 'IPC busy',
@@ -463,13 +469,15 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
       protectedWorkRevision: 2,
       protectedWork: true,
       unbypassableActive: false,
+      activeRequestId: null,
+      closeCommitted: false,
     });
     await user.click(within(closeModal).getByRole('button', { name: 'Return to editor' }));
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: 'Confirm closing UBGOps' })).not.toBeInTheDocument(),
     );
 
-    // Edit to make dirty and test DEF-02 closeFailed rollback + unfreeze
+    // Edit to make dirty and test DEF-02 closeFailed rollback + rotated retry token
     fireEvent.change(
       screen.getByRole('textbox', { name: 'Editable Monaco buffer for app.conf' }),
       { target: { value: 'k=dirty\n' } },
@@ -477,7 +485,7 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
 
     await act(async () => {
       await tauriMockState.listenHandler?.({
-        payload: { requestId: 11, rendererGeneration: 1, protectedWorkRevision: 3 },
+        payload: { requestId: 12, rendererGeneration: 1, protectedWorkRevision: 3 },
       });
     });
 
@@ -491,6 +499,8 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
       protectedWorkRevision: 3,
       protectedWork: true,
       unbypassableActive: false,
+      activeRequestId: 1002,
+      closeCommitted: false,
     });
     await user.click(discardBtn);
 
@@ -654,8 +664,8 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
     expect(await ctx.openEditableDocument(session, '/etc/app.conf')).toBeNull();
     expect(ctx.reserveExternalEdit(session, '/etc/app.conf')).toBeNull();
 
-    // Transfer-phase outcomeUnknown via syncTransfers creates a fence tied to job-settle-1,
-    // which releases ONLY on verified terminal job settlement
+    // Transfer-phase outcomeUnknown via syncTransfers creates a terminal fence tied to job-settle-1,
+    // which stays unresolved until authoritative session retirement (never cleared merely by a later job entry)
     await act(async () => {
       const extraDoc = await ctx.openEditableDocument(session, '/etc/extra.conf');
       expect(extraDoc).not.toBeNull();
@@ -682,13 +692,13 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
     expect(diagBeforeSettle.unresolvedAuthorityFences).toBe(1);
     expect(diagBeforeSettle.reservedAuthoritySlots).toBe(2);
 
-    // Terminal job settlement clears job-settle-1's mutation fence cleanly
+    // Terminal outcomeUnknown remains unresolved even if another job status with same id arrives
     act(() => {
       ctx.syncTransfers([makeJob('job-settle-1', 'completed', '/etc/extra.conf')]);
     });
-    await waitFor(() => expect(ctx.unresolvedMutationFences).toHaveLength(1));
+    expect(ctx.unresolvedMutationFences).toHaveLength(2);
 
-    // Remaining fence releases only on authoritative session disconnect/retirement
+    // Both fences release only on authoritative session disconnect/retirement
     act(() => {
       ctx.syncHostConnection({
         hostId: host.id,
