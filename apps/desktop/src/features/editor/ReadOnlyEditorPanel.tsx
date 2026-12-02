@@ -1,6 +1,14 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Button, Modal, Notice, Spinner } from '@ubgops/ui';
 import { Icon } from '../../components/Icon';
+import {
+  createInitialDiffSnapshot,
+  describeEncodingSemantics,
+  formatDiffStatsSummary,
+  type DiffComputationSnapshot,
+  type DiffLayoutMode,
+} from './diffMetrics';
+import type { MonacoDiffHandle } from './MonacoDiffSurface';
 import type { MonacoViewerHandle } from './MonacoViewerSurface';
 import { SUPPORTED_LANGUAGES } from './languageDetection';
 import {
@@ -11,6 +19,7 @@ import {
 } from './ReadOnlyEditorRegistry';
 
 const LazyMonacoViewerSurface = lazy(() => import('./MonacoViewerSurface'));
+const LazyMonacoDiffSurface = lazy(() => import('./MonacoDiffSurface'));
 
 export type EditorPresentationMode = 'docked' | 'focus';
 
@@ -111,6 +120,120 @@ function getSaveOutcomeLabel(tab: ReadOnlyDocumentTab): string | null {
   return null;
 }
 
+function DiffModeToolbar({
+  scope,
+  layoutMode,
+  effectiveLayout,
+  hideUnchanged,
+  snapshot,
+  editableModified,
+  onChangeLayout,
+  onToggleHideUnchanged,
+  onPrevChange,
+  onNextChange,
+}: {
+  scope: 'live' | 'review';
+  layoutMode: DiffLayoutMode;
+  effectiveLayout: DiffLayoutMode;
+  hideUnchanged: boolean;
+  snapshot: DiffComputationSnapshot;
+  editableModified: boolean;
+  onChangeLayout: (mode: DiffLayoutMode) => void;
+  onToggleHideUnchanged: () => void;
+  onPrevChange: () => void;
+  onNextChange: () => void;
+}) {
+  const navDisabled =
+    !snapshot.hasChanges || snapshot.status === 'computing' || snapshot.status === 'error';
+  const summary = formatDiffStatsSummary(snapshot);
+  const statsToneClass =
+    snapshot.status === 'timedOut' || snapshot.status === 'incomplete' || snapshot.status === 'error'
+      ? 'diff-stat-pill--warning'
+      : snapshot.hasChanges
+        ? 'diff-stat-pill--changed'
+        : 'diff-stat-pill--clean';
+
+  return (
+    <div
+      className={`diff-toolbar diff-toolbar--${scope}`}
+      data-testid={`${scope}-diff-toolbar`}
+      role="toolbar"
+      aria-label={scope === 'review' ? 'Save approval diff controls' : 'Diff viewer controls'}
+    >
+      <div className="diff-toolbar-group" role="group" aria-label="Diff layout">
+        <Button
+          aria-pressed={layoutMode === 'side-by-side'}
+          onClick={() => onChangeLayout('side-by-side')}
+        >
+          Side-by-side
+        </Button>
+        <Button
+          aria-pressed={layoutMode === 'inline'}
+          onClick={() => onChangeLayout('inline')}
+        >
+          Inline
+        </Button>
+        {layoutMode === 'side-by-side' && effectiveLayout === 'inline' && (
+          <span
+            className="diff-flag-pill"
+            data-testid={`${scope}-diff-auto-inline`}
+            title="Collapsed automatically to inline view for narrow viewport width"
+          >
+            Auto inline
+          </span>
+        )}
+      </div>
+
+      <div className="diff-toolbar-group">
+        <Button aria-pressed={hideUnchanged} onClick={onToggleHideUnchanged}>
+          Hide unchanged
+        </Button>
+        <Button
+          disabled={navDisabled}
+          onClick={onPrevChange}
+          title="Jump to previous change"
+        >
+          Prev change
+        </Button>
+        <Button
+          disabled={navDisabled}
+          onClick={onNextChange}
+          title="Jump to next change"
+        >
+          Next change
+        </Button>
+      </div>
+
+      <div className="diff-toolbar-meta">
+        <span
+          className={`diff-stat-pill ${statsToneClass}`}
+          data-testid={`${scope}-diff-stats`}
+          data-diff-status={snapshot.status}
+          data-added={snapshot.stats.added}
+          data-modified={snapshot.stats.modified}
+          data-removed={snapshot.stats.removed}
+          data-hunks={snapshot.stats.hunks}
+        >
+          {summary}
+        </span>
+        {snapshot.hasWhitespaceOnlyChange && (
+          <span className="diff-flag-pill" data-testid={`${scope}-diff-whitespace-flag`}>
+            Whitespace-only change
+          </span>
+        )}
+        {snapshot.hasTrailingNewlineChange && (
+          <span className="diff-flag-pill" data-testid={`${scope}-diff-newline-flag`}>
+            Final newline changed
+          </span>
+        )}
+        <span className="diff-pane-roles" data-testid={`${scope}-diff-pane-roles`}>
+          Original: Read-only · {scope === 'review' ? 'Snapshot: Read-only' : editableModified ? 'Modified: Editable' : 'Modified: Read-only'}
+        </span>
+      </div>
+    </div>
+  );
+}
+
 export function ReadOnlyEditorPanel({
   hostDisplayName,
   tabs,
@@ -199,6 +322,27 @@ export function ReadOnlyEditorPanel({
     lineNumber: 1,
     column: 1,
   });
+  const [viewMode, setViewMode] = useState<'editor' | 'diff'>('editor');
+  const [diffLayout, setDiffLayout] = useState<DiffLayoutMode>('side-by-side');
+  const [effectiveDiffLayout, setEffectiveDiffLayout] = useState<DiffLayoutMode>('side-by-side');
+  const [hideUnchangedRegions, setHideUnchangedRegions] = useState(false);
+  const [diffSnapshotState, setDiffSnapshotState] = useState<{
+    docId: string | null;
+    snapshot: DiffComputationSnapshot;
+  }>(() => ({
+    docId: null,
+    snapshot: createInitialDiffSnapshot('idle', false),
+  }));
+  const [reviewLayout, setReviewLayout] = useState<DiffLayoutMode>('side-by-side');
+  const [effectiveReviewLayout, setEffectiveReviewLayout] = useState<DiffLayoutMode>('side-by-side');
+  const [reviewHideUnchanged, setReviewHideUnchanged] = useState(true);
+  const [reviewDiffSnapshotState, setReviewDiffSnapshotState] = useState<{
+    planId: string | null;
+    snapshot: DiffComputationSnapshot;
+  }>(() => ({
+    planId: null,
+    snapshot: createInitialDiffSnapshot('idle', false),
+  }));
   const [guardNotice, setGuardNotice] = useState<string | null>(null);
   const [compactionNotice, setCompactionNotice] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState>(null);
@@ -209,9 +353,15 @@ export function ReadOnlyEditorPanel({
     canScrollRight: false,
   });
   const viewerRef = useRef<MonacoViewerHandle | null>(null);
+  const diffViewerRef = useRef<MonacoDiffHandle | null>(null);
+  const reviewDiffRef = useRef<MonacoDiffHandle | null>(null);
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const presentationMode: EditorPresentationMode = focused ? 'focus' : 'docked';
+
+  const getActiveSurfaceHandle = useCallback((): MonacoViewerHandle | null => {
+    return viewMode === 'diff' ? diffViewerRef.current : viewerRef.current;
+  }, [viewMode]);
 
   const measureTabOverflow = useCallback(() => {
     const el = tabListRef.current;
@@ -511,6 +661,35 @@ export function ReadOnlyEditorPanel({
       ? activeTab.savePlan
       : null;
 
+  const reviewBaselineText = pendingApproval?.baselineText ?? activeTab?.baselineText ?? '';
+  const reviewSnapshotText = pendingApproval?.snapshotText ?? '';
+  const reviewNewline = pendingApproval?.newline ?? activeTab?.newline ?? 'lf';
+  const reviewBom = pendingApproval?.bom ?? activeTab?.bom ?? false;
+
+  const reviewEncoding = useMemo(
+    () =>
+      pendingApproval
+        ? describeEncodingSemantics(reviewNewline, reviewBom, reviewBaselineText, reviewSnapshotText)
+        : null,
+    [pendingApproval, reviewNewline, reviewBom, reviewBaselineText, reviewSnapshotText],
+  );
+
+  const activeDiffSnapshot = useMemo(
+    () =>
+      activeTab && diffSnapshotState.docId === activeTab.id
+        ? diffSnapshotState.snapshot
+        : createInitialDiffSnapshot('idle', false),
+    [activeTab, diffSnapshotState],
+  );
+
+  const activeReviewDiffSnapshot = useMemo(
+    () =>
+      pendingApproval && reviewDiffSnapshotState.planId === pendingApproval.plan.id
+        ? reviewDiffSnapshotState.snapshot
+        : createInitialDiffSnapshot('idle', false),
+    [pendingApproval, reviewDiffSnapshotState],
+  );
+
   return (
     <section
       className={`readonly-editor-panel readonly-editor-panel--${presentationMode}`}
@@ -551,6 +730,22 @@ export function ReadOnlyEditorPanel({
           )}
         </div>
         <div className="readonly-editor-controls">
+          {activeTab && (
+            <div className="view-mode-switch" role="group" aria-label="Document view mode">
+              <Button
+                aria-pressed={viewMode === 'editor'}
+                onClick={() => setViewMode('editor')}
+              >
+                Editor
+              </Button>
+              <Button
+                aria-pressed={viewMode === 'diff'}
+                onClick={() => setViewMode('diff')}
+              >
+                Diff
+              </Button>
+            </div>
+          )}
           {activeTab && !activeTab.editable && onPromoteToEditable && (
             <Button
               variant="primary"
@@ -584,8 +779,9 @@ export function ReadOnlyEditorPanel({
                 disabled={!canEditBufferNow || !activeTab.canUndo}
                 title="Undo (Ctrl+Z)"
                 onClick={() => {
-                  viewerRef.current?.undo();
-                  viewerRef.current?.focusEditor();
+                  const handle = getActiveSurfaceHandle();
+                  handle?.undo();
+                  handle?.focusEditor();
                 }}
               >
                 Undo
@@ -594,8 +790,9 @@ export function ReadOnlyEditorPanel({
                 disabled={!canEditBufferNow || !activeTab.canRedo}
                 title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
                 onClick={() => {
-                  viewerRef.current?.redo();
-                  viewerRef.current?.focusEditor();
+                  const handle = getActiveSurfaceHandle();
+                  handle?.redo();
+                  handle?.focusEditor();
                 }}
               >
                 Redo
@@ -603,7 +800,7 @@ export function ReadOnlyEditorPanel({
             </>
           )}
           <Button
-            onClick={() => viewerRef.current?.openFind()}
+            onClick={() => getActiveSurfaceHandle()?.openFind()}
             disabled={!activeTab}
             title="Search within document (Ctrl+F)"
           >
@@ -611,7 +808,7 @@ export function ReadOnlyEditorPanel({
           </Button>
           {activeTab?.editable && (
             <Button
-              onClick={() => viewerRef.current?.openReplace()}
+              onClick={() => getActiveSurfaceHandle()?.openReplace()}
               disabled={!canEditBufferNow}
               title="Find and Replace (Ctrl+H)"
             >
@@ -1044,36 +1241,95 @@ export function ReadOnlyEditorPanel({
             </Notice>
           )}
 
+          {viewMode === 'diff' && (
+            <DiffModeToolbar
+              scope="live"
+              layoutMode={diffLayout}
+              effectiveLayout={effectiveDiffLayout}
+              hideUnchanged={hideUnchangedRegions}
+              snapshot={activeDiffSnapshot}
+              editableModified={canEditBufferNow}
+              onChangeLayout={setDiffLayout}
+              onToggleHideUnchanged={() => setHideUnchangedRegions((current) => !current)}
+              onPrevChange={() => {
+                diffViewerRef.current?.goToPreviousChange();
+              }}
+              onNextChange={() => {
+                diffViewerRef.current?.goToNextChange();
+              }}
+            />
+          )}
+
           <div className="readonly-viewer-frame">
-            <Suspense fallback={<Spinner label="Loading Monaco viewer…" />}>
-              <LazyMonacoViewerSurface
-                documentId={activeTab.id}
-                text={activeTab.editable ? activeTab.draftText : activeTab.text}
-                languageId={activeTab.languageId}
-                fontSize={fontSize}
-                wordWrap={wordWrap}
-                ariaLabel={`${activeTab.editable ? 'Editable Monaco buffer for' : 'Read-only view of'} ${basenameDisplay(activeTab.displayName)}`}
-                viewerRef={viewerRef}
-                editable={canEditBufferNow}
-                modelRevision={activeTab.modelRevision}
-                newline={activeTab.newline}
-                bom={activeTab.bom}
-                onCursorChange={setCursorPos}
-                onContentChange={
-                  onBufferChange && activeTab.editable
-                    ? (nextLfText, _altVer, undoRedo) =>
-                        onBufferChange(activeTab.id, nextLfText, undoRedo)
-                    : undefined
-                }
-                onSaveShortcut={() => {
-                  if (canPrepareSaveNow && activeTab && onPrepareSave) {
-                    void onPrepareSave(activeTab.id);
+            {viewMode === 'diff' ? (
+              <Suspense fallback={<Spinner label="Loading Monaco diff viewer…" />}>
+                <LazyMonacoDiffSurface
+                  mode="live"
+                  documentId={activeTab.id}
+                  originalText={activeTab.baselineText}
+                  modifiedText={activeTab.editable ? activeTab.draftText : activeTab.text}
+                  languageId={activeTab.languageId}
+                  fontSize={fontSize}
+                  wordWrap={wordWrap}
+                  ariaLabel={`${activeTab.editable ? 'Editable diff view for' : 'Read-only diff view of'} ${basenameDisplay(activeTab.displayName)}`}
+                  diffRef={diffViewerRef}
+                  editable={canEditBufferNow}
+                  modelRevision={activeTab.modelRevision}
+                  newline={activeTab.newline}
+                  bom={activeTab.bom}
+                  layoutMode={diffLayout}
+                  hideUnchangedRegions={hideUnchangedRegions}
+                  onEffectiveLayoutChange={setEffectiveDiffLayout}
+                  onDiffStateChange={(snapshot) =>
+                    setDiffSnapshotState({ docId: activeTab.id, snapshot })
                   }
-                }}
-                onBufferGuardRejected={(reason) => setGuardNotice(reason)}
-                onUndoHistoryCompacted={(reason) => setCompactionNotice(reason)}
-              />
-            </Suspense>
+                  onCursorChange={setCursorPos}
+                  onContentChange={
+                    onBufferChange && activeTab.editable
+                      ? (nextLfText, _altVer, undoRedo) =>
+                          onBufferChange(activeTab.id, nextLfText, undoRedo)
+                      : undefined
+                  }
+                  onSaveShortcut={() => {
+                    if (canPrepareSaveNow && activeTab && onPrepareSave) {
+                      void onPrepareSave(activeTab.id);
+                    }
+                  }}
+                  onBufferGuardRejected={(reason) => setGuardNotice(reason)}
+                  onUndoHistoryCompacted={(reason) => setCompactionNotice(reason)}
+                />
+              </Suspense>
+            ) : (
+              <Suspense fallback={<Spinner label="Loading Monaco viewer…" />}>
+                <LazyMonacoViewerSurface
+                  documentId={activeTab.id}
+                  text={activeTab.editable ? activeTab.draftText : activeTab.text}
+                  languageId={activeTab.languageId}
+                  fontSize={fontSize}
+                  wordWrap={wordWrap}
+                  ariaLabel={`${activeTab.editable ? 'Editable Monaco buffer for' : 'Read-only view of'} ${basenameDisplay(activeTab.displayName)}`}
+                  viewerRef={viewerRef}
+                  editable={canEditBufferNow}
+                  modelRevision={activeTab.modelRevision}
+                  newline={activeTab.newline}
+                  bom={activeTab.bom}
+                  onCursorChange={setCursorPos}
+                  onContentChange={
+                    onBufferChange && activeTab.editable
+                      ? (nextLfText, _altVer, undoRedo) =>
+                          onBufferChange(activeTab.id, nextLfText, undoRedo)
+                      : undefined
+                  }
+                  onSaveShortcut={() => {
+                    if (canPrepareSaveNow && activeTab && onPrepareSave) {
+                      void onPrepareSave(activeTab.id);
+                    }
+                  }}
+                  onBufferGuardRejected={(reason) => setGuardNotice(reason)}
+                  onUndoHistoryCompacted={(reason) => setCompactionNotice(reason)}
+                />
+              </Suspense>
+            )}
           </div>
         </>
       )}
@@ -1081,71 +1337,124 @@ export function ReadOnlyEditorPanel({
       {pendingApproval && activeTab && onApproveSave && onCancelSaveApproval && (
         <Modal
           title="Approve remote text save"
+          wide
           onClose={() => {
             setSaveAndCloseIntent(null);
             void onCancelSaveApproval(activeTab.id);
           }}
         >
-          <p className="dialog-description">
-            Host: <strong>{hostDisplayName}</strong> · Target path:{' '}
-            <code className="mono">{activeTab.path}</code>
-          </p>
-          <dl className="properties">
-            <dt>Operation</dt>
-            <dd>Safe-save remote text replace ({pendingApproval.plan.risk} risk)</dd>
-            <dt>Revision validation</dt>
-            <dd>
-              Valid against opened baseline ({activeTab.originalBytes} B remote →{' '}
-              {pendingApproval.plan.items[0]?.sizeBytes ?? '0'} B new)
-            </dd>
-            <dt>Encoding &amp; newlines</dt>
-            <dd>
-              UTF-8 · {activeTab.bom ? 'BOM preserved' : 'No BOM'} ·{' '}
-              {activeTab.newline === 'crLf' ? 'CRLF' : 'LF'}
-            </dd>
-            <dt>Plan expiration</dt>
-            <dd>{new Date(pendingApproval.plan.expiresAt).toLocaleTimeString()}</dd>
-          </dl>
-          <Notice tone="neutral">
-            SFTP v3 safe-save replaces file content atomically where supported; remote permissions, ownership (UID/GID), ACLs/xattrs, and timestamps depend on remote server behavior. Concurrent edits made after approval remain local and will not alter this approved snapshot.
-          </Notice>
-          {saveAndCloseIntent?.tabId === activeTab.id && (
+          <div className="save-review-diff-shell" data-testid="save-review-modal-body">
             <p className="dialog-description">
-              Save and close requested: this tab will close only after confirmed settlement.
+              Host: <strong>{hostDisplayName}</strong> · Target path:{' '}
+              <code className="mono">{activeTab.path}</code>
             </p>
-          )}
-          <div className="modal-actions">
-            <Button
-              onClick={() => {
-                setSaveAndCloseIntent(null);
-                void onCancelSaveApproval(activeTab.id);
+            <dl className="properties">
+              <dt>Operation</dt>
+              <dd>Safe-save remote text replace ({pendingApproval.plan.risk} risk)</dd>
+              <dt>Revision validation</dt>
+              <dd>
+                Valid against opened baseline ({activeTab.originalBytes} B remote →{' '}
+                {pendingApproval.plan.items[0]?.sizeBytes ?? '0'} B new)
+              </dd>
+              <dt>Encoding &amp; newlines</dt>
+              <dd data-testid="save-review-encoding-meta">
+                UTF-8 · {reviewBom ? 'BOM preserved' : 'No BOM'} ·{' '}
+                {reviewNewline === 'crLf' ? 'CRLF' : 'LF'}
+                {reviewEncoding?.trailingNewlineChanged
+                  ? reviewEncoding.modifiedHasTrailingNewline
+                    ? ' · Trailing newline added'
+                    : ' · Trailing newline removed'
+                  : reviewEncoding?.modifiedHasTrailingNewline
+                    ? ' · Trailing newline preserved'
+                    : ' · No trailing newline'}
+              </dd>
+              <dt>Plan expiration</dt>
+              <dd>{new Date(pendingApproval.plan.expiresAt).toLocaleTimeString()}</dd>
+            </dl>
+
+            <DiffModeToolbar
+              scope="review"
+              layoutMode={reviewLayout}
+              effectiveLayout={effectiveReviewLayout}
+              hideUnchanged={reviewHideUnchanged}
+              snapshot={activeReviewDiffSnapshot}
+              editableModified={false}
+              onChangeLayout={setReviewLayout}
+              onToggleHideUnchanged={() => setReviewHideUnchanged((current) => !current)}
+              onPrevChange={() => {
+                reviewDiffRef.current?.goToPreviousChange();
               }}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="primary"
-              onClick={() => {
-                setSaveAndCloseIntent((current) =>
-                  current &&
-                  current.phase === 'preparing' &&
-                  current.tabId === activeTab.id &&
-                  current.baselineBufferGeneration === pendingApproval.bufferGeneration
-                    ? {
-                        phase: 'executing',
-                        tabId: activeTab.id,
-                        approvedBufferGeneration: pendingApproval.bufferGeneration,
-                        approvedSnapshotText: pendingApproval.snapshotText,
-                        authorityDocumentId: activeTab.editDocumentId,
-                        initialLastSaveOpId: current.initialLastSaveOpId,
-                      }
-                    : null,
-                );
-                void onApproveSave(activeTab.id);
+              onNextChange={() => {
+                reviewDiffRef.current?.goToNextChange();
               }}
-            >
-              Approve and Save
-            </Button>
+            />
+
+            <div className="save-review-diff-frame">
+              <Suspense fallback={<Spinner label="Loading save review diff…" />}>
+                <LazyMonacoDiffSurface
+                  mode="review"
+                  documentId={`save-review-${pendingApproval.plan.id}`}
+                  originalText={reviewBaselineText}
+                  modifiedText={reviewSnapshotText}
+                  languageId={activeTab.languageId}
+                  fontSize={fontSize}
+                  wordWrap={wordWrap}
+                  ariaLabel={`Frozen snapshot diff for ${basenameDisplay(activeTab.displayName)}`}
+                  diffRef={reviewDiffRef}
+                  editable={false}
+                  newline={reviewNewline}
+                  bom={reviewBom}
+                  layoutMode={reviewLayout}
+                  hideUnchangedRegions={reviewHideUnchanged}
+                  onEffectiveLayoutChange={setEffectiveReviewLayout}
+                  onDiffStateChange={(snapshot) =>
+                    setReviewDiffSnapshotState({ planId: pendingApproval.plan.id, snapshot })
+                  }
+                />
+              </Suspense>
+            </div>
+
+            <Notice tone="neutral">
+              SFTP v3 safe-save replaces file content atomically where supported; remote permissions, ownership (UID/GID), ACLs/xattrs, and timestamps depend on remote server behavior. Concurrent edits made after approval remain local and will not alter this approved snapshot.
+            </Notice>
+            {saveAndCloseIntent?.tabId === activeTab.id && (
+              <p className="dialog-description">
+                Save and close requested: this tab will close only after confirmed settlement.
+              </p>
+            )}
+            <div className="modal-actions">
+              <Button
+                onClick={() => {
+                  setSaveAndCloseIntent(null);
+                  void onCancelSaveApproval(activeTab.id);
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setSaveAndCloseIntent((current) =>
+                    current &&
+                    current.phase === 'preparing' &&
+                    current.tabId === activeTab.id &&
+                    current.baselineBufferGeneration === pendingApproval.bufferGeneration
+                      ? {
+                          phase: 'executing',
+                          tabId: activeTab.id,
+                          approvedBufferGeneration: pendingApproval.bufferGeneration,
+                          approvedSnapshotText: pendingApproval.snapshotText,
+                          authorityDocumentId: activeTab.editDocumentId,
+                          initialLastSaveOpId: current.initialLastSaveOpId,
+                        }
+                      : null,
+                  );
+                  void onApproveSave(activeTab.id);
+                }}
+              >
+                Approve and Save
+              </Button>
+            </div>
           </div>
         </Modal>
       )}

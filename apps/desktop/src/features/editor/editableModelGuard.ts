@@ -1,0 +1,703 @@
+import type { TextNewline } from '@ubgops/protocol';
+import {
+  ensureDocumentModel,
+  getModelAlternativeVersionId,
+  getModelUndoRedoState,
+  getModelValueLf,
+  getRetainedDocumentMetadata,
+  monaco,
+  peekRetainedDocumentMetadata,
+  resetModelValueLf,
+  sanitizeModelUndoWithValidText,
+  saveRetainedViewStateIfLive,
+} from './monacoSetup';
+import {
+  MAX_UNDO_HISTORY_BYTES,
+  MAX_UNDO_STEPS,
+  isPasteAllowed,
+  validateEditableText,
+} from './textCodec';
+
+const utf8Encoder = new TextEncoder();
+
+export interface EditableModelGuardCallbacks {
+  readonly editable: boolean;
+  readonly newline: TextNewline;
+  readonly bom: boolean;
+  readonly onContentChange?: (
+    valueLf: string,
+    alternativeVersionId: number,
+    undoRedo: { canUndo: boolean; canRedo: boolean },
+  ) => void;
+  readonly onCursorChange?: (position: { lineNumber: number; column: number }) => void;
+  readonly onSaveShortcut?: () => void;
+  readonly onBufferGuardRejected?: (reason: string) => void;
+  readonly onUndoHistoryCompacted?: (reason: string) => void;
+  /** Optional hook triggered whenever valid content mutates on the guarded editor. */
+  readonly onAfterModelMutated?: () => void;
+}
+
+interface PendingDeferredAction {
+  timerId: number;
+  documentId: string;
+  model: monaco.editor.ITextModel;
+  modelGeneration: number;
+  modelRevision: number | undefined;
+  rejectedVersionId?: number;
+  preInvalidLf?: string;
+}
+
+export function getModelVersionToken(model: monaco.editor.ITextModel): number {
+  const versioned = model as { getVersionId?: () => number };
+  if (typeof versioned.getVersionId === 'function') {
+    return versioned.getVersionId();
+  }
+  return getModelAlternativeVersionId(model);
+}
+
+export function isModelDisposed(model: monaco.editor.ITextModel): boolean {
+  const disposable = model as { isDisposed?: () => boolean };
+  return typeof disposable.isDisposed === 'function' && disposable.isDisposed();
+}
+
+export interface AttachedCodeEditorGuard {
+  updateCallbacks: (next: EditableModelGuardCallbacks) => void;
+  clearPendingDeferredActions: () => void;
+  prepareAuthoritativeModel: (params: {
+    documentId: string;
+    text: string;
+    languageId: string;
+    modelRevision: number;
+    editable: boolean;
+  }) => {
+    model: monaco.editor.ITextModel;
+    modelGeneration: number;
+    viewState: monaco.editor.ICodeEditorViewState | null;
+  };
+  saveCurrentViewState: () => void;
+  restorePreparedViewState: (viewState: monaco.editor.ICodeEditorViewState | null) => void;
+  compactActiveModelUndo: (reason: string) => boolean;
+  undo: () => boolean;
+  redo: () => boolean;
+  getValueLf: () => string | null;
+  getAlternativeVersionId: () => number | null;
+  syncInitialCursor: () => void;
+  dispose: () => void;
+}
+
+/**
+ * Attaches UBGOps' single authoritative buffer validation, paste interception,
+ * bounded-undo compaction, shortcut, cursor, and view-state lifecycle guards to
+ * any Monaco `ICodeEditor` (standalone editor OR modified pane of a diff editor).
+ */
+export function attachCodeEditorGuard(
+  editor: monaco.editor.ICodeEditor,
+  pasteHostElement: HTMLElement,
+  initialCallbacks: EditableModelGuardCallbacks,
+): AttachedCodeEditorGuard {
+  let latestCallbacks = initialCallbacks;
+  let activeDocumentId: string | null = null;
+  let activeModel: monaco.editor.ITextModel | null = null;
+  let activeModelGeneration: number | null = null;
+  let applyingGuard = false;
+  let pendingCompaction: PendingDeferredAction | null = null;
+  let pendingRevert: PendingDeferredAction | null = null;
+  let pendingSanitize: PendingDeferredAction | null = null;
+
+  const clearPendingDeferredActions = () => {
+    if (pendingCompaction !== null) {
+      window.clearTimeout(pendingCompaction.timerId);
+      pendingCompaction = null;
+    }
+    if (pendingRevert !== null) {
+      window.clearTimeout(pendingRevert.timerId);
+      pendingRevert = null;
+    }
+    if (pendingSanitize !== null) {
+      window.clearTimeout(pendingSanitize.timerId);
+      pendingSanitize = null;
+    }
+  };
+
+  const compactModelUndoNow = (
+    targetDocId: string,
+    expectedModel: monaco.editor.ITextModel | null,
+    expectedModelGeneration: number | null,
+    expectedRevision: number | undefined,
+    reason: string,
+  ): boolean => {
+    const model = editor.getModel();
+    const meta = peekRetainedDocumentMetadata(targetDocId);
+    if (
+      !model ||
+      isModelDisposed(model) ||
+      (expectedModel !== null && model !== expectedModel) ||
+      activeDocumentId !== targetDocId ||
+      !meta ||
+      (expectedModelGeneration !== null && meta.modelGeneration !== expectedModelGeneration) ||
+      (expectedRevision !== undefined && meta.appliedRevision !== expectedRevision)
+    ) {
+      return false;
+    }
+    const currentText = getModelValueLf(model);
+    const savedState = editor.saveViewState();
+    applyingGuard = true;
+    let finalLf: string;
+    try {
+      resetModelValueLf(model, currentText);
+      if (savedState) {
+        editor.restoreViewState(savedState);
+      }
+      finalLf = getModelValueLf(model);
+      meta.undoBytes = 0;
+      meta.undoSteps = 0;
+      meta.lastValidLf = finalLf;
+    } finally {
+      applyingGuard = false;
+    }
+    latestCallbacks.onUndoHistoryCompacted?.(reason);
+    latestCallbacks.onContentChange?.(
+      finalLf,
+      getModelAlternativeVersionId(model),
+      getModelUndoRedoState(model),
+    );
+    return true;
+  };
+
+  const compactActiveModelUndo = (reason: string): boolean => {
+    if (!activeDocumentId) return false;
+    clearPendingDeferredActions();
+    return compactModelUndoNow(
+      activeDocumentId,
+      activeModel,
+      activeModelGeneration,
+      undefined,
+      reason,
+    );
+  };
+
+  const scheduleDeferredUndoCompaction = (
+    targetDocId: string,
+    targetModel: monaco.editor.ITextModel,
+    expectedModelGeneration: number,
+    expectedRevision: number | undefined,
+    reason: string,
+  ) => {
+    if (
+      pendingCompaction &&
+      pendingCompaction.documentId === targetDocId &&
+      pendingCompaction.model === targetModel &&
+      pendingCompaction.modelGeneration === expectedModelGeneration &&
+      pendingCompaction.modelRevision === expectedRevision
+    ) {
+      return;
+    }
+    if (pendingCompaction !== null) {
+      window.clearTimeout(pendingCompaction.timerId);
+    }
+    const timerId = window.setTimeout(() => {
+      pendingCompaction = null;
+      if (editor.getModel() !== targetModel || isModelDisposed(targetModel)) return;
+      compactModelUndoNow(
+        targetDocId,
+        targetModel,
+        expectedModelGeneration,
+        expectedRevision,
+        reason,
+      );
+    }, 0);
+    pendingCompaction = {
+      timerId,
+      documentId: targetDocId,
+      model: targetModel,
+      modelGeneration: expectedModelGeneration,
+      modelRevision: expectedRevision,
+    };
+  };
+
+  const scheduleDeferredUndoSanitize = (
+    targetDocId: string,
+    targetModel: monaco.editor.ITextModel,
+    expectedModelGeneration: number,
+    expectedRevision: number | undefined,
+    preInvalidLf: string,
+  ) => {
+    if (pendingSanitize !== null) {
+      window.clearTimeout(pendingSanitize.timerId);
+      pendingSanitize = null;
+    }
+    const timerId = window.setTimeout(() => {
+      pendingSanitize = null;
+      const meta = peekRetainedDocumentMetadata(targetDocId);
+      if (
+        editor.getModel() !== targetModel ||
+        isModelDisposed(targetModel) ||
+        activeDocumentId !== targetDocId ||
+        !meta ||
+        meta.modelGeneration !== expectedModelGeneration ||
+        meta.appliedRevision !== expectedRevision
+      ) {
+        return;
+      }
+      const currentValidLf = getModelValueLf(targetModel);
+      const validation = validateEditableText(
+        currentValidLf,
+        latestCallbacks.newline,
+        latestCallbacks.bom,
+      );
+      if (!validation.canHoldLocally) {
+        return;
+      }
+      const savedState = editor.saveViewState();
+      applyingGuard = true;
+      let rejectedMessage: string | null = null;
+      let finalLf: string;
+      try {
+        const sanitizedOk = sanitizeModelUndoWithValidText(targetModel, preInvalidLf, currentValidLf);
+        let verifiedLf = getModelValueLf(targetModel);
+        let verifiedValid = validateEditableText(
+          verifiedLf,
+          latestCallbacks.newline,
+          latestCallbacks.bom,
+        );
+        if (!sanitizedOk || verifiedLf !== currentValidLf || !verifiedValid.canHoldLocally) {
+          resetModelValueLf(targetModel, currentValidLf);
+          verifiedLf = getModelValueLf(targetModel);
+          verifiedValid = validateEditableText(
+            verifiedLf,
+            latestCallbacks.newline,
+            latestCallbacks.bom,
+          );
+          if (verifiedLf !== currentValidLf || !verifiedValid.canHoldLocally) {
+            const fallbackLf = meta.lastValidLf ?? '';
+            resetModelValueLf(targetModel, fallbackLf);
+            verifiedLf = getModelValueLf(targetModel);
+            rejectedMessage =
+              'Editor sanitization detected a buffer mismatch and restored the last verified content.';
+          }
+        }
+        if (savedState) {
+          editor.restoreViewState(savedState);
+        }
+        finalLf = verifiedLf;
+        meta.lastValidLf = finalLf;
+        meta.undoSteps = preInvalidLf === finalLf ? 0 : 1;
+        meta.undoBytes = preInvalidLf === finalLf ? 0 : utf8Encoder.encode(finalLf).length;
+      } finally {
+        applyingGuard = false;
+      }
+      if (rejectedMessage) {
+        latestCallbacks.onBufferGuardRejected?.(rejectedMessage);
+      }
+      latestCallbacks.onContentChange?.(
+        finalLf,
+        getModelAlternativeVersionId(targetModel),
+        getModelUndoRedoState(targetModel),
+      );
+      latestCallbacks.onAfterModelMutated?.();
+    }, 0);
+    pendingSanitize = {
+      timerId,
+      documentId: targetDocId,
+      model: targetModel,
+      modelGeneration: expectedModelGeneration,
+      modelRevision: expectedRevision,
+      preInvalidLf,
+    };
+  };
+
+  const scheduleDeferredInvalidRevert = (
+    targetDocId: string,
+    targetModel: monaco.editor.ITextModel,
+    expectedModelGeneration: number,
+    expectedRevision: number | undefined,
+    rejectedVersionId: number,
+    reason: string | null,
+  ) => {
+    if (pendingCompaction !== null) {
+      window.clearTimeout(pendingCompaction.timerId);
+      pendingCompaction = null;
+    }
+    if (pendingSanitize !== null) {
+      window.clearTimeout(pendingSanitize.timerId);
+      pendingSanitize = null;
+    }
+    const existing = pendingRevert;
+    const preservedPreInvalidLf =
+      existing &&
+      existing.documentId === targetDocId &&
+      existing.model === targetModel &&
+      existing.modelGeneration === expectedModelGeneration &&
+      existing.modelRevision === expectedRevision &&
+      existing.preInvalidLf !== undefined
+        ? existing.preInvalidLf
+        : (peekRetainedDocumentMetadata(targetDocId)?.lastValidLf ?? '');
+    if (existing !== null) {
+      window.clearTimeout(existing.timerId);
+    }
+    const timerId = window.setTimeout(() => {
+      pendingRevert = null;
+      const meta = peekRetainedDocumentMetadata(targetDocId);
+      if (
+        editor.getModel() !== targetModel ||
+        isModelDisposed(targetModel) ||
+        activeDocumentId !== targetDocId ||
+        !meta ||
+        meta.modelGeneration !== expectedModelGeneration ||
+        meta.appliedRevision !== expectedRevision ||
+        getModelVersionToken(targetModel) !== rejectedVersionId
+      ) {
+        return;
+      }
+      const currentValidation = validateEditableText(
+        getModelValueLf(targetModel),
+        latestCallbacks.newline,
+        latestCallbacks.bom,
+      );
+      if (currentValidation.canHoldLocally) {
+        return;
+      }
+      const savedState = editor.saveViewState();
+      applyingGuard = true;
+      let revertedLf: string;
+      try {
+        resetModelValueLf(targetModel, preservedPreInvalidLf);
+        if (savedState) {
+          editor.restoreViewState(savedState);
+        }
+        revertedLf = getModelValueLf(targetModel);
+        meta.lastValidLf = revertedLf;
+        meta.undoBytes = 0;
+        meta.undoSteps = 0;
+      } finally {
+        applyingGuard = false;
+      }
+      if (reason) {
+        latestCallbacks.onBufferGuardRejected?.(reason);
+      }
+      latestCallbacks.onContentChange?.(
+        revertedLf,
+        getModelAlternativeVersionId(targetModel),
+        getModelUndoRedoState(targetModel),
+      );
+      latestCallbacks.onAfterModelMutated?.();
+    }, 0);
+    pendingRevert = {
+      timerId,
+      documentId: targetDocId,
+      model: targetModel,
+      modelGeneration: expectedModelGeneration,
+      modelRevision: expectedRevision,
+      rejectedVersionId,
+      preInvalidLf: preservedPreInvalidLf,
+    };
+  };
+
+  const handleCapturePaste = (event: ClipboardEvent) => {
+    if (!latestCallbacks.editable || applyingGuard) return;
+    const model = editor.getModel();
+    if (!model) return;
+    const rawPaste = event.clipboardData?.getData('text/plain');
+    if (rawPaste === undefined) return;
+    const selections = editor.getSelections() ?? [];
+    const replacedSelections = selections.map((selection) =>
+      model.getValueInRange(selection, monaco.editor.EndOfLinePreference.LF),
+    );
+    const gate = isPasteAllowed(
+      getModelValueLf(model),
+      rawPaste,
+      replacedSelections,
+      latestCallbacks.newline,
+      latestCallbacks.bom,
+    );
+    if (!gate.allowed) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (gate.reason) {
+        latestCallbacks.onBufferGuardRejected?.(gate.reason);
+      }
+    }
+  };
+  pasteHostElement.addEventListener('paste', handleCapturePaste, true);
+
+  const keyDownDisposable = editor.onKeyDown((event) => {
+    if (
+      !latestCallbacks.editable &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.browserEvent.code === 'KeyH'
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (
+      latestCallbacks.editable &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.browserEvent.code === 'KeyS'
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      latestCallbacks.onSaveShortcut?.();
+    }
+  });
+
+  const cursorDisposable =
+    typeof (editor as { onDidChangeCursorPosition?: unknown }).onDidChangeCursorPosition === 'function'
+      ? editor.onDidChangeCursorPosition((event) => {
+          latestCallbacks.onCursorChange?.({
+            lineNumber: event.position.lineNumber,
+            column: event.position.column,
+          });
+        })
+      : { dispose: () => {} };
+
+  const contentDisposable = editor.onDidChangeModelContent((event) => {
+    if (applyingGuard || !latestCallbacks.editable) return;
+    const model = editor.getModel();
+    const docId = activeDocumentId;
+    if (!model || isModelDisposed(model) || !docId) return;
+
+    const meta = peekRetainedDocumentMetadata(docId);
+    const expectedGen = activeModelGeneration;
+    if (!meta || activeModel !== model || expectedGen === null || meta.modelGeneration !== expectedGen) {
+      return;
+    }
+    const valueLf = getModelValueLf(model);
+    const validation = validateEditableText(valueLf, latestCallbacks.newline, latestCallbacks.bom);
+    if (!validation.canHoldLocally) {
+      scheduleDeferredInvalidRevert(
+        docId,
+        model,
+        meta.modelGeneration,
+        meta.appliedRevision,
+        getModelVersionToken(model),
+        validation.reason,
+      );
+      return;
+    }
+
+    const obsoleteRevert = pendingRevert;
+    let preInvalidForSanitize: string | null = null;
+    if (
+      obsoleteRevert &&
+      obsoleteRevert.documentId === docId &&
+      obsoleteRevert.model === model &&
+      obsoleteRevert.modelGeneration === meta.modelGeneration
+    ) {
+      window.clearTimeout(obsoleteRevert.timerId);
+      pendingRevert = null;
+      preInvalidForSanitize = obsoleteRevert.preInvalidLf ?? meta.lastValidLf ?? '';
+    }
+
+    meta.lastValidLf = valueLf;
+
+    if (preInvalidForSanitize !== null && (model.canUndo() || model.canRedo())) {
+      scheduleDeferredUndoSanitize(
+        docId,
+        model,
+        meta.modelGeneration,
+        meta.appliedRevision,
+        preInvalidForSanitize,
+      );
+    }
+
+    if (!event.isUndoing && !event.isRedoing) {
+      let deltaBytes = 0;
+      for (const change of event.changes) {
+        deltaBytes += utf8Encoder.encode(change.text).length + change.rangeLength * 2;
+      }
+      meta.undoBytes += deltaBytes;
+      meta.undoSteps += 1;
+
+      if (meta.undoBytes > MAX_UNDO_HISTORY_BYTES || meta.undoSteps > MAX_UNDO_STEPS) {
+        scheduleDeferredUndoCompaction(
+          docId,
+          model,
+          meta.modelGeneration,
+          meta.appliedRevision,
+          'Undo history exceeded local safety bounds and was compacted while preserving your current buffer.',
+        );
+      }
+    }
+
+    latestCallbacks.onContentChange?.(
+      valueLf,
+      getModelAlternativeVersionId(model),
+      getModelUndoRedoState(model),
+    );
+    latestCallbacks.onAfterModelMutated?.();
+  });
+
+  const saveCurrentViewState = () => {
+    if (!activeDocumentId) return;
+    saveRetainedViewStateIfLive(
+      activeDocumentId,
+      activeModel,
+      activeModelGeneration,
+      editor.saveViewState(),
+    );
+  };
+
+  return {
+    updateCallbacks(next) {
+      latestCallbacks = next;
+    },
+    clearPendingDeferredActions,
+    prepareAuthoritativeModel({ documentId, text, languageId, modelRevision, editable }) {
+      if (activeDocumentId && activeDocumentId !== documentId) {
+        saveCurrentViewState();
+        clearPendingDeferredActions();
+      }
+
+      const existingRaw = monaco.editor.getModel(
+        monaco.Uri.parse(`ubgops-ro://document/${encodeURIComponent(documentId)}`),
+      );
+      const existing = existingRaw && !isModelDisposed(existingRaw) ? existingRaw : null;
+      const model = existing ?? ensureDocumentModel(documentId, text, languageId);
+      const meta = getRetainedDocumentMetadata(documentId);
+      const prevRevision = meta.appliedRevision;
+
+      if (!existing) {
+        meta.appliedRevision = modelRevision;
+        meta.undoBytes = 0;
+        meta.undoSteps = 0;
+        meta.lastValidLf = text;
+      } else if (prevRevision !== modelRevision || (!editable && getModelValueLf(model) !== text)) {
+        clearPendingDeferredActions();
+        applyingGuard = true;
+        try {
+          resetModelValueLf(model, text);
+          meta.appliedRevision = modelRevision;
+          meta.undoBytes = 0;
+          meta.undoSteps = 0;
+          meta.lastValidLf = text;
+          if (prevRevision !== undefined && prevRevision !== modelRevision) {
+            meta.viewState = null;
+          }
+        } finally {
+          applyingGuard = false;
+        }
+      } else if (meta.appliedRevision === undefined) {
+        meta.appliedRevision = modelRevision;
+        if (meta.lastValidLf === undefined) {
+          meta.lastValidLf = getModelValueLf(model);
+        }
+      }
+
+      if (model.getLanguageId() !== languageId) {
+        monaco.editor.setModelLanguage(model, languageId);
+      }
+
+      activeDocumentId = documentId;
+      activeModel = model;
+      activeModelGeneration = meta.modelGeneration;
+
+      return {
+        model,
+        modelGeneration: meta.modelGeneration,
+        viewState: meta.viewState,
+      };
+    },
+    saveCurrentViewState,
+    restorePreparedViewState(viewState) {
+      if (viewState) {
+        editor.restoreViewState(viewState);
+      } else {
+        editor.setScrollTop(0);
+        editor.setScrollLeft(0);
+      }
+    },
+    compactActiveModelUndo,
+    undo() {
+      if (!latestCallbacks.editable) return false;
+      const model = editor.getModel();
+      if (!model || !model.canUndo()) return false;
+      editor.trigger('ubgops', 'undo', null);
+      return true;
+    },
+    redo() {
+      if (!latestCallbacks.editable) return false;
+      const model = editor.getModel();
+      if (!model || !model.canRedo()) return false;
+      editor.trigger('ubgops', 'redo', null);
+      return true;
+    },
+    getValueLf() {
+      const model = editor.getModel();
+      return model && !isModelDisposed(model) ? getModelValueLf(model) : null;
+    },
+    getAlternativeVersionId() {
+      const model = editor.getModel();
+      return model && !isModelDisposed(model) ? getModelAlternativeVersionId(model) : null;
+    },
+    syncInitialCursor() {
+      const pos =
+        typeof (editor as { getPosition?: unknown }).getPosition === 'function'
+          ? editor.getPosition()
+          : null;
+      latestCallbacks.onCursorChange?.(
+        pos ? { lineNumber: pos.lineNumber, column: pos.column } : { lineNumber: 1, column: 1 },
+      );
+    },
+    dispose() {
+      clearPendingDeferredActions();
+      saveCurrentViewState();
+      pasteHostElement.removeEventListener('paste', handleCapturePaste, true);
+      keyDownDisposable.dispose();
+      cursorDisposable.dispose();
+      contentDisposable.dispose();
+      activeDocumentId = null;
+      activeModel = null;
+      activeModelGeneration = null;
+    },
+  };
+}
+
+/**
+ * Enforces strict read-only behavior on a Monaco code editor pane through DOM
+ * capture listeners and Monaco keydown interception in addition to `readOnly`/`domReadOnly`.
+ */
+export function attachStrictReadOnlyDomGuards(
+  hostElement: HTMLElement | null,
+  editor: monaco.editor.ICodeEditor,
+): () => void {
+  const blockMutationEvent = (event: Event) => {
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  if (hostElement) {
+    hostElement.addEventListener('paste', blockMutationEvent, true);
+    hostElement.addEventListener('drop', blockMutationEvent, true);
+    hostElement.addEventListener('beforeinput', blockMutationEvent, true);
+    hostElement.addEventListener('cut', blockMutationEvent, true);
+  }
+
+  const keyDisposable = editor.onKeyDown((event) => {
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (event.browserEvent.code === 'KeyH' ||
+        event.browserEvent.code === 'KeyX' ||
+        event.browserEvent.code === 'KeyV')
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  });
+
+  return () => {
+    if (hostElement) {
+      hostElement.removeEventListener('paste', blockMutationEvent, true);
+      hostElement.removeEventListener('drop', blockMutationEvent, true);
+      hostElement.removeEventListener('beforeinput', blockMutationEvent, true);
+      hostElement.removeEventListener('cut', blockMutationEvent, true);
+    }
+    keyDisposable.dispose();
+  };
+}
