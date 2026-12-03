@@ -4037,7 +4037,15 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     ) => {
       if (closeAdmissionFrozenRef.current) return;
       const target = documentsRef.current.find((doc) => doc.id === documentId);
-      if (!target || !target.editable || target.reloadPending || target.editState === 'reloading') {
+      if (
+        !target ||
+        !target.editable ||
+        target.disconnected ||
+        target.editState === 'disconnected' ||
+        target.editState === 'outcomeUnknown' ||
+        target.reloadPending ||
+        target.editState === 'reloading'
+      ) {
         return;
       }
 

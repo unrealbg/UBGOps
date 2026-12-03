@@ -55,6 +55,7 @@ import * as jsonFeature from 'monaco-editor/languages/features/json/register';
 import * as monaco from 'monaco-editor/editor/editor.api';
 import EditorWorker from 'monaco-editor/editor/editor.worker?worker';
 import JsonWorker from 'monaco-editor/languages/features/json/json.worker?worker';
+import type { TextNewline } from '@ubgops/protocol';
 import { registerCustomInfraLanguages } from './customGrammars';
 import { registerTomlLanguage } from './tomlGrammar';
 
@@ -224,6 +225,8 @@ export interface PendingInvalidRecoveryState {
   readonly appliedRevision: number | undefined;
   readonly preInvalidLf: string;
   readonly reason: string | null;
+  readonly newline: TextNewline;
+  readonly bom: boolean;
 }
 
 export interface RetainedDocumentMetadata {
@@ -232,6 +235,8 @@ export interface RetainedDocumentMetadata {
   undoBytes: number;
   undoSteps: number;
   lastValidLf?: string;
+  newline?: TextNewline;
+  bom?: boolean;
   pendingInvalidRecovery?: PendingInvalidRecoveryState | null;
   viewState: monaco.editor.ICodeEditorViewState | null;
 }

@@ -113,6 +113,7 @@ export default function MonacoDiffSurface({
   const snapshotRef = useRef<DiffComputationSnapshot>(createInitialDiffSnapshot('idle', false));
 
   const latestPropsRef = useRef({
+    documentId,
     mode,
     canEditModified,
     newline,
@@ -179,6 +180,7 @@ export default function MonacoDiffSurface({
 
   useEffect(() => {
     latestPropsRef.current = {
+      documentId,
       mode,
       canEditModified,
       newline,
@@ -195,6 +197,7 @@ export default function MonacoDiffSurface({
       onUndoHistoryCompacted,
     };
     liveGuardRef.current?.updateCallbacks({
+      documentId,
       editable: canEditModified && !paneIsolationFailedRef.current,
       newline,
       bom,
@@ -204,6 +207,9 @@ export default function MonacoDiffSurface({
       onBufferGuardRejected,
       onUndoHistoryCompacted,
       onAfterModelMutated: () => {
+        if (latestPropsRef.current.documentId !== documentId) {
+          return;
+        }
         const orig = originalModelRef.current;
         const mod = attachedModifiedModelRef.current;
         if (orig && mod && !isModelDisposed(orig) && !isModelDisposed(mod)) {
@@ -371,6 +377,7 @@ export default function MonacoDiffSurface({
       detachOriginalReadOnly = attachStrictReadOnlyDomGuards(container, originalEditor);
       if (latestPropsRef.current.mode === 'live') {
         liveGuardRef.current = attachCodeEditorGuard(modifiedEditor, container, {
+          documentId: latestPropsRef.current.documentId,
           editable: false,
           newline: latestPropsRef.current.newline,
           bom: latestPropsRef.current.bom,
@@ -391,7 +398,9 @@ export default function MonacoDiffSurface({
     } else {
       detachOriginalReadOnly = attachStrictReadOnlyDomGuards(originalDom, originalEditor);
       if (latestPropsRef.current.mode === 'live') {
+        const mountedDocId = latestPropsRef.current.documentId;
         liveGuardRef.current = attachCodeEditorGuard(modifiedEditor, modifiedDom!, {
+          documentId: mountedDocId,
           editable: effectiveCanEditOnMount,
           newline: latestPropsRef.current.newline,
           bom: latestPropsRef.current.bom,
@@ -401,6 +410,9 @@ export default function MonacoDiffSurface({
           onBufferGuardRejected: latestPropsRef.current.onBufferGuardRejected,
           onUndoHistoryCompacted: latestPropsRef.current.onUndoHistoryCompacted,
           onAfterModelMutated: () => {
+            if (latestPropsRef.current.documentId !== mountedDocId) {
+              return;
+            }
             const orig = originalModelRef.current;
             const mod = attachedModifiedModelRef.current;
             if (orig && mod && !isModelDisposed(orig) && !isModelDisposed(mod)) {
@@ -559,6 +571,8 @@ export default function MonacoDiffSurface({
         languageId,
         modelRevision,
         editable: effectiveCanEdit,
+        newline,
+        bom,
       });
       nextModified = prepared.model;
       restoredViewState = prepared.viewState;
@@ -640,6 +654,8 @@ export default function MonacoDiffSurface({
     languageId,
     modelRevision,
     canEditModified,
+    newline,
+    bom,
     scheduleDiffComputationTracking,
   ]);
 

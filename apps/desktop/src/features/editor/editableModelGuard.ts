@@ -21,6 +21,7 @@ import {
 const utf8Encoder = new TextEncoder();
 
 export interface EditableModelGuardCallbacks {
+  readonly documentId: string;
   readonly editable: boolean;
   readonly newline: TextNewline;
   readonly bom: boolean;
@@ -43,6 +44,7 @@ interface PendingDeferredAction {
   model: monaco.editor.ITextModel;
   modelGeneration: number;
   modelRevision: number | undefined;
+  context: EditableModelGuardCallbacks;
   rejectedVersionId?: number;
   preInvalidLf?: string;
 }
@@ -69,6 +71,8 @@ export interface AttachedCodeEditorGuard {
     languageId: string;
     modelRevision: number;
     editable: boolean;
+    newline: TextNewline;
+    bom: boolean;
   }) => {
     model: monaco.editor.ITextModel;
     modelGeneration: number;
@@ -95,7 +99,7 @@ export function attachCodeEditorGuard(
   pasteHostElement: HTMLElement,
   initialCallbacks: EditableModelGuardCallbacks,
 ): AttachedCodeEditorGuard {
-  let latestCallbacks = initialCallbacks;
+  let activeContext: EditableModelGuardCallbacks = initialCallbacks;
   let activeDocumentId: string | null = null;
   let activeModel: monaco.editor.ITextModel | null = null;
   let activeModelGeneration: number | null = null;
@@ -124,7 +128,9 @@ export function attachCodeEditorGuard(
     expectedModel: monaco.editor.ITextModel | null,
     expectedModelGeneration: number | null,
     expectedRevision: number | undefined,
+    ctx: EditableModelGuardCallbacks | null,
     reason: string,
+    allowCallbacks = true,
   ): boolean => {
     const model = editor.getModel();
     const meta = peekRetainedDocumentMetadata(targetDocId);
@@ -156,24 +162,29 @@ export function attachCodeEditorGuard(
     } finally {
       applyingGuard = false;
     }
-    latestCallbacks.onUndoHistoryCompacted?.(reason);
-    latestCallbacks.onContentChange?.(
-      finalLf,
-      getModelAlternativeVersionId(model),
-      getModelUndoRedoState(model),
-    );
+    const callbackCtx = allowCallbacks && ctx && ctx.documentId === targetDocId ? ctx : null;
+    if (callbackCtx) {
+      callbackCtx.onUndoHistoryCompacted?.(reason);
+      callbackCtx.onContentChange?.(
+        finalLf,
+        getModelAlternativeVersionId(model),
+        getModelUndoRedoState(model),
+      );
+    }
     return true;
   };
 
   const compactActiveModelUndo = (reason: string): boolean => {
-    if (!activeDocumentId) return false;
+    if (!activeDocumentId || activeContext.documentId !== activeDocumentId) return false;
     clearPendingDeferredActions();
     return compactModelUndoNow(
       activeDocumentId,
       activeModel,
       activeModelGeneration,
       undefined,
+      activeContext,
       reason,
+      activeContext.editable,
     );
   };
 
@@ -182,8 +193,10 @@ export function attachCodeEditorGuard(
     targetModel: monaco.editor.ITextModel,
     expectedModelGeneration: number,
     expectedRevision: number | undefined,
+    scheduledCtx: EditableModelGuardCallbacks,
     reason: string,
   ) => {
+    if (scheduledCtx.documentId !== targetDocId) return;
     if (
       pendingCompaction &&
       pendingCompaction.documentId === targetDocId &&
@@ -191,20 +204,34 @@ export function attachCodeEditorGuard(
       pendingCompaction.modelGeneration === expectedModelGeneration &&
       pendingCompaction.modelRevision === expectedRevision
     ) {
+      pendingCompaction.context = scheduledCtx;
       return;
     }
     if (pendingCompaction !== null) {
       window.clearTimeout(pendingCompaction.timerId);
     }
     const timerId = window.setTimeout(() => {
+      const fired = pendingCompaction;
       pendingCompaction = null;
-      if (editor.getModel() !== targetModel || isModelDisposed(targetModel)) return;
+      if (
+        !fired ||
+        fired.documentId !== targetDocId ||
+        editor.getModel() !== targetModel ||
+        isModelDisposed(targetModel) ||
+        activeDocumentId !== targetDocId ||
+        activeContext.documentId !== targetDocId ||
+        !activeContext.editable
+      ) {
+        return;
+      }
       compactModelUndoNow(
         targetDocId,
         targetModel,
         expectedModelGeneration,
         expectedRevision,
+        activeContext,
         reason,
+        true,
       );
     }, 0);
     pendingCompaction = {
@@ -213,6 +240,7 @@ export function attachCodeEditorGuard(
       model: targetModel,
       modelGeneration: expectedModelGeneration,
       modelRevision: expectedRevision,
+      context: scheduledCtx,
     };
   };
 
@@ -222,7 +250,9 @@ export function attachCodeEditorGuard(
     expectedModelGeneration: number,
     expectedRevision: number | undefined,
     preInvalidLf: string,
+    scheduledCtx: EditableModelGuardCallbacks,
   ) => {
+    if (scheduledCtx.documentId !== targetDocId) return;
     if (pendingSanitize !== null) {
       window.clearTimeout(pendingSanitize.timerId);
       pendingSanitize = null;
@@ -234,18 +264,18 @@ export function attachCodeEditorGuard(
         editor.getModel() !== targetModel ||
         isModelDisposed(targetModel) ||
         activeDocumentId !== targetDocId ||
+        activeContext.documentId !== targetDocId ||
+        !activeContext.editable ||
         !meta ||
         meta.modelGeneration !== expectedModelGeneration ||
         meta.appliedRevision !== expectedRevision
       ) {
         return;
       }
+      const docNewline = activeContext.newline;
+      const docBom = activeContext.bom;
       const currentValidLf = getModelValueLf(targetModel);
-      const validation = validateEditableText(
-        currentValidLf,
-        latestCallbacks.newline,
-        latestCallbacks.bom,
-      );
+      const validation = validateEditableText(currentValidLf, docNewline, docBom);
       if (!validation.canHoldLocally) {
         return;
       }
@@ -256,19 +286,11 @@ export function attachCodeEditorGuard(
       try {
         const sanitizedOk = sanitizeModelUndoWithValidText(targetModel, preInvalidLf, currentValidLf);
         let verifiedLf = getModelValueLf(targetModel);
-        let verifiedValid = validateEditableText(
-          verifiedLf,
-          latestCallbacks.newline,
-          latestCallbacks.bom,
-        );
+        let verifiedValid = validateEditableText(verifiedLf, docNewline, docBom);
         if (!sanitizedOk || verifiedLf !== currentValidLf || !verifiedValid.canHoldLocally) {
           resetModelValueLf(targetModel, currentValidLf);
           verifiedLf = getModelValueLf(targetModel);
-          verifiedValid = validateEditableText(
-            verifiedLf,
-            latestCallbacks.newline,
-            latestCallbacks.bom,
-          );
+          verifiedValid = validateEditableText(verifiedLf, docNewline, docBom);
           if (verifiedLf !== currentValidLf || !verifiedValid.canHoldLocally) {
             const fallbackLf = meta.lastValidLf ?? '';
             resetModelValueLf(targetModel, fallbackLf);
@@ -289,14 +311,14 @@ export function attachCodeEditorGuard(
         applyingGuard = false;
       }
       if (rejectedMessage) {
-        latestCallbacks.onBufferGuardRejected?.(rejectedMessage);
+        activeContext.onBufferGuardRejected?.(rejectedMessage);
       }
-      latestCallbacks.onContentChange?.(
+      activeContext.onContentChange?.(
         finalLf,
         getModelAlternativeVersionId(targetModel),
         getModelUndoRedoState(targetModel),
       );
-      latestCallbacks.onAfterModelMutated?.();
+      activeContext.onAfterModelMutated?.();
     }, 0);
     const metaForSanitize = peekRetainedDocumentMetadata(targetDocId);
     if (
@@ -310,6 +332,8 @@ export function attachCodeEditorGuard(
         appliedRevision: expectedRevision,
         preInvalidLf,
         reason: null,
+        newline: scheduledCtx.newline,
+        bom: scheduledCtx.bom,
       };
     }
     pendingSanitize = {
@@ -318,6 +342,7 @@ export function attachCodeEditorGuard(
       model: targetModel,
       modelGeneration: expectedModelGeneration,
       modelRevision: expectedRevision,
+      context: scheduledCtx,
       preInvalidLf,
     };
   };
@@ -329,7 +354,9 @@ export function attachCodeEditorGuard(
     expectedRevision: number | undefined,
     rejectedVersionId: number,
     reason: string | null,
+    scheduledCtx: EditableModelGuardCallbacks,
   ) => {
+    if (scheduledCtx.documentId !== targetDocId) return;
     if (pendingCompaction !== null) {
       window.clearTimeout(pendingCompaction.timerId);
       pendingCompaction = null;
@@ -358,6 +385,8 @@ export function attachCodeEditorGuard(
         editor.getModel() !== targetModel ||
         isModelDisposed(targetModel) ||
         activeDocumentId !== targetDocId ||
+        activeContext.documentId !== targetDocId ||
+        !activeContext.editable ||
         !meta ||
         meta.modelGeneration !== expectedModelGeneration ||
         meta.appliedRevision !== expectedRevision ||
@@ -367,8 +396,8 @@ export function attachCodeEditorGuard(
       }
       const currentValidation = validateEditableText(
         getModelValueLf(targetModel),
-        latestCallbacks.newline,
-        latestCallbacks.bom,
+        activeContext.newline,
+        activeContext.bom,
       );
       if (currentValidation.canHoldLocally) {
         return;
@@ -390,14 +419,14 @@ export function attachCodeEditorGuard(
         applyingGuard = false;
       }
       if (reason) {
-        latestCallbacks.onBufferGuardRejected?.(reason);
+        activeContext.onBufferGuardRejected?.(reason);
       }
-      latestCallbacks.onContentChange?.(
+      activeContext.onContentChange?.(
         revertedLf,
         getModelAlternativeVersionId(targetModel),
         getModelUndoRedoState(targetModel),
       );
-      latestCallbacks.onAfterModelMutated?.();
+      activeContext.onAfterModelMutated?.();
     }, 0);
     const metaForRevert = peekRetainedDocumentMetadata(targetDocId);
     if (
@@ -411,6 +440,8 @@ export function attachCodeEditorGuard(
         appliedRevision: expectedRevision,
         preInvalidLf: preservedPreInvalidLf,
         reason,
+        newline: scheduledCtx.newline,
+        bom: scheduledCtx.bom,
       };
     }
     pendingRevert = {
@@ -419,13 +450,21 @@ export function attachCodeEditorGuard(
       model: targetModel,
       modelGeneration: expectedModelGeneration,
       modelRevision: expectedRevision,
+      context: scheduledCtx,
       rejectedVersionId,
       preInvalidLf: preservedPreInvalidLf,
     };
   };
 
   const handleCapturePaste = (event: ClipboardEvent) => {
-    if (!latestCallbacks.editable || applyingGuard) return;
+    if (
+      !activeDocumentId ||
+      activeContext.documentId !== activeDocumentId ||
+      !activeContext.editable ||
+      applyingGuard
+    ) {
+      return;
+    }
     const model = editor.getModel();
     if (!model) return;
     const rawPaste = event.clipboardData?.getData('text/plain');
@@ -438,22 +477,25 @@ export function attachCodeEditorGuard(
       getModelValueLf(model),
       rawPaste,
       replacedSelections,
-      latestCallbacks.newline,
-      latestCallbacks.bom,
+      activeContext.newline,
+      activeContext.bom,
     );
     if (!gate.allowed) {
       event.preventDefault();
       event.stopPropagation();
       if (gate.reason) {
-        latestCallbacks.onBufferGuardRejected?.(gate.reason);
+        activeContext.onBufferGuardRejected?.(gate.reason);
       }
     }
   };
   pasteHostElement.addEventListener('paste', handleCapturePaste, true);
 
   const keyDownDisposable = editor.onKeyDown((event) => {
+    if (!activeDocumentId || activeContext.documentId !== activeDocumentId) {
+      return;
+    }
     if (
-      !latestCallbacks.editable &&
+      !activeContext.editable &&
       (event.ctrlKey || event.metaKey) &&
       !event.altKey &&
       !event.shiftKey &&
@@ -464,7 +506,7 @@ export function attachCodeEditorGuard(
       return;
     }
     if (
-      latestCallbacks.editable &&
+      activeContext.editable &&
       (event.ctrlKey || event.metaKey) &&
       !event.altKey &&
       !event.shiftKey &&
@@ -472,14 +514,17 @@ export function attachCodeEditorGuard(
     ) {
       event.preventDefault();
       event.stopPropagation();
-      latestCallbacks.onSaveShortcut?.();
+      activeContext.onSaveShortcut?.();
     }
   });
 
   const cursorDisposable =
     typeof (editor as { onDidChangeCursorPosition?: unknown }).onDidChangeCursorPosition === 'function'
       ? editor.onDidChangeCursorPosition((event) => {
-          latestCallbacks.onCursorChange?.({
+          if (!activeDocumentId || activeContext.documentId !== activeDocumentId) {
+            return;
+          }
+          activeContext.onCursorChange?.({
             lineNumber: event.position.lineNumber,
             column: event.position.column,
           });
@@ -487,10 +532,12 @@ export function attachCodeEditorGuard(
       : { dispose: () => {} };
 
   const contentDisposable = editor.onDidChangeModelContent((event) => {
-    if (applyingGuard || !latestCallbacks.editable) return;
-    const model = editor.getModel();
+    if (applyingGuard) return;
     const docId = activeDocumentId;
-    if (!model || isModelDisposed(model) || !docId) return;
+    const ctx = activeContext;
+    if (!docId || ctx.documentId !== docId || !ctx.editable) return;
+    const model = editor.getModel();
+    if (!model || isModelDisposed(model)) return;
 
     const meta = peekRetainedDocumentMetadata(docId);
     const expectedGen = activeModelGeneration;
@@ -498,7 +545,7 @@ export function attachCodeEditorGuard(
       return;
     }
     const valueLf = getModelValueLf(model);
-    const validation = validateEditableText(valueLf, latestCallbacks.newline, latestCallbacks.bom);
+    const validation = validateEditableText(valueLf, ctx.newline, ctx.bom);
     if (!validation.canHoldLocally) {
       scheduleDeferredInvalidRevert(
         docId,
@@ -507,6 +554,7 @@ export function attachCodeEditorGuard(
         meta.appliedRevision,
         getModelVersionToken(model),
         validation.reason,
+        ctx,
       );
       return;
     }
@@ -541,6 +589,7 @@ export function attachCodeEditorGuard(
         meta.modelGeneration,
         meta.appliedRevision,
         preInvalidForSanitize,
+        ctx,
       );
     } else if (
       meta.pendingInvalidRecovery &&
@@ -565,25 +614,28 @@ export function attachCodeEditorGuard(
           model,
           meta.modelGeneration,
           meta.appliedRevision,
+          ctx,
           'Undo history exceeded local safety bounds and was compacted while preserving your current buffer.',
         );
       }
     }
 
-    latestCallbacks.onContentChange?.(
+    ctx.onContentChange?.(
       valueLf,
       getModelAlternativeVersionId(model),
       getModelUndoRedoState(model),
     );
-    latestCallbacks.onAfterModelMutated?.();
+    ctx.onAfterModelMutated?.();
   });
 
   const flushPendingRecoveryForModel = (
     targetDocId: string | null,
     targetModel: monaco.editor.ITextModel | null,
     expectedGen: number | null,
+    ctx: EditableModelGuardCallbacks | null,
     allowCallbacks: boolean,
     allowUnattachedModel = false,
+    emitDiffRetrack = false,
   ) => {
     if (!targetDocId || !targetModel || expectedGen === null || isModelDisposed(targetModel)) {
       return;
@@ -617,12 +669,14 @@ export function attachCodeEditorGuard(
       pendingRevert = null;
     }
 
+    const matchedCtx = ctx && ctx.documentId === targetDocId ? ctx : null;
+    const callbackCtx = allowCallbacks ? matchedCtx : null;
+    const recNewline =
+      activeRev?.context.newline ?? metaRec?.newline ?? matchedCtx?.newline ?? meta.newline ?? 'lf';
+    const recBom = activeRev?.context.bom ?? metaRec?.bom ?? matchedCtx?.bom ?? meta.bom ?? false;
+
     const currentLf = getModelValueLf(targetModel);
-    const currentValidation = validateEditableText(
-      currentLf,
-      latestCallbacks.newline,
-      latestCallbacks.bom,
-    );
+    const currentValidation = validateEditableText(currentLf, recNewline, recBom);
 
     if (activeRev !== null || metaRec?.kind === 'revert' || !currentValidation.canHoldLocally) {
       if (!currentValidation.canHoldLocally) {
@@ -644,16 +698,18 @@ export function attachCodeEditorGuard(
         } finally {
           applyingGuard = false;
         }
-        if (allowCallbacks) {
+        if (callbackCtx) {
           if (rejectReason) {
-            latestCallbacks.onBufferGuardRejected?.(rejectReason);
+            callbackCtx.onBufferGuardRejected?.(rejectReason);
           }
-          latestCallbacks.onContentChange?.(
+          callbackCtx.onContentChange?.(
             revertedLf,
             getModelAlternativeVersionId(targetModel),
             getModelUndoRedoState(targetModel),
           );
-          latestCallbacks.onAfterModelMutated?.();
+          if (emitDiffRetrack) {
+            callbackCtx.onAfterModelMutated?.();
+          }
         }
         return;
       }
@@ -685,12 +741,16 @@ export function attachCodeEditorGuard(
     if (activeSanitize !== null || metaRecAfterRevert?.kind === 'sanitize') {
       const preInvalidLf =
         activeSanitize?.preInvalidLf ?? metaRecAfterRevert?.preInvalidLf ?? meta.lastValidLf ?? '';
+      const sanNewline =
+        activeSanitize?.context.newline ??
+        metaRecAfterRevert?.newline ??
+        matchedCtx?.newline ??
+        meta.newline ??
+        'lf';
+      const sanBom =
+        activeSanitize?.context.bom ?? metaRecAfterRevert?.bom ?? matchedCtx?.bom ?? meta.bom ?? false;
       const currentValidLf = getModelValueLf(targetModel);
-      const validCheck = validateEditableText(
-        currentValidLf,
-        latestCallbacks.newline,
-        latestCallbacks.bom,
-      );
+      const validCheck = validateEditableText(currentValidLf, sanNewline, sanBom);
       if (validCheck.canHoldLocally) {
         const savedState = editorModel === targetModel ? editor.saveViewState() : null;
         applyingGuard = true;
@@ -699,19 +759,11 @@ export function attachCodeEditorGuard(
         try {
           const sanitizedOk = sanitizeModelUndoWithValidText(targetModel, preInvalidLf, currentValidLf);
           let verifiedLf = getModelValueLf(targetModel);
-          let verifiedValid = validateEditableText(
-            verifiedLf,
-            latestCallbacks.newline,
-            latestCallbacks.bom,
-          );
+          let verifiedValid = validateEditableText(verifiedLf, sanNewline, sanBom);
           if (!sanitizedOk || verifiedLf !== currentValidLf || !verifiedValid.canHoldLocally) {
             resetModelValueLf(targetModel, currentValidLf);
             verifiedLf = getModelValueLf(targetModel);
-            verifiedValid = validateEditableText(
-              verifiedLf,
-              latestCallbacks.newline,
-              latestCallbacks.bom,
-            );
+            verifiedValid = validateEditableText(verifiedLf, sanNewline, sanBom);
             if (verifiedLf !== currentValidLf || !verifiedValid.canHoldLocally) {
               const fallbackLf = meta.lastValidLf ?? '';
               resetModelValueLf(targetModel, fallbackLf);
@@ -731,16 +783,18 @@ export function attachCodeEditorGuard(
         } finally {
           applyingGuard = false;
         }
-        if (allowCallbacks) {
+        if (callbackCtx) {
           if (rejectedMessage) {
-            latestCallbacks.onBufferGuardRejected?.(rejectedMessage);
+            callbackCtx.onBufferGuardRejected?.(rejectedMessage);
           }
-          latestCallbacks.onContentChange?.(
+          callbackCtx.onContentChange?.(
             finalLf,
             getModelAlternativeVersionId(targetModel),
             getModelUndoRedoState(targetModel),
           );
-          latestCallbacks.onAfterModelMutated?.();
+          if (emitDiffRetrack) {
+            callbackCtx.onAfterModelMutated?.();
+          }
         }
       }
     }
@@ -752,15 +806,20 @@ export function attachCodeEditorGuard(
       pendingCompaction.modelGeneration === expectedGen &&
       pendingCompaction.modelRevision === meta.appliedRevision
     ) {
-      window.clearTimeout(pendingCompaction.timerId);
+      const firedCompaction = pendingCompaction;
+      window.clearTimeout(firedCompaction.timerId);
       pendingCompaction = null;
-      if (allowCallbacks && editorModel === targetModel) {
+      const compCtx =
+        firedCompaction.context.documentId === targetDocId ? firedCompaction.context : callbackCtx;
+      if (allowCallbacks && compCtx && editorModel === targetModel) {
         compactModelUndoNow(
           targetDocId,
           targetModel,
           expectedGen,
           meta.appliedRevision,
+          compCtx,
           'Undo history exceeded local safety bounds and was compacted while preserving your current buffer.',
+          true,
         );
       }
     }
@@ -778,22 +837,79 @@ export function attachCodeEditorGuard(
 
   return {
     updateCallbacks(next) {
-      const lostEditAuthority = latestCallbacks.editable && !next.editable;
-      latestCallbacks = next;
-      if (lostEditAuthority) {
-        // Close freeze, disconnect, or retirement transitions must settle any pending local
-        // recovery silently on the retained model without emitting edits into a locked registry.
-        flushPendingRecoveryForModel(activeDocumentId, activeModel, activeModelGeneration, false);
+      if (activeDocumentId === null) {
+        activeContext = next;
+        return;
       }
-    },
-    clearPendingDeferredActions,
-    prepareAuthoritativeModel({ documentId, text, languageId, modelRevision, editable }) {
-      if (activeDocumentId && activeDocumentId !== documentId) {
+      if (next.documentId !== activeDocumentId) {
+        // React runs callback updates in an earlier effect than model preparation.
+        // Settle and retire the outgoing document strictly under its own context BEFORE
+        // installing the incoming document's callbacks or encoding metadata.
+        const outgoingCtx = activeContext.documentId === activeDocumentId ? activeContext : null;
         flushPendingRecoveryForModel(
           activeDocumentId,
           activeModel,
           activeModelGeneration,
-          latestCallbacks.editable,
+          outgoingCtx,
+          Boolean(outgoingCtx?.editable),
+          false,
+          false,
+        );
+        saveCurrentViewState();
+        clearPendingDeferredActions();
+        activeDocumentId = null;
+        activeModel = null;
+        activeModelGeneration = null;
+        activeContext = next;
+        return;
+      }
+      const prevCtx = activeContext;
+      const sameDoc = prevCtx.documentId === next.documentId;
+      const lostEditAuthority = sameDoc && prevCtx.editable && !next.editable;
+      const encodingChanged = sameDoc && (prevCtx.newline !== next.newline || prevCtx.bom !== next.bom);
+      if (lostEditAuthority) {
+        // Close freeze, disconnect, or retirement transitions must settle any pending local
+        // recovery silently on the retained model without emitting edits into a locked registry.
+        flushPendingRecoveryForModel(
+          activeDocumentId,
+          activeModel,
+          activeModelGeneration,
+          prevCtx,
+          false,
+          false,
+          false,
+        );
+      } else if (encodingChanged) {
+        // Settle pending recovery under the prior encoding before switching encoding metadata.
+        flushPendingRecoveryForModel(
+          activeDocumentId,
+          activeModel,
+          activeModelGeneration,
+          prevCtx,
+          prevCtx.editable,
+          false,
+          false,
+        );
+      }
+      activeContext = next;
+      const meta = peekRetainedDocumentMetadata(activeDocumentId);
+      if (meta) {
+        meta.newline = next.newline;
+        meta.bom = next.bom;
+      }
+    },
+    clearPendingDeferredActions,
+    prepareAuthoritativeModel({ documentId, text, languageId, modelRevision, editable, newline, bom }) {
+      if (activeDocumentId && activeDocumentId !== documentId) {
+        const outgoingCtx = activeContext.documentId === activeDocumentId ? activeContext : null;
+        flushPendingRecoveryForModel(
+          activeDocumentId,
+          activeModel,
+          activeModelGeneration,
+          outgoingCtx,
+          Boolean(outgoingCtx?.editable),
+          false,
+          false,
         );
         saveCurrentViewState();
         clearPendingDeferredActions();
@@ -812,6 +928,8 @@ export function attachCodeEditorGuard(
         meta.undoBytes = 0;
         meta.undoSteps = 0;
         meta.lastValidLf = text;
+        meta.newline = newline;
+        meta.bom = bom;
         meta.pendingInvalidRecovery = null;
       } else if (prevRevision !== modelRevision || (!editable && getModelValueLf(model) !== text)) {
         clearPendingDeferredActions();
@@ -822,6 +940,8 @@ export function attachCodeEditorGuard(
           meta.undoBytes = 0;
           meta.undoSteps = 0;
           meta.lastValidLf = text;
+          meta.newline = newline;
+          meta.bom = bom;
           meta.pendingInvalidRecovery = null;
           if (prevRevision !== undefined && prevRevision !== modelRevision) {
             meta.viewState = null;
@@ -837,18 +957,34 @@ export function attachCodeEditorGuard(
           }
         }
         const liveVal = getModelValueLf(model);
-        const liveCheck = validateEditableText(liveVal, latestCallbacks.newline, latestCallbacks.bom);
         const retainedRec =
           meta.pendingInvalidRecovery &&
           meta.pendingInvalidRecovery.modelGeneration === meta.modelGeneration &&
           meta.pendingInvalidRecovery.appliedRevision === meta.appliedRevision
             ? meta.pendingInvalidRecovery
             : null;
+        const recNewline = retainedRec?.newline ?? meta.newline ?? newline;
+        const recBom = retainedRec?.bom ?? meta.bom ?? bom;
+        const liveCheck = validateEditableText(liveVal, recNewline, recBom);
         if (!liveCheck.canHoldLocally || retainedRec !== null) {
-          // Belt-and-suspenders guard: a newly mounted Editor or Diff view must never accept
-          // un-reverted invalid bytes or unsanitized tainted undo frames from a prior view.
-          flushPendingRecoveryForModel(documentId, model, meta.modelGeneration, editable, true);
+          // Belt-and-suspenders guard: settle retained recovery strictly under the document's own
+          // encoding metadata and only notify if activeContext currently belongs to this document.
+          const matchedCtx: EditableModelGuardCallbacks =
+            activeContext.documentId === documentId
+              ? { ...activeContext, newline: recNewline, bom: recBom }
+              : { documentId, editable, newline: recNewline, bom: recBom };
+          flushPendingRecoveryForModel(
+            documentId,
+            model,
+            meta.modelGeneration,
+            matchedCtx,
+            editable && activeContext.documentId === documentId,
+            true,
+            false,
+          );
         }
+        meta.newline = newline;
+        meta.bom = bom;
       }
 
       if (model.getLanguageId() !== languageId) {
@@ -876,14 +1012,18 @@ export function attachCodeEditorGuard(
     },
     compactActiveModelUndo,
     undo() {
-      if (!latestCallbacks.editable) return false;
+      if (!activeDocumentId || activeContext.documentId !== activeDocumentId || !activeContext.editable) {
+        return false;
+      }
       const model = editor.getModel();
       if (!model || !model.canUndo()) return false;
       editor.trigger('ubgops', 'undo', null);
       return true;
     },
     redo() {
-      if (!latestCallbacks.editable) return false;
+      if (!activeDocumentId || activeContext.documentId !== activeDocumentId || !activeContext.editable) {
+        return false;
+      }
       const model = editor.getModel();
       if (!model || !model.canRedo()) return false;
       editor.trigger('ubgops', 'redo', null);
@@ -898,20 +1038,26 @@ export function attachCodeEditorGuard(
       return model && !isModelDisposed(model) ? getModelAlternativeVersionId(model) : null;
     },
     syncInitialCursor() {
+      if (!activeDocumentId || activeContext.documentId !== activeDocumentId) return;
       const pos =
         typeof (editor as { getPosition?: unknown }).getPosition === 'function'
           ? editor.getPosition()
           : null;
-      latestCallbacks.onCursorChange?.(
+      activeContext.onCursorChange?.(
         pos ? { lineNumber: pos.lineNumber, column: pos.column } : { lineNumber: 1, column: 1 },
       );
     },
     dispose() {
+      const outgoingCtx =
+        activeDocumentId && activeContext.documentId === activeDocumentId ? activeContext : null;
       flushPendingRecoveryForModel(
         activeDocumentId,
         activeModel,
         activeModelGeneration,
-        latestCallbacks.editable,
+        outgoingCtx,
+        Boolean(outgoingCtx?.editable),
+        false,
+        false,
       );
       clearPendingDeferredActions();
       saveCurrentViewState();

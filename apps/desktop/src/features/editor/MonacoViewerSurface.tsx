@@ -69,6 +69,7 @@ export default function MonacoViewerSurface({
   const guardRef = useRef<AttachedCodeEditorGuard | null>(null);
 
   const latestCallbacksRef = useRef({
+    documentId,
     editable,
     newline,
     bom,
@@ -81,6 +82,7 @@ export default function MonacoViewerSurface({
 
   useEffect(() => {
     const callbacks = {
+      documentId,
       editable,
       newline,
       bom,
@@ -180,6 +182,8 @@ export default function MonacoViewerSurface({
       languageId,
       modelRevision,
       editable,
+      newline,
+      bom,
     });
 
     if (editor.getModel() !== model) {
@@ -187,7 +191,7 @@ export default function MonacoViewerSurface({
       guard.restorePreparedViewState(viewState);
     }
     guard.syncInitialCursor();
-  }, [documentId, modelRevision, text, languageId, editable]);
+  }, [documentId, modelRevision, text, languageId, editable, newline, bom]);
 
   useEffect(() => {
     editorRef.current?.updateOptions({
