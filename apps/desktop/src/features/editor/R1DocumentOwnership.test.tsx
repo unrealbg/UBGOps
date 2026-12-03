@@ -452,7 +452,7 @@ const sessionHost1: SftpSessionInfo = {
   protocolVersion: 3,
   extensions: [],
   limits: baseLimits,
-  rootPath: '/home/deploy',
+  rootPath: '/home/test',
   observationRevision: 1,
 };
 
@@ -516,8 +516,8 @@ describe('02B.3A R1 Document Ownership Integrity Regression Matrix', () => {
   });
 
   it('R1.4A positive: real ReadOnlyEditorProvider + ReadOnlyEditorPanel isolate pending invalid revert across tab switches', async () => {
-    const docA = makeRemoteDoc('srv-a', sessionHost1, '/home/deploy/a.conf', 'A_base\n', 'lf');
-    const docB = makeRemoteDoc('srv-b', sessionHost1, '/home/deploy/b.conf', 'B_base\n', 'lf');
+    const docA = makeRemoteDoc('srv-a', sessionHost1, '/home/test/a.conf', 'A_base\n', 'lf');
+    const docB = makeRemoteDoc('srv-b', sessionHost1, '/home/test/b.conf', 'B_base\n', 'lf');
     vi.mocked(filesApi.openText).mockImplementation(async (_s, p) =>
       p.endsWith('a.conf') ? docA : docB,
     );
@@ -562,8 +562,8 @@ describe('02B.3A R1 Document Ownership Integrity Regression Matrix', () => {
     let tabAId = '';
     let tabBId = '';
     await act(async () => {
-      tabAId = trackDoc((await regApi.openEditableDocument(sessionHost1, '/home/deploy/a.conf'))!.id);
-      tabBId = trackDoc((await regApi.openEditableDocument(sessionHost1, '/home/deploy/b.conf'))!.id);
+      tabAId = trackDoc((await regApi.openEditableDocument(sessionHost1, '/home/test/a.conf'))!.id);
+      tabBId = trackDoc((await regApi.openEditableDocument(sessionHost1, '/home/test/b.conf'))!.id);
       regApi.selectDocument(host.id, tabAId);
     });
 
@@ -1037,7 +1037,7 @@ describe('02B.3A R1 Document Ownership Integrity Regression Matrix', () => {
   });
 
   it('enforces cross-host switching, session retirement, and close freeze isolation in real ReadOnlyEditorProvider + ReadOnlyEditorPanel', async () => {
-    const h1Doc = makeRemoteDoc('srv-h1', sessionHost1, '/home/deploy/h1.conf', 'H1_clean\n', 'lf');
+    const h1Doc = makeRemoteDoc('srv-h1', sessionHost1, '/home/test/h1.conf', 'H1_clean\n', 'lf');
     const h2Doc = makeRemoteDoc('srv-h2', sessionHost2, '/etc/app/h2.conf', 'H2_clean\n', 'crLf');
     vi.mocked(filesApi.openText).mockImplementation(async (s) =>
       s.hostId === host.id ? h1Doc : h2Doc,
@@ -1087,7 +1087,7 @@ describe('02B.3A R1 Document Ownership Integrity Regression Matrix', () => {
     let idH1 = '';
     let idH2 = '';
     await act(async () => {
-      idH1 = trackDoc((await regApi.openEditableDocument(sessionHost1, '/home/deploy/h1.conf'))!.id);
+      idH1 = trackDoc((await regApi.openEditableDocument(sessionHost1, '/home/test/h1.conf'))!.id);
       idH2 = trackDoc((await regApi.openEditableDocument(sessionHost2, '/etc/app/h2.conf'))!.id);
     });
 
