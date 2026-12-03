@@ -45,8 +45,19 @@ const {
     origKeyDownHandlers: new Set<(e: unknown) => void>(),
     modKeyDownHandlers: new Set<(e: unknown) => void>(),
     modContentHandlers: new Set<(e: unknown) => void>(),
+    viewerKeyDownHandlers: new Set<(e: unknown) => void>(),
+    viewerContentHandlers: new Set<(e: unknown) => void>(),
+    boundCodeModel: null as ReturnType<typeof createModel> | null,
+    paneDomMode: 'distinct' as
+      | 'distinct'
+      | 'missing'
+      | 'shared-outer'
+      | 'aliased-child'
+      | 'detached'
+      | 'nested',
     origDom: document.createElement('div'),
     modDom: document.createElement('div'),
+    aliasedDom: document.createElement('div'),
   };
 
   function createModel(uriStr: string, initialText: string, lang: string) {
@@ -171,29 +182,92 @@ vi.mock('./monacoSetup', () => {
       setModelLanguage: vi.fn((m: ReturnType<typeof diffState.createModel>, lang: string) => {
         m.setLanguageIdInternal(lang);
       }),
+      create: vi.fn((_el: HTMLElement) => ({
+        updateOptions: vi.fn(),
+        onKeyDown: vi.fn((cb: (e: unknown) => void) => {
+          diffState.viewerKeyDownHandlers.add(cb);
+          return { dispose: () => diffState.viewerKeyDownHandlers.delete(cb) };
+        }),
+        onDidChangeCursorPosition: vi.fn(() => disposable),
+        onDidChangeModelContent: vi.fn((cb: (e: unknown) => void) => {
+          diffState.viewerContentHandlers.add(cb);
+          return { dispose: () => diffState.viewerContentHandlers.delete(cb) };
+        }),
+        getModel: vi.fn(() => diffState.boundCodeModel),
+        setModel: vi.fn((m: ReturnType<typeof diffState.createModel> | null) => {
+          diffState.boundCodeModel = m;
+        }),
+        getSelections: vi.fn(() => [{ startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 1 }]),
+        getAction: vi.fn(() => ({ run: vi.fn() })),
+        focus: vi.fn(),
+        saveViewState: vi.fn(() => ({ scrollTop: 7 })),
+        restoreViewState: vi.fn(),
+        setScrollTop: vi.fn(),
+        setScrollLeft: vi.fn(),
+        getPosition: vi.fn(() => ({ lineNumber: 1, column: 1 })),
+        layout: vi.fn(),
+        trigger: vi.fn((_source: string, cmd: string) => {
+          const m = diffState.boundCodeModel;
+          if (!m) return;
+          if (cmd === 'undo' && m.simulateUndo()) {
+            for (const h of diffState.viewerContentHandlers) {
+              h({ isUndoing: true, isRedoing: false, changes: [] });
+            }
+          } else if (cmd === 'redo' && m.simulateRedo()) {
+            for (const h of diffState.viewerContentHandlers) {
+              h({ isUndoing: false, isRedoing: true, changes: [] });
+            }
+          }
+        }),
+        dispose: vi.fn(),
+      })),
       createDiffEditor: vi.fn((_el: HTMLElement, opts: Record<string, unknown>) => {
         diffState.diffOptionsHistory.push(opts);
         createDiffEditorMock(opts);
-        _el.appendChild(diffState.origDom);
-        _el.appendChild(diffState.modDom);
-        const originalEditor = {
+        const mode = diffState.paneDomMode;
+        if (mode === 'aliased-child') {
+          _el.appendChild(diffState.aliasedDom);
+        } else if (mode === 'nested') {
+          diffState.origDom.appendChild(diffState.modDom);
+          _el.appendChild(diffState.origDom);
+        } else if (mode === 'detached') {
+          _el.appendChild(diffState.modDom);
+        } else {
+          _el.appendChild(diffState.origDom);
+          _el.appendChild(diffState.modDom);
+        }
+
+        const getOrigContainer = (): HTMLElement | null => {
+          if (mode === 'shared-outer') return _el;
+          if (mode === 'aliased-child') return diffState.aliasedDom;
+          return diffState.origDom;
+        };
+        const getModContainer = (): HTMLElement | null => {
+          if (mode === 'shared-outer') return _el;
+          if (mode === 'aliased-child') return diffState.aliasedDom;
+          return diffState.modDom;
+        };
+
+        const originalEditor: Record<string, unknown> = {
           updateOptions: vi.fn((next: Record<string, unknown>) => {
             Object.assign(diffState.originalOptions, next);
           }),
-          getDomNode: vi.fn(() => (diffState.boundModel ? diffState.origDom : null)),
-          getContainerDomNode: vi.fn(() => diffState.origDom),
+          getDomNode: vi.fn(() => (diffState.boundModel ? getOrigContainer() : null)),
           onKeyDown: vi.fn((cb: (e: unknown) => void) => {
             diffState.origKeyDownHandlers.add(cb);
             return { dispose: () => diffState.origKeyDownHandlers.delete(cb) };
           }),
           getModel: vi.fn(() => diffState.boundModel?.original ?? null),
         };
-        const modifiedEditor = {
+        if (mode !== 'missing') {
+          originalEditor.getContainerDomNode = vi.fn(getOrigContainer);
+        }
+
+        const modifiedEditor: Record<string, unknown> = {
           updateOptions: vi.fn((next: Record<string, unknown>) => {
             Object.assign(diffState.modifiedOptions, next);
           }),
-          getDomNode: vi.fn(() => (diffState.boundModel ? diffState.modDom : null)),
-          getContainerDomNode: vi.fn(() => diffState.modDom),
+          getDomNode: vi.fn(() => (diffState.boundModel ? getModContainer() : null)),
           onKeyDown: vi.fn((cb: (e: unknown) => void) => {
             diffState.modKeyDownHandlers.add(cb);
             return { dispose: () => diffState.modKeyDownHandlers.delete(cb) };
@@ -228,15 +302,39 @@ vi.mock('./monacoSetup', () => {
             }
           }),
         };
+        if (mode !== 'missing') {
+          modifiedEditor.getContainerDomNode = vi.fn(getModContainer);
+        }
 
         return {
           getOriginalEditor: () => originalEditor,
           getModifiedEditor: () => modifiedEditor,
           getModel: vi.fn(() => diffState.boundModel),
-          setModel: vi.fn((model: { original: unknown; modified: unknown } | null) => {
-            diffState.callSequence.push(model === null ? 'diffEditor.setModel(null)' : 'diffEditor.setModel(pair)');
-            diffState.boundModel = model;
-          }),
+          createViewModel: vi.fn((pair: { original: unknown; modified: unknown }) => ({
+            model: pair,
+            dispose: vi.fn(() => {
+              diffState.callSequence.push('diffViewModel.dispose()');
+            }),
+          })),
+          setModel: vi.fn(
+            (
+              modelOrVm:
+                | { original: unknown; modified: unknown }
+                | { model: { original: unknown; modified: unknown } }
+                | null,
+            ) => {
+              if (modelOrVm === null) {
+                diffState.callSequence.push('diffEditor.setModel(null)');
+                diffState.boundModel = null;
+              } else if ('model' in modelOrVm) {
+                diffState.callSequence.push('diffEditor.setModel(viewModel)');
+                diffState.boundModel = modelOrVm.model;
+              } else {
+                diffState.callSequence.push('diffEditor.setModel(pair)');
+                diffState.boundModel = modelOrVm;
+              }
+            },
+          ),
           dispose: vi.fn(() => {
             diffState.callSequence.push('diffEditor.dispose()');
           }),
@@ -320,7 +418,17 @@ vi.mock('./monacoSetup', () => {
         return true;
       },
     ),
-    sanitizeModelUndoWithValidText: vi.fn(() => true),
+    sanitizeModelUndoWithValidText: vi.fn(
+      (m: ReturnType<typeof diffState.createModel>, preInvalidLf: string, currentValidLf: string) => {
+        if (preInvalidLf === currentValidLf) {
+          m.setValue(currentValidLf);
+          return m.getValue() === currentValidLf;
+        }
+        m.setValue(preInvalidLf);
+        m.pushEditOperations([], [{ text: currentValidLf }]);
+        return m.getValue() === currentValidLf;
+      },
+    ),
     disposeReadOnlyModel: vi.fn((docId: string) => {
       diffState.retainedMeta.delete(docId);
       const uri = `ubgops-ro://document/${encodeURIComponent(docId)}`;
@@ -348,6 +456,7 @@ vi.mock('./monacoSetup', () => {
 });
 
 import MonacoDiffSurface, { type MonacoDiffHandle } from './MonacoDiffSurface';
+import MonacoViewerSurface from './MonacoViewerSurface';
 import { getEphemeralDiffModelCount, hasLiveDocumentModel } from './monacoSetup';
 
 describe('MonacoDiffSurface model ownership, guards, async resilience & lifecycle', () => {
@@ -364,6 +473,11 @@ describe('MonacoDiffSurface model ownership, guards, async resilience & lifecycl
     diffState.originalOptions = {};
     diffState.modifiedOptions = {};
     diffState.boundModel = null;
+    diffState.boundCodeModel = null;
+    diffState.paneDomMode = 'distinct';
+    diffState.origDom = document.createElement('div');
+    diffState.modDom = document.createElement('div');
+    diffState.aliasedDom = document.createElement('div');
     diffState.lineChanges = [
       {
         originalStartLineNumber: 1,
@@ -378,6 +492,8 @@ describe('MonacoDiffSurface model ownership, guards, async resilience & lifecycl
     diffState.origKeyDownHandlers.clear();
     diffState.modKeyDownHandlers.clear();
     diffState.modContentHandlers.clear();
+    diffState.viewerKeyDownHandlers.clear();
+    diffState.viewerContentHandlers.clear();
     diffState.resizeCallbacks.clear();
 
     Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
@@ -650,5 +766,320 @@ describe('MonacoDiffSurface model ownership, guards, async resilience & lifecycl
     // Zero ephemeral diff models leaked; retained document model preserved
     expect(getEphemeralDiffModelCount()).toBe(0);
     expect(hasLiveDocumentModel('doc-leak-1')).toBe(true);
+  });
+
+  it('R1: deterministically flushes pending invalid-edit revert & sanitize across Editor<->Diff, doc switch, and edit lock transitions without resurrection', () => {
+    const onRejected = vi.fn();
+    const onChange = vi.fn();
+
+    // 1. Invalid edit -> same-turn Editor-to-Diff transition (no 0ms timer flush first)
+    const v1 = render(
+      <MonacoViewerSurface
+        documentId="r1-e2d"
+        text={'clean\n'}
+        languageId="plaintext"
+        fontSize={13}
+        wordWrap="off"
+        ariaLabel="Editor R1"
+        editable={true}
+        onContentChange={onChange}
+        onBufferGuardRejected={onRejected}
+      />,
+    );
+    const m1 = diffState.boundCodeModel!;
+    act(() => {
+      m1.simulateUserEdit('clean\0invalid');
+      for (const h of diffState.viewerContentHandlers) {
+        h({ isUndoing: false, isRedoing: false, changes: [{ text: '\0invalid', rangeLength: 0 }] });
+      }
+    });
+    v1.unmount();
+
+    const diffRef = createRef<MonacoDiffHandle>();
+    const d1 = render(
+      <MonacoDiffSurface
+        mode="live"
+        documentId="r1-e2d"
+        originalText={'clean\n'}
+        modifiedText={'clean\n'}
+        languageId="plaintext"
+        fontSize={13}
+        wordWrap="off"
+        ariaLabel="Diff R1"
+        diffRef={diffRef}
+        editable={true}
+        onContentChange={onChange}
+        onBufferGuardRejected={onRejected}
+      />,
+    );
+    expect((diffState.boundModel?.modified as { getValue: () => string }).getValue()).toBe('clean\n');
+    expect(diffRef.current?.getValueLf()).toBe('clean\n');
+    expect(onRejected).toHaveBeenCalled();
+
+    // 2. Invalid edit (>1.5 MiB) -> same-turn Diff-to-Editor transition
+    onRejected.mockClear();
+    act(() => {
+      (diffState.boundModel?.modified as ReturnType<typeof diffState.createModel>).simulateUserEdit(
+        'z'.repeat(1_600_000),
+      );
+      for (const h of diffState.modContentHandlers) {
+        h({ isUndoing: false, isRedoing: false, changes: [{ text: 'z', rangeLength: 0 }] });
+      }
+    });
+    d1.unmount();
+
+    const vBack = render(
+      <MonacoViewerSurface
+        documentId="r1-e2d"
+        text={'clean\n'}
+        languageId="plaintext"
+        fontSize={13}
+        wordWrap="off"
+        ariaLabel="Editor Back R1"
+        editable={true}
+        onContentChange={onChange}
+        onBufferGuardRejected={onRejected}
+      />,
+    );
+    expect(diffState.boundCodeModel?.getValue()).toBe('clean\n');
+    expect(onRejected).toHaveBeenCalled();
+    vBack.unmount();
+
+    // 3. Invalid edit followed immediately by valid edit (pending sanitize) -> same-turn Editor->Diff -> Undo/Redo
+    const vSan = render(
+      <MonacoViewerSurface
+        documentId="r1-san"
+        text={'base\n'}
+        languageId="plaintext"
+        fontSize={13}
+        wordWrap="off"
+        ariaLabel="Sanitize Editor"
+        editable={true}
+        onContentChange={onChange}
+        onBufferGuardRejected={onRejected}
+      />,
+    );
+    const mSan = diffState.boundCodeModel!;
+    act(() => {
+      mSan.simulateUserEdit('base\0bad');
+      for (const h of diffState.viewerContentHandlers) {
+        h({ isUndoing: false, isRedoing: false, changes: [{ text: '\0bad', rangeLength: 0 }] });
+      }
+      mSan.simulateUserEdit('validAfterBad\n');
+      for (const h of diffState.viewerContentHandlers) {
+        h({ isUndoing: false, isRedoing: false, changes: [{ text: 'validAfterBad\n', rangeLength: 0 }] });
+      }
+    });
+    vSan.unmount();
+
+    const sanDiffRef = createRef<MonacoDiffHandle>();
+    const dSan = render(
+      <MonacoDiffSurface
+        mode="live"
+        documentId="r1-san"
+        originalText={'base\n'}
+        modifiedText={'validAfterBad\n'}
+        languageId="plaintext"
+        fontSize={13}
+        wordWrap="off"
+        ariaLabel="Sanitize Diff"
+        diffRef={sanDiffRef}
+        editable={true}
+        onContentChange={onChange}
+        onBufferGuardRejected={onRejected}
+      />,
+    );
+    expect(sanDiffRef.current?.getValueLf()).toBe('validAfterBad\n');
+    act(() => {
+      expect(sanDiffRef.current?.undo()).toBe(true);
+    });
+    // Undo must restore valid baseline 'base\n', NEVER 'base\0bad'
+    expect(sanDiffRef.current?.getValueLf()).toBe('base\n');
+    act(() => {
+      expect(sanDiffRef.current?.redo()).toBe(true);
+    });
+    expect(sanDiffRef.current?.getValueLf()).toBe('validAfterBad\n');
+
+    // Stale timers must not overwrite valid intervening edit
+    act(() => {
+      vi.runOnlyPendingTimers();
+    });
+    expect(sanDiffRef.current?.getValueLf()).toBe('validAfterBad\n');
+
+    // 4. Document switch during pending invalid recovery restores old doc without touching new doc
+    act(() => {
+      (diffState.boundModel?.modified as ReturnType<typeof diffState.createModel>).simulateUserEdit(
+        'validAfterBad\0evil',
+      );
+      for (const h of diffState.modContentHandlers) {
+        h({ isUndoing: false, isRedoing: false, changes: [{ text: '\0evil', rangeLength: 0 }] });
+      }
+    });
+    dSan.rerender(
+      <MonacoDiffSurface
+        mode="live"
+        documentId="r1-other"
+        originalText={'other\n'}
+        modifiedText={'other\n'}
+        languageId="plaintext"
+        fontSize={13}
+        wordWrap="off"
+        ariaLabel="Other Diff"
+        diffRef={sanDiffRef}
+        editable={true}
+        onContentChange={onChange}
+        onBufferGuardRejected={onRejected}
+      />,
+    );
+    expect(
+      diffState.retainedModels.get('ubgops-ro://document/r1-san')?.getValue(),
+    ).toBe('validAfterBad\n');
+    expect(
+      diffState.retainedModels.get('ubgops-ro://document/r1-other')?.getValue(),
+    ).toBe('other\n');
+
+    // 5. Close freeze / session retirement (editable true -> false) restores valid model silently without onContentChange
+    onChange.mockClear();
+    act(() => {
+      (diffState.boundModel?.modified as ReturnType<typeof diffState.createModel>).simulateUserEdit(
+        'other\0freeze',
+      );
+      for (const h of diffState.modContentHandlers) {
+        h({ isUndoing: false, isRedoing: false, changes: [{ text: '\0freeze', rangeLength: 0 }] });
+      }
+    });
+    dSan.rerender(
+      <MonacoDiffSurface
+        mode="live"
+        documentId="r1-other"
+        originalText={'other\n'}
+        modifiedText={'other\n'}
+        languageId="plaintext"
+        fontSize={13}
+        wordWrap="off"
+        ariaLabel="Other Diff"
+        diffRef={sanDiffRef}
+        editable={false}
+        onContentChange={onChange}
+        onBufferGuardRejected={onRejected}
+      />,
+    );
+    expect(
+      diffState.retainedModels.get('ubgops-ro://document/r1-other')?.getValue(),
+    ).toBe('other\n');
+    expect(onChange).not.toHaveBeenCalled();
+    dSan.unmount();
+  });
+
+  it('R2: disposes superseded IDiffEditorViewModel synchronously before disposing ephemeral diff models', () => {
+    const view = render(
+      <MonacoDiffSurface
+        mode="live"
+        documentId="r2-doc-1"
+        originalText={'a\n'}
+        modifiedText={'b\n'}
+        languageId="plaintext"
+        fontSize={13}
+        wordWrap="off"
+        ariaLabel="R2"
+        editable={true}
+      />,
+    );
+
+    diffState.callSequence = [];
+    view.rerender(
+      <MonacoDiffSurface
+        mode="live"
+        documentId="r2-doc-2"
+        originalText={'c\n'}
+        modifiedText={'d\n'}
+        languageId="plaintext"
+        fontSize={13}
+        wordWrap="off"
+        ariaLabel="R2"
+        editable={true}
+      />,
+    );
+
+    const setVmIdx = diffState.callSequence.indexOf('diffEditor.setModel(viewModel)');
+    const vmDisposeIdx = diffState.callSequence.indexOf('diffViewModel.dispose()');
+    const ephemDisposeIdx = diffState.callSequence.findIndex((s) => s.startsWith('disposeEphemeral('));
+    expect(setVmIdx).toBeGreaterThan(-1);
+    expect(vmDisposeIdx).toBeGreaterThan(setVmIdx);
+    expect(ephemDisposeIdx).toBeGreaterThan(vmDisposeIdx);
+
+    diffState.callSequence = [];
+    view.unmount();
+    const nullIdx = diffState.callSequence.indexOf('diffEditor.setModel(null)');
+    const vmUnmountDisposeIdx = diffState.callSequence.indexOf('diffViewModel.dispose()');
+    const editorDisposeIdx = diffState.callSequence.indexOf('diffEditor.dispose()');
+    const unmtEphemIdx = diffState.callSequence.findIndex((s) => s.startsWith('disposeEphemeral('));
+    expect(nullIdx).toBeGreaterThan(-1);
+    expect(vmUnmountDisposeIdx).toBeGreaterThan(nullIdx);
+    expect(editorDisposeIdx).toBeGreaterThan(vmUnmountDisposeIdx);
+    expect(unmtEphemIdx).toBeGreaterThan(editorDisposeIdx);
+  });
+
+  it('R3: fails closed (read-only) whenever diff pane DOM containers alias outer container, alias each other, go missing, detach, or nest', () => {
+    const unsafeModes = ['shared-outer', 'aliased-child', 'missing', 'detached', 'nested'] as const;
+    for (const mode of unsafeModes) {
+      diffState.origDom = document.createElement('div');
+      diffState.modDom = document.createElement('div');
+      diffState.aliasedDom = document.createElement('div');
+      diffState.paneDomMode = mode;
+
+      const onRejected = vi.fn();
+      const diffRef = createRef<MonacoDiffHandle>();
+      const { container, unmount } = render(
+        <MonacoDiffSurface
+          mode="live"
+          documentId={`r3-${mode}`}
+          originalText={'orig\n'}
+          modifiedText={'orig\n'}
+          languageId="plaintext"
+          fontSize={13}
+          wordWrap="off"
+          ariaLabel={`R3 ${mode}`}
+          diffRef={diffRef}
+          editable={true}
+          onBufferGuardRejected={onRejected}
+        />,
+      );
+
+      const surface = container.querySelector('[data-testid="monaco-diff-surface"]')!;
+      expect(surface).toHaveAttribute('data-pane-isolation', 'failed-closed');
+      expect(diffState.originalOptions.readOnly).toBe(true);
+      expect(diffState.originalOptions.domReadOnly).toBe(true);
+      expect(diffState.modifiedOptions.readOnly).toBe(true);
+      expect(diffState.modifiedOptions.domReadOnly).toBe(true);
+      expect(diffRef.current?.undo()).toBe(false);
+      expect(diffRef.current?.redo()).toBe(false);
+      expect(onRejected).toHaveBeenCalled();
+      unmount();
+    }
+
+    // Valid distinct panes verify isolation & keep modified pane editable
+    diffState.origDom = document.createElement('div');
+    diffState.modDom = document.createElement('div');
+    diffState.paneDomMode = 'distinct';
+    const { container, unmount } = render(
+      <MonacoDiffSurface
+        mode="live"
+        documentId="r3-valid"
+        originalText={'orig\n'}
+        modifiedText={'orig\n'}
+        languageId="plaintext"
+        fontSize={13}
+        wordWrap="off"
+        ariaLabel="R3 valid"
+        editable={true}
+      />,
+    );
+    expect(container.querySelector('[data-testid="monaco-diff-surface"]')).toHaveAttribute(
+      'data-pane-isolation',
+      'verified',
+    );
+    expect(diffState.modifiedOptions.readOnly).toBe(false);
+    unmount();
   });
 });

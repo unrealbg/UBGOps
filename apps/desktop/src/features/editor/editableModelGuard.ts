@@ -152,6 +152,7 @@ export function attachCodeEditorGuard(
       meta.undoBytes = 0;
       meta.undoSteps = 0;
       meta.lastValidLf = finalLf;
+      meta.pendingInvalidRecovery = null;
     } finally {
       applyingGuard = false;
     }
@@ -283,6 +284,7 @@ export function attachCodeEditorGuard(
         meta.lastValidLf = finalLf;
         meta.undoSteps = preInvalidLf === finalLf ? 0 : 1;
         meta.undoBytes = preInvalidLf === finalLf ? 0 : utf8Encoder.encode(finalLf).length;
+        meta.pendingInvalidRecovery = null;
       } finally {
         applyingGuard = false;
       }
@@ -296,6 +298,20 @@ export function attachCodeEditorGuard(
       );
       latestCallbacks.onAfterModelMutated?.();
     }, 0);
+    const metaForSanitize = peekRetainedDocumentMetadata(targetDocId);
+    if (
+      metaForSanitize &&
+      metaForSanitize.modelGeneration === expectedModelGeneration &&
+      metaForSanitize.appliedRevision === expectedRevision
+    ) {
+      metaForSanitize.pendingInvalidRecovery = {
+        kind: 'sanitize',
+        modelGeneration: expectedModelGeneration,
+        appliedRevision: expectedRevision,
+        preInvalidLf,
+        reason: null,
+      };
+    }
     pendingSanitize = {
       timerId,
       documentId: targetDocId,
@@ -369,6 +385,7 @@ export function attachCodeEditorGuard(
         meta.lastValidLf = revertedLf;
         meta.undoBytes = 0;
         meta.undoSteps = 0;
+        meta.pendingInvalidRecovery = null;
       } finally {
         applyingGuard = false;
       }
@@ -382,6 +399,20 @@ export function attachCodeEditorGuard(
       );
       latestCallbacks.onAfterModelMutated?.();
     }, 0);
+    const metaForRevert = peekRetainedDocumentMetadata(targetDocId);
+    if (
+      metaForRevert &&
+      metaForRevert.modelGeneration === expectedModelGeneration &&
+      metaForRevert.appliedRevision === expectedRevision
+    ) {
+      metaForRevert.pendingInvalidRecovery = {
+        kind: 'revert',
+        modelGeneration: expectedModelGeneration,
+        appliedRevision: expectedRevision,
+        preInvalidLf: preservedPreInvalidLf,
+        reason,
+      };
+    }
     pendingRevert = {
       timerId,
       documentId: targetDocId,
@@ -481,6 +512,7 @@ export function attachCodeEditorGuard(
     }
 
     const obsoleteRevert = pendingRevert;
+    const metaRecovery = meta.pendingInvalidRecovery;
     let preInvalidForSanitize: string | null = null;
     if (
       obsoleteRevert &&
@@ -491,6 +523,13 @@ export function attachCodeEditorGuard(
       window.clearTimeout(obsoleteRevert.timerId);
       pendingRevert = null;
       preInvalidForSanitize = obsoleteRevert.preInvalidLf ?? meta.lastValidLf ?? '';
+    } else if (
+      metaRecovery &&
+      metaRecovery.kind === 'revert' &&
+      metaRecovery.modelGeneration === meta.modelGeneration &&
+      metaRecovery.appliedRevision === meta.appliedRevision
+    ) {
+      preInvalidForSanitize = metaRecovery.preInvalidLf;
     }
 
     meta.lastValidLf = valueLf;
@@ -503,6 +542,13 @@ export function attachCodeEditorGuard(
         meta.appliedRevision,
         preInvalidForSanitize,
       );
+    } else if (
+      meta.pendingInvalidRecovery &&
+      meta.pendingInvalidRecovery.kind === 'revert' &&
+      meta.pendingInvalidRecovery.modelGeneration === meta.modelGeneration &&
+      meta.pendingInvalidRecovery.appliedRevision === meta.appliedRevision
+    ) {
+      meta.pendingInvalidRecovery = null;
     }
 
     if (!event.isUndoing && !event.isRedoing) {
@@ -532,6 +578,194 @@ export function attachCodeEditorGuard(
     latestCallbacks.onAfterModelMutated?.();
   });
 
+  const flushPendingRecoveryForModel = (
+    targetDocId: string | null,
+    targetModel: monaco.editor.ITextModel | null,
+    expectedGen: number | null,
+    allowCallbacks: boolean,
+    allowUnattachedModel = false,
+  ) => {
+    if (!targetDocId || !targetModel || expectedGen === null || isModelDisposed(targetModel)) {
+      return;
+    }
+    const meta = peekRetainedDocumentMetadata(targetDocId);
+    if (!meta || meta.modelGeneration !== expectedGen) {
+      return;
+    }
+    const editorModel = editor.getModel();
+    if (!allowUnattachedModel && editorModel !== null && editorModel !== targetModel) {
+      return;
+    }
+
+    const activeRev =
+      pendingRevert &&
+      pendingRevert.documentId === targetDocId &&
+      pendingRevert.model === targetModel &&
+      pendingRevert.modelGeneration === expectedGen &&
+      pendingRevert.modelRevision === meta.appliedRevision
+        ? pendingRevert
+        : null;
+    const metaRec =
+      meta.pendingInvalidRecovery &&
+      meta.pendingInvalidRecovery.modelGeneration === expectedGen &&
+      meta.pendingInvalidRecovery.appliedRevision === meta.appliedRevision
+        ? meta.pendingInvalidRecovery
+        : null;
+
+    if (activeRev !== null) {
+      window.clearTimeout(activeRev.timerId);
+      pendingRevert = null;
+    }
+
+    const currentLf = getModelValueLf(targetModel);
+    const currentValidation = validateEditableText(
+      currentLf,
+      latestCallbacks.newline,
+      latestCallbacks.bom,
+    );
+
+    if (activeRev !== null || metaRec?.kind === 'revert' || !currentValidation.canHoldLocally) {
+      if (!currentValidation.canHoldLocally) {
+        const preInvalidLf = activeRev?.preInvalidLf ?? metaRec?.preInvalidLf ?? meta.lastValidLf ?? '';
+        const rejectReason = metaRec?.reason ?? currentValidation.reason;
+        const savedState = editorModel === targetModel ? editor.saveViewState() : null;
+        applyingGuard = true;
+        let revertedLf: string;
+        try {
+          resetModelValueLf(targetModel, preInvalidLf);
+          if (savedState) {
+            editor.restoreViewState(savedState);
+          }
+          revertedLf = getModelValueLf(targetModel);
+          meta.lastValidLf = revertedLf;
+          meta.undoBytes = 0;
+          meta.undoSteps = 0;
+          meta.pendingInvalidRecovery = null;
+        } finally {
+          applyingGuard = false;
+        }
+        if (allowCallbacks) {
+          if (rejectReason) {
+            latestCallbacks.onBufferGuardRejected?.(rejectReason);
+          }
+          latestCallbacks.onContentChange?.(
+            revertedLf,
+            getModelAlternativeVersionId(targetModel),
+            getModelUndoRedoState(targetModel),
+          );
+          latestCallbacks.onAfterModelMutated?.();
+        }
+        return;
+      }
+      if (metaRec?.kind === 'revert') {
+        meta.pendingInvalidRecovery = null;
+      }
+    }
+
+    const activeSanitize =
+      pendingSanitize &&
+      pendingSanitize.documentId === targetDocId &&
+      pendingSanitize.model === targetModel &&
+      pendingSanitize.modelGeneration === expectedGen &&
+      pendingSanitize.modelRevision === meta.appliedRevision
+        ? pendingSanitize
+        : null;
+    const metaRecAfterRevert =
+      meta.pendingInvalidRecovery &&
+      meta.pendingInvalidRecovery.modelGeneration === expectedGen &&
+      meta.pendingInvalidRecovery.appliedRevision === meta.appliedRevision
+        ? meta.pendingInvalidRecovery
+        : null;
+
+    if (activeSanitize !== null) {
+      window.clearTimeout(activeSanitize.timerId);
+      pendingSanitize = null;
+    }
+
+    if (activeSanitize !== null || metaRecAfterRevert?.kind === 'sanitize') {
+      const preInvalidLf =
+        activeSanitize?.preInvalidLf ?? metaRecAfterRevert?.preInvalidLf ?? meta.lastValidLf ?? '';
+      const currentValidLf = getModelValueLf(targetModel);
+      const validCheck = validateEditableText(
+        currentValidLf,
+        latestCallbacks.newline,
+        latestCallbacks.bom,
+      );
+      if (validCheck.canHoldLocally) {
+        const savedState = editorModel === targetModel ? editor.saveViewState() : null;
+        applyingGuard = true;
+        let rejectedMessage: string | null = null;
+        let finalLf: string;
+        try {
+          const sanitizedOk = sanitizeModelUndoWithValidText(targetModel, preInvalidLf, currentValidLf);
+          let verifiedLf = getModelValueLf(targetModel);
+          let verifiedValid = validateEditableText(
+            verifiedLf,
+            latestCallbacks.newline,
+            latestCallbacks.bom,
+          );
+          if (!sanitizedOk || verifiedLf !== currentValidLf || !verifiedValid.canHoldLocally) {
+            resetModelValueLf(targetModel, currentValidLf);
+            verifiedLf = getModelValueLf(targetModel);
+            verifiedValid = validateEditableText(
+              verifiedLf,
+              latestCallbacks.newline,
+              latestCallbacks.bom,
+            );
+            if (verifiedLf !== currentValidLf || !verifiedValid.canHoldLocally) {
+              const fallbackLf = meta.lastValidLf ?? '';
+              resetModelValueLf(targetModel, fallbackLf);
+              verifiedLf = getModelValueLf(targetModel);
+              rejectedMessage =
+                'Editor sanitization detected a buffer mismatch and restored the last verified content.';
+            }
+          }
+          if (savedState) {
+            editor.restoreViewState(savedState);
+          }
+          finalLf = verifiedLf;
+          meta.lastValidLf = finalLf;
+          meta.undoSteps = preInvalidLf === finalLf ? 0 : 1;
+          meta.undoBytes = preInvalidLf === finalLf ? 0 : utf8Encoder.encode(finalLf).length;
+          meta.pendingInvalidRecovery = null;
+        } finally {
+          applyingGuard = false;
+        }
+        if (allowCallbacks) {
+          if (rejectedMessage) {
+            latestCallbacks.onBufferGuardRejected?.(rejectedMessage);
+          }
+          latestCallbacks.onContentChange?.(
+            finalLf,
+            getModelAlternativeVersionId(targetModel),
+            getModelUndoRedoState(targetModel),
+          );
+          latestCallbacks.onAfterModelMutated?.();
+        }
+      }
+    }
+
+    if (
+      pendingCompaction &&
+      pendingCompaction.documentId === targetDocId &&
+      pendingCompaction.model === targetModel &&
+      pendingCompaction.modelGeneration === expectedGen &&
+      pendingCompaction.modelRevision === meta.appliedRevision
+    ) {
+      window.clearTimeout(pendingCompaction.timerId);
+      pendingCompaction = null;
+      if (allowCallbacks && editorModel === targetModel) {
+        compactModelUndoNow(
+          targetDocId,
+          targetModel,
+          expectedGen,
+          meta.appliedRevision,
+          'Undo history exceeded local safety bounds and was compacted while preserving your current buffer.',
+        );
+      }
+    }
+  };
+
   const saveCurrentViewState = () => {
     if (!activeDocumentId) return;
     saveRetainedViewStateIfLive(
@@ -544,11 +778,23 @@ export function attachCodeEditorGuard(
 
   return {
     updateCallbacks(next) {
+      const lostEditAuthority = latestCallbacks.editable && !next.editable;
       latestCallbacks = next;
+      if (lostEditAuthority) {
+        // Close freeze, disconnect, or retirement transitions must settle any pending local
+        // recovery silently on the retained model without emitting edits into a locked registry.
+        flushPendingRecoveryForModel(activeDocumentId, activeModel, activeModelGeneration, false);
+      }
     },
     clearPendingDeferredActions,
     prepareAuthoritativeModel({ documentId, text, languageId, modelRevision, editable }) {
       if (activeDocumentId && activeDocumentId !== documentId) {
+        flushPendingRecoveryForModel(
+          activeDocumentId,
+          activeModel,
+          activeModelGeneration,
+          latestCallbacks.editable,
+        );
         saveCurrentViewState();
         clearPendingDeferredActions();
       }
@@ -566,6 +812,7 @@ export function attachCodeEditorGuard(
         meta.undoBytes = 0;
         meta.undoSteps = 0;
         meta.lastValidLf = text;
+        meta.pendingInvalidRecovery = null;
       } else if (prevRevision !== modelRevision || (!editable && getModelValueLf(model) !== text)) {
         clearPendingDeferredActions();
         applyingGuard = true;
@@ -575,16 +822,32 @@ export function attachCodeEditorGuard(
           meta.undoBytes = 0;
           meta.undoSteps = 0;
           meta.lastValidLf = text;
+          meta.pendingInvalidRecovery = null;
           if (prevRevision !== undefined && prevRevision !== modelRevision) {
             meta.viewState = null;
           }
         } finally {
           applyingGuard = false;
         }
-      } else if (meta.appliedRevision === undefined) {
-        meta.appliedRevision = modelRevision;
-        if (meta.lastValidLf === undefined) {
-          meta.lastValidLf = getModelValueLf(model);
+      } else {
+        if (meta.appliedRevision === undefined) {
+          meta.appliedRevision = modelRevision;
+          if (meta.lastValidLf === undefined) {
+            meta.lastValidLf = getModelValueLf(model);
+          }
+        }
+        const liveVal = getModelValueLf(model);
+        const liveCheck = validateEditableText(liveVal, latestCallbacks.newline, latestCallbacks.bom);
+        const retainedRec =
+          meta.pendingInvalidRecovery &&
+          meta.pendingInvalidRecovery.modelGeneration === meta.modelGeneration &&
+          meta.pendingInvalidRecovery.appliedRevision === meta.appliedRevision
+            ? meta.pendingInvalidRecovery
+            : null;
+        if (!liveCheck.canHoldLocally || retainedRec !== null) {
+          // Belt-and-suspenders guard: a newly mounted Editor or Diff view must never accept
+          // un-reverted invalid bytes or unsanitized tainted undo frames from a prior view.
+          flushPendingRecoveryForModel(documentId, model, meta.modelGeneration, editable, true);
         }
       }
 
@@ -644,6 +907,12 @@ export function attachCodeEditorGuard(
       );
     },
     dispose() {
+      flushPendingRecoveryForModel(
+        activeDocumentId,
+        activeModel,
+        activeModelGeneration,
+        latestCallbacks.editable,
+      );
       clearPendingDeferredActions();
       saveCurrentViewState();
       pasteHostElement.removeEventListener('paste', handleCapturePaste, true);
@@ -655,6 +924,33 @@ export function attachCodeEditorGuard(
       activeModelGeneration = null;
     },
   };
+}
+
+/**
+ * Validates that original and modified diff pane container elements exist inside the
+ * outer diff container, do not alias the outer container, and do not alias or nest each other.
+ */
+export function validateDiffPaneDomIsolation(
+  outerContainer: HTMLElement,
+  originalDom: HTMLElement | null,
+  modifiedDom: HTMLElement | null,
+): { isolated: boolean; reason: string | null } {
+  if (!originalDom || !modifiedDom) {
+    return { isolated: false, reason: 'missing pane container' };
+  }
+  if (originalDom === outerContainer || modifiedDom === outerContainer) {
+    return { isolated: false, reason: 'pane aliases outer container' };
+  }
+  if (originalDom === modifiedDom) {
+    return { isolated: false, reason: 'original and modified panes share one DOM container' };
+  }
+  if (!outerContainer.contains(originalDom) || !outerContainer.contains(modifiedDom)) {
+    return { isolated: false, reason: 'pane container is detached from diff surface host' };
+  }
+  if (originalDom.contains(modifiedDom) || modifiedDom.contains(originalDom)) {
+    return { isolated: false, reason: 'pane containers are nested inside each other' };
+  }
+  return { isolated: true, reason: null };
 }
 
 /**

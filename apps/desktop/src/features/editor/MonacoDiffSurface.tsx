@@ -10,6 +10,7 @@ import {
   attachCodeEditorGuard,
   attachStrictReadOnlyDomGuards,
   isModelDisposed,
+  validateDiffPaneDomIsolation,
   type AttachedCodeEditorGuard,
 } from './editableModelGuard';
 import {
@@ -97,6 +98,8 @@ export default function MonacoDiffSurface({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const diffEditorRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
+  const diffViewModelRef = useRef<monaco.editor.IDiffEditorViewModel | null>(null);
+  const paneIsolationFailedRef = useRef(false);
   const liveGuardRef = useRef<AttachedCodeEditorGuard | null>(null);
   const originalModelRef = useRef<monaco.editor.ITextModel | null>(null);
   const boundOriginalTextRef = useRef<string | null>(null);
@@ -192,7 +195,7 @@ export default function MonacoDiffSurface({
       onUndoHistoryCompacted,
     };
     liveGuardRef.current?.updateCallbacks({
-      editable: canEditModified,
+      editable: canEditModified && !paneIsolationFailedRef.current,
       newline,
       bom,
       onContentChange,
@@ -217,7 +220,7 @@ export default function MonacoDiffSurface({
         void diffEditorRef.current?.getModifiedEditor().getAction('actions.find')?.run();
       },
       openReplace: () => {
-        if (!latestPropsRef.current.canEditModified) return;
+        if (!latestPropsRef.current.canEditModified || paneIsolationFailedRef.current) return;
         void diffEditorRef.current
           ?.getModifiedEditor()
           .getAction('editor.action.startFindReplaceAction')
@@ -227,15 +230,15 @@ export default function MonacoDiffSurface({
         diffEditorRef.current?.getModifiedEditor().focus();
       },
       undo: () => {
-        if (!latestPropsRef.current.canEditModified) return false;
+        if (!latestPropsRef.current.canEditModified || paneIsolationFailedRef.current) return false;
         return liveGuardRef.current?.undo() ?? false;
       },
       redo: () => {
-        if (!latestPropsRef.current.canEditModified) return false;
+        if (!latestPropsRef.current.canEditModified || paneIsolationFailedRef.current) return false;
         return liveGuardRef.current?.redo() ?? false;
       },
       compactUndoHistory: () => {
-        if (!latestPropsRef.current.canEditModified) return false;
+        if (!latestPropsRef.current.canEditModified || paneIsolationFailedRef.current) return false;
         return (
           liveGuardRef.current?.compactActiveModelUndo(
             'Undo history was compacted explicitly while preserving your current buffer.',
@@ -346,38 +349,68 @@ export default function MonacoDiffSurface({
     };
 
     const originalDom = resolvePaneContainerDom(originalEditor);
-    // Never fall back to the shared outer container for original-pane read-only blockers,
-    // because that would capture-block `beforeinput` in the editable modified pane.
-    const detachOriginalReadOnly = attachStrictReadOnlyDomGuards(
-      originalDom && originalDom !== container ? originalDom : null,
-      originalEditor,
+    const modifiedDom = resolvePaneContainerDom(modifiedEditor);
+    const paneIsolation = validateDiffPaneDomIsolation(container, originalDom, modifiedDom);
+    paneIsolationFailedRef.current = !paneIsolation.isolated;
+    container.setAttribute(
+      'data-pane-isolation',
+      paneIsolation.isolated ? 'verified' : 'failed-closed',
     );
 
-    const modifiedDom = resolvePaneContainerDom(modifiedEditor);
+    let detachOriginalReadOnly: () => void;
     let detachModifiedDomReadOnly: (() => void) | null = null;
-    if (latestPropsRef.current.mode === 'live') {
-      liveGuardRef.current = attachCodeEditorGuard(modifiedEditor, modifiedDom ?? container, {
-        editable: latestPropsRef.current.canEditModified,
-        newline: latestPropsRef.current.newline,
-        bom: latestPropsRef.current.bom,
-        onContentChange: latestPropsRef.current.onContentChange,
-        onCursorChange: latestPropsRef.current.onCursorChange,
-        onSaveShortcut: latestPropsRef.current.onSaveShortcut,
-        onBufferGuardRejected: latestPropsRef.current.onBufferGuardRejected,
-        onUndoHistoryCompacted: latestPropsRef.current.onUndoHistoryCompacted,
-        onAfterModelMutated: () => {
-          const orig = originalModelRef.current;
-          const mod = attachedModifiedModelRef.current;
-          if (orig && mod && !isModelDisposed(orig) && !isModelDisposed(mod)) {
-            scheduleDiffComputationTracking(getModelValueLf(orig), getModelValueLf(mod));
-          }
-        },
-      });
+    const effectiveCanEditOnMount =
+      latestPropsRef.current.canEditModified && paneIsolation.isolated;
+
+    if (!paneIsolation.isolated) {
+      // Fail-closed: never expose an editable diff comparison surface or attach
+      // original-pane blockers indiscriminately without verified separate pane DOMs.
+      diffEditor.updateOptions({ readOnly: true, originalEditable: false });
+      originalEditor.updateOptions({ readOnly: true, domReadOnly: true });
+      modifiedEditor.updateOptions({ readOnly: true, domReadOnly: true });
+      detachOriginalReadOnly = attachStrictReadOnlyDomGuards(container, originalEditor);
+      if (latestPropsRef.current.mode === 'live') {
+        liveGuardRef.current = attachCodeEditorGuard(modifiedEditor, container, {
+          editable: false,
+          newline: latestPropsRef.current.newline,
+          bom: latestPropsRef.current.bom,
+          onContentChange: latestPropsRef.current.onContentChange,
+          onCursorChange: latestPropsRef.current.onCursorChange,
+          onSaveShortcut: latestPropsRef.current.onSaveShortcut,
+          onBufferGuardRejected: latestPropsRef.current.onBufferGuardRejected,
+          onUndoHistoryCompacted: latestPropsRef.current.onUndoHistoryCompacted,
+        });
+        if (latestPropsRef.current.canEditModified) {
+          latestPropsRef.current.onBufferGuardRejected?.(
+            `Diff pane DOM isolation could not be verified (${paneIsolation.reason ?? 'unknown'}); comparison view is locked read-only.`,
+          );
+        }
+      } else {
+        detachModifiedDomReadOnly = attachStrictReadOnlyDomGuards(null, modifiedEditor);
+      }
     } else {
-      detachModifiedDomReadOnly = attachStrictReadOnlyDomGuards(
-        modifiedDom ?? container,
-        modifiedEditor,
-      );
+      detachOriginalReadOnly = attachStrictReadOnlyDomGuards(originalDom, originalEditor);
+      if (latestPropsRef.current.mode === 'live') {
+        liveGuardRef.current = attachCodeEditorGuard(modifiedEditor, modifiedDom!, {
+          editable: effectiveCanEditOnMount,
+          newline: latestPropsRef.current.newline,
+          bom: latestPropsRef.current.bom,
+          onContentChange: latestPropsRef.current.onContentChange,
+          onCursorChange: latestPropsRef.current.onCursorChange,
+          onSaveShortcut: latestPropsRef.current.onSaveShortcut,
+          onBufferGuardRejected: latestPropsRef.current.onBufferGuardRejected,
+          onUndoHistoryCompacted: latestPropsRef.current.onUndoHistoryCompacted,
+          onAfterModelMutated: () => {
+            const orig = originalModelRef.current;
+            const mod = attachedModifiedModelRef.current;
+            if (orig && mod && !isModelDisposed(orig) && !isModelDisposed(mod)) {
+              scheduleDiffComputationTracking(getModelValueLf(orig), getModelValueLf(mod));
+            }
+          },
+        });
+      } else {
+        detachModifiedDomReadOnly = attachStrictReadOnlyDomGuards(modifiedDom, modifiedEditor);
+      }
     }
 
     const diffUpdatedDisposable = diffEditor.onDidUpdateDiff(() => {
@@ -458,7 +491,12 @@ export default function MonacoDiffSurface({
       liveGuardRef.current = null;
       diffEditorRef.current = null;
       diffEditor.setModel(null);
+      // Dispose the owned DiffEditorViewModel synchronously before disposing ephemeral
+      // text models so Monaco cancels in-flight worker diff RPCs instead of rejecting.
+      diffViewModelRef.current?.dispose();
+      diffViewModelRef.current = null;
       diffEditor.dispose();
+      paneIsolationFailedRef.current = false;
       disposeEphemeralDiffModel(originalModelRef.current);
       originalModelRef.current = null;
       boundOriginalTextRef.current = null;
@@ -498,6 +536,7 @@ export default function MonacoDiffSurface({
     boundOriginalTextRef.current = originalText;
     boundOriginalLangRef.current = languageId;
 
+    const effectiveCanEdit = canEditModified && !paneIsolationFailedRef.current;
     let nextModified: monaco.editor.ITextModel;
     let restoredViewState: monaco.editor.ICodeEditorViewState | null = null;
     let modifiedTextChanged: boolean;
@@ -519,7 +558,7 @@ export default function MonacoDiffSurface({
         text: modifiedText,
         languageId,
         modelRevision,
-        editable: canEditModified,
+        editable: effectiveCanEdit,
       });
       nextModified = prepared.model;
       restoredViewState = prepared.viewState;
@@ -552,10 +591,27 @@ export default function MonacoDiffSurface({
     }
 
     if (bindingChanged) {
-      diffEditor.setModel({
+      const prevViewModel = diffViewModelRef.current;
+      const modelPair: monaco.editor.IDiffEditorModel = {
         original: nextOriginal,
         modified: nextModified,
-      });
+      };
+      if (
+        typeof (
+          diffEditor as {
+            createViewModel?: (m: monaco.editor.IDiffEditorModel) => monaco.editor.IDiffEditorViewModel;
+          }
+        ).createViewModel === 'function'
+      ) {
+        const nextViewModel = diffEditor.createViewModel(modelPair);
+        diffViewModelRef.current = nextViewModel;
+        diffEditor.setModel(nextViewModel);
+      } else {
+        diffViewModelRef.current = null;
+        diffEditor.setModel(modelPair);
+      }
+      // Dispose the superseded view model synchronously before disposing ephemeral text models.
+      prevViewModel?.dispose();
       if (mode === 'live') {
         liveGuardRef.current?.restorePreparedViewState(restoredViewState);
       }
@@ -591,8 +647,9 @@ export default function MonacoDiffSurface({
     const diffEditor = diffEditorRef.current;
     if (!diffEditor) return;
 
+    const effectiveCanEdit = canEditModified && !paneIsolationFailedRef.current;
     diffEditor.updateOptions({
-      readOnly: !canEditModified,
+      readOnly: !effectiveCanEdit,
       originalEditable: false,
       renderSideBySide: layoutMode === 'side-by-side',
       useInlineViewWhenSpaceIsLimited: layoutMode === 'side-by-side',
@@ -614,8 +671,8 @@ export default function MonacoDiffSurface({
       domReadOnly: true,
     });
     diffEditor.getModifiedEditor().updateOptions({
-      readOnly: !canEditModified,
-      domReadOnly: !canEditModified,
+      readOnly: !effectiveCanEdit,
+      domReadOnly: !effectiveCanEdit,
     });
 
     const width = containerRef.current?.clientWidth ?? 0;

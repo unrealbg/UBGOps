@@ -218,12 +218,21 @@ export function ensureReadOnlyModel(
   return ensureDocumentModel(documentId, text, languageId);
 }
 
+export interface PendingInvalidRecoveryState {
+  readonly kind: 'revert' | 'sanitize';
+  readonly modelGeneration: number;
+  readonly appliedRevision: number | undefined;
+  readonly preInvalidLf: string;
+  readonly reason: string | null;
+}
+
 export interface RetainedDocumentMetadata {
   modelGeneration: number;
   appliedRevision?: number;
   undoBytes: number;
   undoSteps: number;
   lastValidLf?: string;
+  pendingInvalidRecovery?: PendingInvalidRecoveryState | null;
   viewState: monaco.editor.ICodeEditorViewState | null;
 }
 
@@ -259,7 +268,13 @@ export function getRetainedMetadataCount(): number {
 export function getRetainedDocumentMetadata(documentId: string): RetainedDocumentMetadata {
   let entry = retainedDocumentMetadata.get(documentId);
   if (!entry) {
-    entry = { modelGeneration: nextGenerationId(), undoBytes: 0, undoSteps: 0, viewState: null };
+    entry = {
+      modelGeneration: nextGenerationId(),
+      undoBytes: 0,
+      undoSteps: 0,
+      pendingInvalidRecovery: null,
+      viewState: null,
+    };
     retainedDocumentMetadata.set(documentId, entry);
   }
   return entry;
