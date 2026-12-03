@@ -94,6 +94,9 @@ export interface SavePlanState {
   readonly plan: FileOperationPlan;
   readonly snapshotText: string;
   readonly bufferGeneration: number;
+  readonly baselineText?: string;
+  readonly newline?: TextNewline;
+  readonly bom?: boolean;
 }
 
 export interface UnsavedWorkSummary {
@@ -4034,7 +4037,15 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     ) => {
       if (closeAdmissionFrozenRef.current) return;
       const target = documentsRef.current.find((doc) => doc.id === documentId);
-      if (!target || !target.editable || target.reloadPending || target.editState === 'reloading') {
+      if (
+        !target ||
+        !target.editable ||
+        target.disconnected ||
+        target.editState === 'disconnected' ||
+        target.editState === 'outcomeUnknown' ||
+        target.reloadPending ||
+        target.editState === 'reloading'
+      ) {
         return;
       }
 
@@ -4207,8 +4218,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
 
       const owner = ownerTuple(session);
+      const baselineText = target.baselineText;
       const snapshotText = target.draftText;
       const snapshotGeneration = target.bufferGeneration;
+      const snapshotNewline = target.newline;
+      const snapshotBom = target.bom;
       const editDocumentId = target.editDocumentId;
       const expectedAuthGen = target.retainedAuthority?.authorityGeneration ?? null;
       const prepGen = bumpTabGen(documentId);
@@ -4232,6 +4246,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           current.editState !== 'savePreparation' ||
           !isSessionLive(owner) ||
           current.bufferGeneration !== snapshotGeneration ||
+          current.baselineText !== baselineText ||
           current.draftText !== snapshotText
         ) {
           bestEffortDiscardPlan(owner, plan.id);
@@ -4255,6 +4270,9 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           plan,
           snapshotText,
           bufferGeneration: snapshotGeneration,
+          baselineText,
+          newline: snapshotNewline,
+          bom: snapshotBom,
         };
         updateTab(documentId, (doc) => ({
           ...doc,

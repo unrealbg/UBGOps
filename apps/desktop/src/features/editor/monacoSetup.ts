@@ -3,6 +3,9 @@
 import '@ubgops/monaco-codicon.css';
 import '@ubgops/monaco-codicon-modifiers.css';
 import 'monaco-editor/editor/browser/widget/codeEditor/codeEditorWidget';
+import 'monaco-editor/editor/browser/widget/diffEditor/diffEditor.contribution';
+import 'monaco-editor/editor/browser/widget/diffEditor/diffEditorWidget';
+import 'monaco-editor/editor/browser/widget/diffEditor/diffProviderFactoryService';
 import 'monaco-editor/editor/browser/coreCommands';
 import 'monaco-editor/editor/common/services/treeViewsDndService';
 import 'monaco-editor/editor/contrib/anchorSelect/browser/anchorSelect';
@@ -52,11 +55,14 @@ import * as jsonFeature from 'monaco-editor/languages/features/json/register';
 import * as monaco from 'monaco-editor/editor/editor.api';
 import EditorWorker from 'monaco-editor/editor/editor.worker?worker';
 import JsonWorker from 'monaco-editor/languages/features/json/json.worker?worker';
+import type { TextNewline } from '@ubgops/protocol';
 import { registerCustomInfraLanguages } from './customGrammars';
 import { registerTomlLanguage } from './tomlGrammar';
 
 export const UBGOPS_MONACO_THEME = 'ubgops-neon-cyan';
 export const READONLY_MODEL_SCHEME = 'ubgops-ro';
+export const EPHEMERAL_DIFF_MODEL_SCHEME = 'ubgops-diff';
+export type EphemeralDiffModelRole = 'original' | 'review-original' | 'review-modified';
 
 interface MonacoEnvironmentScope {
   MonacoEnvironment?: {
@@ -137,6 +143,17 @@ export function ensureMonacoConfigured(): void {
       'input.background': '#080f1c',
       'input.border': '#2a4661',
       focusBorder: '#22d3ee',
+      'diffEditor.insertedTextBackground': '#10b98133',
+      'diffEditor.insertedLineBackground': '#10b9811c',
+      'diffEditor.removedTextBackground': '#ef444438',
+      'diffEditor.removedLineBackground': '#ef44441f',
+      'diffEditor.border': '#2a4661',
+      'diffEditor.diagonalFill': '#1e3a5f55',
+      'diffEditor.unchangedRegionBackground': '#0b1526',
+      'diffEditor.unchangedRegionForeground': '#829ab5',
+      'diffEditor.unchangedCodeBackground': '#080f1c',
+      'diffEditorOverview.insertedForeground': '#35d99499',
+      'diffEditorOverview.removedForeground': '#f8717199',
     },
   });
 }
@@ -202,12 +219,25 @@ export function ensureReadOnlyModel(
   return ensureDocumentModel(documentId, text, languageId);
 }
 
+export interface PendingInvalidRecoveryState {
+  readonly kind: 'revert' | 'sanitize';
+  readonly modelGeneration: number;
+  readonly appliedRevision: number | undefined;
+  readonly preInvalidLf: string;
+  readonly reason: string | null;
+  readonly newline: TextNewline;
+  readonly bom: boolean;
+}
+
 export interface RetainedDocumentMetadata {
   modelGeneration: number;
   appliedRevision?: number;
   undoBytes: number;
   undoSteps: number;
   lastValidLf?: string;
+  newline?: TextNewline;
+  bom?: boolean;
+  pendingInvalidRecovery?: PendingInvalidRecoveryState | null;
   viewState: monaco.editor.ICodeEditorViewState | null;
 }
 
@@ -243,7 +273,13 @@ export function getRetainedMetadataCount(): number {
 export function getRetainedDocumentMetadata(documentId: string): RetainedDocumentMetadata {
   let entry = retainedDocumentMetadata.get(documentId);
   if (!entry) {
-    entry = { modelGeneration: nextGenerationId(), undoBytes: 0, undoSteps: 0, viewState: null };
+    entry = {
+      modelGeneration: nextGenerationId(),
+      undoBytes: 0,
+      undoSteps: 0,
+      pendingInvalidRecovery: null,
+      viewState: null,
+    };
     retainedDocumentMetadata.set(documentId, entry);
   }
   return entry;
@@ -313,6 +349,62 @@ export function disposeReadOnlyModel(documentId: string): void {
   if (model && !(typeof (model as { isDisposed?: () => boolean }).isDisposed === 'function' && (model as { isDisposed: () => boolean }).isDisposed())) {
     model.dispose();
   }
+}
+
+let nextEphemeralDiffModelId = 0;
+const activeEphemeralDiffModels = new Set<monaco.editor.ITextModel>();
+
+export function opaqueEphemeralDiffModelUri(
+  role: EphemeralDiffModelRole,
+  instanceId: number,
+): monaco.Uri {
+  return monaco.Uri.parse(`${EPHEMERAL_DIFF_MODEL_SCHEME}://${role}/${instanceId}`);
+}
+
+export function createEphemeralDiffModel(
+  role: EphemeralDiffModelRole,
+  text: string,
+  languageId: string,
+): monaco.editor.ITextModel {
+  ensureMonacoConfigured();
+  nextEphemeralDiffModelId += 1;
+  const uri = opaqueEphemeralDiffModelUri(role, nextEphemeralDiffModelId);
+  const model = monaco.editor.createModel(text, languageId, uri);
+  model.setEOL(monaco.editor.EndOfLineSequence.LF);
+  activeEphemeralDiffModels.add(model);
+  return model;
+}
+
+export function disposeEphemeralDiffModel(
+  model: monaco.editor.ITextModel | null | undefined,
+): void {
+  if (!model) return;
+  activeEphemeralDiffModels.delete(model);
+  const uriScheme = (model as { uri?: { scheme?: string } }).uri?.scheme;
+  // Never dispose retained authoritative document models through the ephemeral helper.
+  if (uriScheme === READONLY_MODEL_SCHEME) {
+    return;
+  }
+  if (
+    !(
+      typeof (model as { isDisposed?: () => boolean }).isDisposed === 'function' &&
+      (model as { isDisposed: () => boolean }).isDisposed()
+    )
+  ) {
+    model.dispose();
+  }
+}
+
+export function getEphemeralDiffModelCount(): number {
+  for (const model of Array.from(activeEphemeralDiffModels)) {
+    if (
+      typeof (model as { isDisposed?: () => boolean }).isDisposed === 'function' &&
+      (model as { isDisposed: () => boolean }).isDisposed()
+    ) {
+      activeEphemeralDiffModels.delete(model);
+    }
+  }
+  return activeEphemeralDiffModels.size;
 }
 
 export function getRetainedModelCount(): number {
