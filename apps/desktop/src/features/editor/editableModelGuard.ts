@@ -11,6 +11,7 @@ import {
   sanitizeModelUndoWithValidText,
   saveRetainedViewStateIfLive,
 } from './monacoSetup';
+import { isApplyingProgrammaticRestore } from './sessionVersionHistory';
 import {
   MAX_UNDO_HISTORY_BYTES,
   MAX_UNDO_STEPS,
@@ -534,6 +535,7 @@ export function attachCodeEditorGuard(
   const contentDisposable = editor.onDidChangeModelContent((event) => {
     if (applyingGuard) return;
     const docId = activeDocumentId;
+    if (docId && isApplyingProgrammaticRestore(docId)) return;
     const ctx = activeContext;
     if (!docId || ctx.documentId !== docId || !ctx.editable) return;
     const model = editor.getModel();

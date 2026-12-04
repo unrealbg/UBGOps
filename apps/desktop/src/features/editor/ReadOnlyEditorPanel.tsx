@@ -12,14 +12,39 @@ import type { MonacoDiffHandle } from './MonacoDiffSurface';
 import type { MonacoViewerHandle } from './MonacoViewerSurface';
 import { SUPPORTED_LANGUAGES } from './languageDetection';
 import {
+  MAX_HISTORY_VERSIONS_PER_DOCUMENT,
+  MAX_READONLY_BYTES,
   MAX_READONLY_DOCUMENTS,
   type PendingReadOnlyOpen,
   type ReadOnlyDocumentTab,
+  type RestoreHistoryResult,
+  type RestoreHistoryVersionOptions,
+  type SessionHistoryBudgetStats,
+  type SessionHistoryVersion,
+  peekRegisteredModelGeneration,
   useOptionalReadOnlyEditor,
 } from './ReadOnlyEditorRegistry';
 
 const LazyMonacoViewerSurface = lazy(() => import('./MonacoViewerSurface'));
 const LazyMonacoDiffSurface = lazy(() => import('./MonacoDiffSurface'));
+const LazyMonacoHistoryPreviewSurface = lazy(() => import('./MonacoHistoryPreviewSurface'));
+
+function formatHistoryBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function formatProvenanceLabel(provenance: SessionHistoryVersion['provenance']): string {
+  switch (provenance) {
+    case 'confirmedRemote':
+      return 'Confirmed remote';
+    case 'localDraft':
+      return 'Local draft';
+    case 'uncertainOutcome':
+      return 'Uncertain outcome';
+  }
+}
 
 export type EditorPresentationMode = 'docked' | 'focus';
 
@@ -132,7 +157,7 @@ function DiffModeToolbar({
   onPrevChange,
   onNextChange,
 }: {
-  scope: 'live' | 'review';
+  scope: 'live' | 'review' | 'history-compare';
   layoutMode: DiffLayoutMode;
   effectiveLayout: DiffLayoutMode;
   hideUnchanged: boolean;
@@ -158,7 +183,13 @@ function DiffModeToolbar({
       className={`diff-toolbar diff-toolbar--${scope}`}
       data-testid={`${scope}-diff-toolbar`}
       role="toolbar"
-      aria-label={scope === 'review' ? 'Save approval diff controls' : 'Diff viewer controls'}
+      aria-label={
+        scope === 'review'
+          ? 'Save approval diff controls'
+          : scope === 'history-compare'
+            ? 'Historical comparison diff controls'
+            : 'Diff viewer controls'
+      }
     >
       <div className="diff-toolbar-group" role="group" aria-label="Diff layout">
         <Button
@@ -227,7 +258,9 @@ function DiffModeToolbar({
           </span>
         )}
         <span className="diff-pane-roles" data-testid={`${scope}-diff-pane-roles`}>
-          Original: Read-only · {scope === 'review' ? 'Snapshot: Read-only' : editableModified ? 'Modified: Editable' : 'Modified: Read-only'}
+          {scope === 'history-compare'
+            ? 'Original: History Snapshot (Read-only) · Modified: Current Buffer (Read-only)'
+            : `Original: Read-only · ${scope === 'review' ? 'Snapshot: Read-only' : editableModified ? 'Modified: Editable' : 'Modified: Read-only'}`}
         </span>
       </div>
     </div>
@@ -269,6 +302,9 @@ export function ReadOnlyEditorPanel({
   activeTransferCount = 0,
   transfersExpanded = false,
   onToggleTransfers,
+  historyVersions,
+  historyBudget,
+  onRestoreHistoryVersion,
 }: {
   hostDisplayName: string;
   tabs: readonly ReadOnlyDocumentTab[];
@@ -311,6 +347,13 @@ export function ReadOnlyEditorPanel({
   activeTransferCount?: number;
   transfersExpanded?: boolean;
   onToggleTransfers?: () => void;
+  historyVersions?: readonly SessionHistoryVersion[];
+  historyBudget?: SessionHistoryBudgetStats;
+  onRestoreHistoryVersion?: (
+    documentId: string,
+    versionId: string,
+    options?: RestoreHistoryVersionOptions,
+  ) => RestoreHistoryResult;
 }) {
   const registry = useOptionalReadOnlyEditor();
   const closeFrozen = registry?.closeAdmissionFrozen ?? false;
@@ -322,7 +365,27 @@ export function ReadOnlyEditorPanel({
     lineNumber: 1,
     column: 1,
   });
-  const [viewMode, setViewMode] = useState<'editor' | 'diff'>('editor');
+  const [viewMode, setViewMode] = useState<'editor' | 'diff' | 'history'>('editor');
+  const [historyInspectorMode, setHistoryInspectorMode] = useState<'preview' | 'compare'>('preview');
+  const [selectedHistorySelection, setSelectedHistorySelection] = useState<{
+    docId: string;
+    versionId: string;
+  } | null>(null);
+  const [historyCompareLayout, setHistoryCompareLayout] = useState<DiffLayoutMode>('side-by-side');
+  const [effectiveHistoryCompareLayout, setEffectiveHistoryCompareLayout] =
+    useState<DiffLayoutMode>('side-by-side');
+  const [historyCompareHideUnchanged, setHistoryCompareHideUnchanged] = useState(false);
+  const [historyCompareDiffSnapshotState, setHistoryCompareDiffSnapshotState] = useState<{
+    compareKey: string | null;
+    snapshot: DiffComputationSnapshot;
+  }>(() => ({
+    compareKey: null,
+    snapshot: createInitialDiffSnapshot('idle', false),
+  }));
+  const [historyNotice, setHistoryNotice] = useState<{
+    docId: string;
+    message: string;
+  } | null>(null);
   const [diffLayout, setDiffLayout] = useState<DiffLayoutMode>('side-by-side');
   const [effectiveDiffLayout, setEffectiveDiffLayout] = useState<DiffLayoutMode>('side-by-side');
   const [hideUnchangedRegions, setHideUnchangedRegions] = useState(false);
@@ -354,13 +417,16 @@ export function ReadOnlyEditorPanel({
   });
   const viewerRef = useRef<MonacoViewerHandle | null>(null);
   const diffViewerRef = useRef<MonacoDiffHandle | null>(null);
+  const historyDiffRef = useRef<MonacoDiffHandle | null>(null);
   const reviewDiffRef = useRef<MonacoDiffHandle | null>(null);
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const presentationMode: EditorPresentationMode = focused ? 'focus' : 'docked';
 
   const getActiveSurfaceHandle = useCallback((): MonacoViewerHandle | null => {
-    return viewMode === 'diff' ? diffViewerRef.current : viewerRef.current;
+    if (viewMode === 'diff') return diffViewerRef.current;
+    if (viewMode === 'history') return null;
+    return viewerRef.current;
   }, [viewMode]);
 
   const measureTabOverflow = useCallback(() => {
@@ -690,6 +756,85 @@ export function ReadOnlyEditorPanel({
     [pendingApproval, reviewDiffSnapshotState],
   );
 
+  const activeHistoryVersions: readonly SessionHistoryVersion[] =
+    historyVersions ??
+    (activeTab && registry ? registry.getDocumentHistory(activeTab.id) : []);
+
+  const activeHistoryBudget: SessionHistoryBudgetStats =
+    historyBudget ??
+    (registry
+      ? registry.getHistoryBudgetStats()
+      : {
+          totalVersions: activeHistoryVersions.length,
+          totalPayloadBytes: 0,
+          maxAggregateBytes: 20 * 1024 * 1024,
+          maxVersionsPerDocument: MAX_HISTORY_VERSIONS_PER_DOCUMENT,
+          documentCount: activeTab ? 1 : 0,
+          evictionCount: 0,
+        });
+
+  const selectedHistoryVersion: SessionHistoryVersion | null = (() => {
+    if (!activeTab || activeHistoryVersions.length === 0) return null;
+    if (selectedHistorySelection && selectedHistorySelection.docId === activeTab.id) {
+      const matched = activeHistoryVersions.find(
+        (v) => v.versionId === selectedHistorySelection.versionId,
+      );
+      if (matched) return matched;
+    }
+    return activeHistoryVersions[0] ?? null;
+  })();
+
+  const activeHistoryCompareKey =
+    activeTab && selectedHistoryVersion
+      ? `${activeTab.id}:${selectedHistoryVersion.versionId}:${activeTab.bufferGeneration}`
+      : null;
+
+  const activeHistoryCompareDiffSnapshot = useMemo(
+    () =>
+      activeHistoryCompareKey &&
+      historyCompareDiffSnapshotState.compareKey === activeHistoryCompareKey
+        ? historyCompareDiffSnapshotState.snapshot
+        : createInitialDiffSnapshot('idle', false),
+    [activeHistoryCompareKey, historyCompareDiffSnapshotState],
+  );
+
+  const restoreHandler = onRestoreHistoryVersion ?? registry?.restoreHistoryVersion ?? null;
+  const canRestoreSelectedHistory = Boolean(
+    activeTab &&
+      selectedHistoryVersion &&
+      restoreHandler &&
+      activeTab.editable &&
+      hostConnected &&
+      !activeTab.disconnected &&
+      !closeFrozen &&
+      !activeBusy &&
+      activeTab.editState !== 'outcomeUnknown' &&
+      activeTab.lastSaveOutcome !== 'outcomeUnknown',
+  );
+
+  const handleRestoreSelectedHistory = useCallback(() => {
+    if (!activeTab || !selectedHistoryVersion || !restoreHandler) return;
+    const expectedModelGeneration = peekRegisteredModelGeneration(activeTab.id);
+    const result = restoreHandler(activeTab.id, selectedHistoryVersion.versionId, {
+      expectedModelGeneration: expectedModelGeneration ?? undefined,
+      expectedBufferGeneration: activeTab.bufferGeneration,
+      expectedHostSessionId: activeTab.hostSessionId,
+      expectedSftpSessionId: activeTab.sftpSessionId,
+    });
+    if (!result.ok) {
+      setGuardNotice(result.reason ?? 'Historical restoration could not be applied.');
+      return;
+    }
+    setGuardNotice(result.saveLimitWarning ?? null);
+    setHistoryNotice({
+      docId: activeTab.id,
+      message: result.saveLimitWarning
+        ? 'Restored historical version into local editor buffer only (cannot be saved remotely while exceeding 1 MiB).'
+        : 'Restored historical version into local editor buffer. Remote file remains unchanged until Save and Approve.',
+    });
+    setViewMode('editor');
+  }, [activeTab, restoreHandler, selectedHistoryVersion]);
+
   return (
     <section
       className={`readonly-editor-panel readonly-editor-panel--${presentationMode}`}
@@ -744,6 +889,15 @@ export function ReadOnlyEditorPanel({
               >
                 Diff
               </Button>
+              <Button
+                aria-pressed={viewMode === 'history'}
+                data-testid="view-mode-history-button"
+                onClick={() => setViewMode('history')}
+              >
+                {activeHistoryVersions.length > 0
+                  ? `History (${activeHistoryVersions.length})`
+                  : 'History'}
+              </Button>
             </div>
           )}
           {activeTab && !activeTab.editable && onPromoteToEditable && (
@@ -776,7 +930,7 @@ export function ReadOnlyEditorPanel({
           {activeTab?.editable && (
             <>
               <Button
-                disabled={!canEditBufferNow || !activeTab.canUndo}
+                disabled={!canEditBufferNow || !activeTab.canUndo || viewMode === 'history'}
                 title="Undo (Ctrl+Z)"
                 onClick={() => {
                   const handle = getActiveSurfaceHandle();
@@ -787,7 +941,7 @@ export function ReadOnlyEditorPanel({
                 Undo
               </Button>
               <Button
-                disabled={!canEditBufferNow || !activeTab.canRedo}
+                disabled={!canEditBufferNow || !activeTab.canRedo || viewMode === 'history'}
                 title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
                 onClick={() => {
                   const handle = getActiveSurfaceHandle();
@@ -801,7 +955,7 @@ export function ReadOnlyEditorPanel({
           )}
           <Button
             onClick={() => getActiveSurfaceHandle()?.openFind()}
-            disabled={!activeTab}
+            disabled={!activeTab || viewMode === 'history'}
             title="Search within document (Ctrl+F)"
           >
             Find
@@ -809,7 +963,7 @@ export function ReadOnlyEditorPanel({
           {activeTab?.editable && (
             <Button
               onClick={() => getActiveSurfaceHandle()?.openReplace()}
-              disabled={!canEditBufferNow}
+              disabled={!canEditBufferNow || viewMode === 'history'}
               title="Find and Replace (Ctrl+H)"
             >
               Replace
@@ -922,6 +1076,15 @@ export function ReadOnlyEditorPanel({
           {compactionNotice}
           <div className="notice-action">
             <Button onClick={() => setCompactionNotice(null)}>Dismiss</Button>
+          </div>
+        </Notice>
+      )}
+
+      {historyNotice && activeTab && historyNotice.docId === activeTab.id && (
+        <Notice tone="neutral">
+          <span data-testid="history-restore-notice">{historyNotice.message}</span>
+          <div className="notice-action">
+            <Button onClick={() => setHistoryNotice(null)}>Dismiss</Button>
           </div>
         </Notice>
       )}
@@ -1261,7 +1424,196 @@ export function ReadOnlyEditorPanel({
           )}
 
           <div className="readonly-viewer-frame">
-            {viewMode === 'diff' ? (
+            {viewMode === 'history' ? (
+              <div className="session-history-shell" data-testid="session-history-shell">
+                <aside className="session-history-sidebar" aria-label="Session version history">
+                  <div className="session-history-sidebar-header">
+                    <strong>Session History</strong>
+                    <span className="session-history-budget" data-testid="session-history-budget">
+                      {activeHistoryVersions.length} / {activeHistoryBudget.maxVersionsPerDocument}{' '}
+                      versions · {formatHistoryBytes(activeHistoryBudget.totalPayloadBytes)} / 20 MiB
+                    </span>
+                  </div>
+                  {activeHistoryVersions.length === 0 ? (
+                    <div className="session-history-empty" data-testid="session-history-empty">
+                      No historical versions captured in this session yet.
+                    </div>
+                  ) : (
+                    <div
+                      className="session-history-list"
+                      data-testid="session-history-list"
+                      role="listbox"
+                      aria-label="Document version snapshots"
+                    >
+                      {activeHistoryVersions.map((version, index) => {
+                        const isSelected = selectedHistoryVersion?.versionId === version.versionId;
+                        return (
+                          <button
+                            key={version.versionId}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            data-testid={`history-version-item-${version.versionId}`}
+                            data-provenance={version.provenance}
+                            data-sequence={version.sequence}
+                            className={`session-history-item ${isSelected ? 'is-selected' : ''}`}
+                            onClick={() =>
+                              setSelectedHistorySelection({
+                                docId: activeTab.id,
+                                versionId: version.versionId,
+                              })
+                            }
+                          >
+                            <div className="session-history-item-top">
+                              <span className="session-history-seq">
+                                #{version.sequence}
+                                {index === 0 ? ' (Latest)' : ''}
+                              </span>
+                              <span
+                                className={`history-provenance-pill history-provenance--${version.provenance}`}
+                                data-testid={`history-provenance-${version.versionId}`}
+                              >
+                                {formatProvenanceLabel(version.provenance)}
+                              </span>
+                            </div>
+                            <div className="session-history-item-label">{version.label}</div>
+                            <div className="session-history-item-meta">
+                              <span>{new Date(version.capturedAt).toLocaleTimeString()}</span>
+                              <span>·</span>
+                              <span>{formatHistoryBytes(version.payloadBytes)}</span>
+                              <span>·</span>
+                              <span>
+                                {version.newline === 'crLf' ? 'CRLF' : 'LF'}
+                                {version.bom ? ' BOM' : ''}
+                                {version.hasTrailingNewline ? '' : ' (No EOF NL)'}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </aside>
+                <div className="session-history-inspector" data-testid="session-history-inspector">
+                  {selectedHistoryVersion ? (
+                    <>
+                      <div className="session-history-toolbar">
+                        <div
+                          className="view-mode-switch"
+                          role="group"
+                          aria-label="Historical inspection mode"
+                        >
+                          <Button
+                            aria-pressed={historyInspectorMode === 'preview'}
+                            onClick={() => setHistoryInspectorMode('preview')}
+                          >
+                            Preview
+                          </Button>
+                          <Button
+                            aria-pressed={historyInspectorMode === 'compare'}
+                            onClick={() => setHistoryInspectorMode('compare')}
+                          >
+                            Compare with buffer
+                          </Button>
+                        </div>
+                        <div className="session-history-toolbar-meta">
+                          <span className="diff-flag-pill" data-testid="history-readonly-badge">
+                            {historyInspectorMode === 'preview'
+                              ? 'Preview: Read-only'
+                              : 'Compare: Read-only'}
+                          </span>
+                          {selectedHistoryVersion.encodedBytes > MAX_READONLY_BYTES && (
+                            <span
+                              className="diff-stat-pill diff-stat-pill--warning"
+                              data-testid="history-save-cap-warning"
+                            >
+                              Exceeds 1 MiB remote save limit
+                            </span>
+                          )}
+                          <Button
+                            variant="primary"
+                            disabled={!canRestoreSelectedHistory}
+                            data-testid="history-restore-button"
+                            title="Copy this snapshot into the local editable buffer without saving remotely"
+                            onClick={handleRestoreSelectedHistory}
+                          >
+                            Restore to buffer
+                          </Button>
+                        </div>
+                      </div>
+
+                      {historyInspectorMode === 'compare' && (
+                        <DiffModeToolbar
+                          scope="history-compare"
+                          layoutMode={historyCompareLayout}
+                          effectiveLayout={effectiveHistoryCompareLayout}
+                          hideUnchanged={historyCompareHideUnchanged}
+                          snapshot={activeHistoryCompareDiffSnapshot}
+                          editableModified={false}
+                          onChangeLayout={setHistoryCompareLayout}
+                          onToggleHideUnchanged={() =>
+                            setHistoryCompareHideUnchanged((current) => !current)
+                          }
+                          onPrevChange={() => {
+                            historyDiffRef.current?.goToPreviousChange();
+                          }}
+                          onNextChange={() => {
+                            historyDiffRef.current?.goToNextChange();
+                          }}
+                        />
+                      )}
+
+                      <div className="session-history-surface-frame">
+                        {historyInspectorMode === 'compare' ? (
+                          <Suspense fallback={<Spinner label="Loading history diff viewer…" />}>
+                            <LazyMonacoDiffSurface
+                              mode="history-compare"
+                              documentId={`history-compare-${activeTab.id}-${selectedHistoryVersion.versionId}`}
+                              originalText={selectedHistoryVersion.text}
+                              modifiedText={activeTab.editable ? activeTab.draftText : activeTab.text}
+                              languageId={activeTab.languageId}
+                              fontSize={fontSize}
+                              wordWrap={wordWrap}
+                              ariaLabel={`Read-only historical diff for ${basenameDisplay(activeTab.displayName)}`}
+                              diffRef={historyDiffRef}
+                              editable={false}
+                              newline={activeTab.newline}
+                              bom={activeTab.bom}
+                              layoutMode={historyCompareLayout}
+                              hideUnchangedRegions={historyCompareHideUnchanged}
+                              onEffectiveLayoutChange={setEffectiveHistoryCompareLayout}
+                              onDiffStateChange={(snapshot) => {
+                                if (activeHistoryCompareKey) {
+                                  setHistoryCompareDiffSnapshotState({
+                                    compareKey: activeHistoryCompareKey,
+                                    snapshot,
+                                  });
+                                }
+                              }}
+                            />
+                          </Suspense>
+                        ) : (
+                          <Suspense fallback={<Spinner label="Loading history preview…" />}>
+                            <LazyMonacoHistoryPreviewSurface
+                              versionId={selectedHistoryVersion.versionId}
+                              text={selectedHistoryVersion.text}
+                              languageId={activeTab.languageId}
+                              fontSize={fontSize}
+                              wordWrap={wordWrap}
+                              ariaLabel={`Read-only historical snapshot preview for ${basenameDisplay(activeTab.displayName)}`}
+                            />
+                          </Suspense>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="session-history-empty">
+                      Select a captured session version to inspect or restore locally.
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : viewMode === 'diff' ? (
               <Suspense fallback={<Spinner label="Loading Monaco diff viewer…" />}>
                 <LazyMonacoDiffSurface
                   mode="live"

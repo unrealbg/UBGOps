@@ -32,7 +32,7 @@ export interface MonacoDiffHandle extends MonacoViewerHandle {
 }
 
 export interface MonacoDiffSurfaceProps {
-  mode: 'live' | 'review';
+  mode: 'live' | 'review' | 'history-compare';
   documentId: string;
   originalText: string;
   modifiedText: string;
@@ -104,7 +104,7 @@ export default function MonacoDiffSurface({
   const originalModelRef = useRef<monaco.editor.ITextModel | null>(null);
   const boundOriginalTextRef = useRef<string | null>(null);
   const boundOriginalLangRef = useRef<string | null>(null);
-  const boundOriginalModeRef = useRef<'live' | 'review' | null>(null);
+  const boundOriginalModeRef = useRef<'live' | 'review' | 'history-compare' | null>(null);
   const reviewModifiedModelRef = useRef<monaco.editor.ITextModel | null>(null);
   const attachedModifiedModelRef = useRef<monaco.editor.ITextModel | null>(null);
   const diffEpochRef = useRef(0);
@@ -539,7 +539,11 @@ export default function MonacoDiffSurface({
     const nextOriginal = canReuseOriginal
       ? prevOriginal
       : createEphemeralDiffModel(
-          mode === 'review' ? 'review-original' : 'original',
+          mode === 'review'
+            ? 'review-original'
+            : mode === 'history-compare'
+              ? 'history-compare-original'
+              : 'original',
           originalText,
           languageId,
         );
@@ -587,7 +591,11 @@ export default function MonacoDiffSurface({
         prevReviewModified.getLanguageId() === languageId;
       nextModified = canReuseReviewModified
         ? prevReviewModified
-        : createEphemeralDiffModel('review-modified', modifiedText, languageId);
+        : createEphemeralDiffModel(
+            mode === 'history-compare' ? 'history-compare-modified' : 'review-modified',
+            modifiedText,
+            languageId,
+          );
       reviewModifiedModelRef.current = nextModified;
       modifiedTextChanged = !canReuseReviewModified;
     }
@@ -712,7 +720,13 @@ export default function MonacoDiffSurface({
     <div
       ref={containerRef}
       className={`monaco-diff-surface monaco-diff-surface--${mode}`}
-      data-testid={mode === 'review' ? 'monaco-save-review-diff-surface' : 'monaco-diff-surface'}
+      data-testid={
+        mode === 'review'
+          ? 'monaco-save-review-diff-surface'
+          : mode === 'history-compare'
+            ? 'monaco-history-compare-diff-surface'
+            : 'monaco-diff-surface'
+      }
       data-diff-mode={mode}
       data-layout-mode={layoutMode}
     />
