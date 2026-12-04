@@ -909,6 +909,11 @@ function FilesWorkspaceInner({
           activeTransferCount={transfers.length}
           transfersExpanded={focusTransfersExpanded}
           onToggleTransfers={() => setFocusTransfersExpanded((current) => !current)}
+          historyVersions={activeHostTab ? registry.getDocumentHistory(activeHostTab.id) : []}
+          historyBudget={registry.getHistoryBudgetStats()}
+          onRestoreHistoryVersion={(documentId, versionId, options) =>
+            registry.restoreHistoryVersion(documentId, versionId, options)
+          }
         />
       ) : <div className="files-table-wrap">
         {loading && !listing ? <Spinner label="Loading remote directory…" /> : (

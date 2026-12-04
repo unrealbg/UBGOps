@@ -11,6 +11,7 @@ import {
   sanitizeModelUndoWithValidText,
   saveRetainedViewStateIfLive,
 } from './monacoSetup';
+import { isApplyingProgrammaticRestore } from './sessionVersionHistory';
 import {
   MAX_UNDO_HISTORY_BYTES,
   MAX_UNDO_STEPS,
@@ -44,6 +45,7 @@ interface PendingDeferredAction {
   model: monaco.editor.ITextModel;
   modelGeneration: number;
   modelRevision: number | undefined;
+  restoreEpoch: number;
   context: EditableModelGuardCallbacks;
   rejectedVersionId?: number;
   preInvalidLf?: string;
@@ -210,9 +212,11 @@ export function attachCodeEditorGuard(
     if (pendingCompaction !== null) {
       window.clearTimeout(pendingCompaction.timerId);
     }
+    const expectedRestoreEpoch = peekRetainedDocumentMetadata(targetDocId)?.restoreEpoch ?? 0;
     const timerId = window.setTimeout(() => {
       const fired = pendingCompaction;
       pendingCompaction = null;
+      const metaNow = peekRetainedDocumentMetadata(targetDocId);
       if (
         !fired ||
         fired.documentId !== targetDocId ||
@@ -220,7 +224,9 @@ export function attachCodeEditorGuard(
         isModelDisposed(targetModel) ||
         activeDocumentId !== targetDocId ||
         activeContext.documentId !== targetDocId ||
-        !activeContext.editable
+        !activeContext.editable ||
+        !metaNow ||
+        (metaNow.restoreEpoch ?? 0) !== expectedRestoreEpoch
       ) {
         return;
       }
@@ -240,6 +246,7 @@ export function attachCodeEditorGuard(
       model: targetModel,
       modelGeneration: expectedModelGeneration,
       modelRevision: expectedRevision,
+      restoreEpoch: expectedRestoreEpoch,
       context: scheduledCtx,
     };
   };
@@ -257,6 +264,7 @@ export function attachCodeEditorGuard(
       window.clearTimeout(pendingSanitize.timerId);
       pendingSanitize = null;
     }
+    const expectedRestoreEpoch = peekRetainedDocumentMetadata(targetDocId)?.restoreEpoch ?? 0;
     const timerId = window.setTimeout(() => {
       pendingSanitize = null;
       const meta = peekRetainedDocumentMetadata(targetDocId);
@@ -268,7 +276,9 @@ export function attachCodeEditorGuard(
         !activeContext.editable ||
         !meta ||
         meta.modelGeneration !== expectedModelGeneration ||
-        meta.appliedRevision !== expectedRevision
+        meta.appliedRevision !== expectedRevision ||
+        (meta.restoreEpoch ?? 0) !== expectedRestoreEpoch ||
+        meta.pendingInvalidRecovery?.kind !== 'sanitize'
       ) {
         return;
       }
@@ -342,6 +352,7 @@ export function attachCodeEditorGuard(
       model: targetModel,
       modelGeneration: expectedModelGeneration,
       modelRevision: expectedRevision,
+      restoreEpoch: expectedRestoreEpoch,
       context: scheduledCtx,
       preInvalidLf,
     };
@@ -378,6 +389,7 @@ export function attachCodeEditorGuard(
     if (existing !== null) {
       window.clearTimeout(existing.timerId);
     }
+    const expectedRestoreEpoch = peekRetainedDocumentMetadata(targetDocId)?.restoreEpoch ?? 0;
     const timerId = window.setTimeout(() => {
       pendingRevert = null;
       const meta = peekRetainedDocumentMetadata(targetDocId);
@@ -390,6 +402,8 @@ export function attachCodeEditorGuard(
         !meta ||
         meta.modelGeneration !== expectedModelGeneration ||
         meta.appliedRevision !== expectedRevision ||
+        (meta.restoreEpoch ?? 0) !== expectedRestoreEpoch ||
+        meta.pendingInvalidRecovery?.kind !== 'revert' ||
         getModelVersionToken(targetModel) !== rejectedVersionId
       ) {
         return;
@@ -450,6 +464,7 @@ export function attachCodeEditorGuard(
       model: targetModel,
       modelGeneration: expectedModelGeneration,
       modelRevision: expectedRevision,
+      restoreEpoch: expectedRestoreEpoch,
       context: scheduledCtx,
       rejectedVersionId,
       preInvalidLf: preservedPreInvalidLf,
@@ -534,6 +549,7 @@ export function attachCodeEditorGuard(
   const contentDisposable = editor.onDidChangeModelContent((event) => {
     if (applyingGuard) return;
     const docId = activeDocumentId;
+    if (docId && isApplyingProgrammaticRestore(docId)) return;
     const ctx = activeContext;
     if (!docId || ctx.documentId !== docId || !ctx.editable) return;
     const model = editor.getModel();

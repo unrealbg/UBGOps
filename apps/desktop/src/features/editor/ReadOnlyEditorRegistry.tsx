@@ -50,11 +50,22 @@ import {
   sameSessionOwnerTuple,
 } from './editorLifecycle';
 import { detectRemoteFileLanguage, getLanguageById } from './languageDetection';
+import {
+  MAX_HISTORY_AGGREGATE_BYTES,
+  MAX_HISTORY_VERSIONS_PER_DOCUMENT,
+  type RecordHistoryVersionInput,
+  type SessionHistoryBudgetStats,
+  type SessionHistoryVersion,
+  SessionVersionHistoryStore,
+  type VersionCaptureReason,
+  type VersionProvenance,
+} from './sessionVersionHistory';
 import { MAX_EDITOR_PAYLOAD_BYTES, validateEditableText } from './textCodec';
 
 export const MAX_READONLY_DOCUMENTS = 8;
 export const MAX_EDITOR_DOCUMENTS = MAX_READONLY_DOCUMENTS;
 export const MAX_READONLY_BYTES = MAX_EDITOR_PAYLOAD_BYTES;
+export { MAX_HISTORY_AGGREGATE_BYTES, MAX_HISTORY_VERSIONS_PER_DOCUMENT };
 
 const TRANSFER_POLL_INTERVAL_MS = 350;
 const MAX_CONSECUTIVE_POLL_ERRORS = 5;
@@ -67,9 +78,13 @@ export type {
   HostConnectionObservation,
   LastSettledSaveRecord,
   ProtectedWorkSnapshot,
+  SessionHistoryBudgetStats,
+  SessionHistoryVersion,
   SessionOwnerTuple,
   SftpChannelStateObservation,
   UnresolvedMutationFence,
+  VersionCaptureReason,
+  VersionProvenance,
 };
 
 export type DocumentEditState =
@@ -154,12 +169,61 @@ export interface PendingReadOnlyOpen {
   readonly path: string;
 }
 
+export interface RestoreHistoryVersionOptions {
+  readonly expectedModelGeneration?: number | null;
+  readonly expectedBufferGeneration?: number | null;
+  readonly expectedHostSessionId?: string | null;
+  readonly expectedSftpSessionId?: string | null;
+}
+
+export interface RestoreHistoryResult {
+  readonly ok: boolean;
+  readonly reason: string | null;
+  readonly saveLimitWarning: string | null;
+  readonly dirtyDraftCheckpointCreated: boolean;
+  readonly compactedUndoHistory: boolean;
+  readonly partialMutation?: boolean;
+}
+
+export interface ModelRestorerResult {
+  readonly ok: boolean;
+  readonly staleGeneration: boolean;
+  readonly appliedToModel: boolean;
+  readonly canUndo: boolean;
+  readonly canRedo: boolean;
+  readonly compacted: boolean;
+  readonly partialMutation?: boolean;
+  readonly recoveredTextLf?: string | null;
+}
+
 type ModelDisposer = (documentId: string) => void;
+type ModelRestorer = (
+  documentId: string,
+  nextLfText: string,
+  expectedModelGeneration: number | undefined,
+  newline: TextNewline,
+  bom: boolean,
+) => ModelRestorerResult;
+type ModelGenerationPeeker = (documentId: string) => number | null;
 
 let registeredModelDisposer: ModelDisposer | null = null;
+let registeredModelRestorer: ModelRestorer | null = null;
+let registeredModelGenerationPeeker: ModelGenerationPeeker | null = null;
 
 export function registerReadOnlyModelDisposer(disposer: ModelDisposer | null): void {
   registeredModelDisposer = disposer;
+}
+
+export function registerReadOnlyModelRestorer(restorer: ModelRestorer | null): void {
+  registeredModelRestorer = restorer;
+}
+
+export function registerReadOnlyModelGenerationPeeker(peeker: ModelGenerationPeeker | null): void {
+  registeredModelGenerationPeeker = peeker;
+}
+
+export function peekRegisteredModelGeneration(documentId: string): number | null {
+  return registeredModelGenerationPeeker?.(documentId) ?? null;
 }
 
 function disposeRetainedModel(documentId: string): void {
@@ -186,6 +250,14 @@ interface RegistryApi {
   readonly errorsByHost: Readonly<Record<string, string | null>>;
   readonly unresolvedMutationFences: readonly UnresolvedMutationFence[];
   readonly closeAdmissionFrozen: boolean;
+  readonly historyRevision: number;
+  readonly getDocumentHistory: (documentId: string) => readonly SessionHistoryVersion[];
+  readonly getHistoryBudgetStats: () => SessionHistoryBudgetStats;
+  readonly restoreHistoryVersion: (
+    documentId: string,
+    versionId: string,
+    options?: RestoreHistoryVersionOptions,
+  ) => RestoreHistoryResult;
   readonly isCloseAdmissionFrozen: () => boolean;
   readonly openDocument: (
     session: SftpSessionInfo,
@@ -503,9 +575,13 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   >([]);
   const [closeAdmissionFrozen, setCloseAdmissionFrozenState] = useState(false);
   const [protectedWorkVersion, setProtectedWorkVersion] = useState(0);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [activeExternalTransferCount, setActiveExternalTransferCount] = useState(0);
 
   const documentsRef = useRef<ReadOnlyDocumentTab[]>([]);
+  const activeByHostRef = useRef<Record<string, string | null>>({});
+  const historyStoreRef = useRef<SessionVersionHistoryStore>(new SessionVersionHistoryStore());
+  const restoringDocumentsRef = useRef<Set<string>>(new Set());
   const pendingRef = useRef<Map<string, InternalPendingOpen>>(new Map());
   const pendingEditOpenRef = useRef<Map<string, InternalPendingEditOpen>>(new Map());
   const activeSaveAttemptByTabRef = useRef<Map<string, SaveAttemptRecord>>(new Map());
@@ -610,6 +686,121 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     return next;
   }, []);
 
+  const bumpHistoryRevision = useCallback(() => {
+    if (mountedRef.current) {
+      setHistoryRevision((rev) => rev + 1);
+    }
+  }, []);
+
+  const commitActiveByHost = useCallback(
+    (updater: (current: Record<string, string | null>) => Record<string, string | null>) => {
+      const next = updater(activeByHostRef.current);
+      if (next === activeByHostRef.current) return;
+      activeByHostRef.current = next;
+      if (mountedRef.current) {
+        setActiveByHost(next);
+      }
+    },
+    [],
+  );
+
+  const buildHistoryEvictionContext = useCallback(
+    (docsOverride?: readonly ReadOnlyDocumentTab[]) => {
+      const docsList = docsOverride ?? documentsRef.current;
+      const openTabIds = new Set<string>(docsList.map((doc) => doc.id));
+      const activeTabIds = new Set<string>();
+      for (const activeId of Object.values(activeByHostRef.current)) {
+        if (activeId && openTabIds.has(activeId)) {
+          activeTabIds.add(activeId);
+        }
+      }
+      return { openTabIds, activeTabIds };
+    },
+    [],
+  );
+
+  const isSessionLive = useCallback((session: SessionOwnerTuple): boolean => {
+    if (
+      purgedHostWatermarksRef.current.has(session.hostId) ||
+      (registeredHostIdsRef.current !== null && !registeredHostIdsRef.current.has(session.hostId)) ||
+      retiredSessionKeysRef.current.has(retiredHostSessionKey(session.hostId, session.hostSessionId)) ||
+      retiredSessionKeysRef.current.has(
+        retiredSftpSessionKey(session.hostId, session.hostSessionId, session.id),
+      )
+    ) {
+      return false;
+    }
+    const tracked = sessionByHostRef.current.get(session.hostId);
+    if (!tracked) return true;
+    return (
+      tracked.connected &&
+      tracked.hostSessionId === session.hostSessionId &&
+      tracked.sftpSessionId === session.id
+    );
+  }, []);
+
+  const recordTabHistoryVersion = useCallback(
+    (
+      input: RecordHistoryVersionInput,
+      docsOverride?: readonly ReadOnlyDocumentTab[],
+    ): SessionHistoryVersion | null => {
+      if (!mountedRef.current) {
+        return null;
+      }
+      const docsList = docsOverride ?? documentsRef.current;
+      const liveTab = docsList.find((doc) => doc.id === input.documentId);
+      if (
+        !liveTab ||
+        liveTab.disconnected ||
+        liveTab.hostId !== input.hostId ||
+        liveTab.hostSessionId !== input.hostSessionId ||
+        liveTab.sftpSessionId !== input.sftpSessionId ||
+        liveTab.path !== input.path
+      ) {
+        return null;
+      }
+      if (
+        !isSessionLive({
+          hostId: input.hostId,
+          hostSessionId: input.hostSessionId,
+          id: input.sftpSessionId,
+        })
+      ) {
+        return null;
+      }
+      const recorded = historyStoreRef.current.recordVersion(
+        input,
+        buildHistoryEvictionContext(docsList),
+      );
+      if (recorded) {
+        bumpHistoryRevision();
+      }
+      return recorded;
+    },
+    [buildHistoryEvictionContext, bumpHistoryRevision, isSessionLive],
+  );
+
+  const getDocumentHistory = useCallback(
+    (documentId: string): readonly SessionHistoryVersion[] => {
+      const tab = documentsRef.current.find((doc) => doc.id === documentId);
+      if (!tab || tab.disconnected || !isSessionLive(tabSession(tab))) {
+        return [];
+      }
+      return historyStoreRef.current.getDocumentVersions(tab.id, {
+        hostId: tab.hostId,
+        hostSessionId: tab.hostSessionId,
+        sftpSessionId: tab.sftpSessionId,
+        path: tab.path,
+      });
+    },
+    [isSessionLive],
+  );
+
+  const getHistoryBudgetStats = useCallback(
+    (): SessionHistoryBudgetStats => historyStoreRef.current.getStats(),
+    [],
+  );
+
   const commitDocuments = useCallback((nextDocs: ReadOnlyDocumentTab[]) => {
     documentsRef.current = nextDocs;
     if (mountedRef.current) {
@@ -647,26 +838,6 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     },
     [],
   );
-
-  const isSessionLive = useCallback((session: SessionOwnerTuple): boolean => {
-    if (
-      purgedHostWatermarksRef.current.has(session.hostId) ||
-      (registeredHostIdsRef.current !== null && !registeredHostIdsRef.current.has(session.hostId)) ||
-      retiredSessionKeysRef.current.has(retiredHostSessionKey(session.hostId, session.hostSessionId)) ||
-      retiredSessionKeysRef.current.has(
-        retiredSftpSessionKey(session.hostId, session.hostSessionId, session.id),
-      )
-    ) {
-      return false;
-    }
-    const tracked = sessionByHostRef.current.get(session.hostId);
-    if (!tracked) return true;
-    return (
-      tracked.connected &&
-      tracked.hostSessionId === session.hostSessionId &&
-      tracked.sftpSessionId === session.id
-    );
-  }, []);
 
   const syncMutationFenceState = useCallback(() => {
     if (!mountedRef.current) return;
@@ -920,6 +1091,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     const activeRefreshMap = activeRefreshByTabRef.current;
     const activeReloadMap = activeReloadByTabRef.current;
     const settledHistory = settledJobHistoryRef.current;
+    const historyStore = historyStoreRef.current;
     const opGenMap = opGenByTabRef.current;
     const unreleasedMap = unreleasedAuthoritiesRef.current;
     const mutationFencesMap = unresolvedMutationFencesRef.current;
@@ -963,6 +1135,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         disposeRetainedModel(doc.id);
       }
       settledHistory.clear();
+      historyStore.clearAll();
       opGenMap.clear();
       unreleasedMap.clear();
       mutationFencesMap.clear();
@@ -1702,9 +1875,12 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
 
   const isCloseAdmissionFrozen = useCallback(() => closeAdmissionFrozenRef.current, []);
 
-  const selectDocument = useCallback((hostId: string, documentId: string) => {
-    setActiveByHost((current) => ({ ...current, [hostId]: documentId }));
-  }, []);
+  const selectDocument = useCallback(
+    (hostId: string, documentId: string) => {
+      commitActiveByHost((current) => ({ ...current, [hostId]: documentId }));
+    },
+    [commitActiveByHost],
+  );
 
   const setDocumentLanguage = useCallback(
     (documentId: string, languageId: string) => {
@@ -2204,8 +2380,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       bumpTabGen(target.id);
       opGenByTabRef.current.delete(target.id);
       disposeRetainedModel(target.id);
+      if (historyStoreRef.current.clearDocument(target.id)) {
+        bumpHistoryRevision();
+      }
     },
-    [bumpTabGen, fenceOrDiscardAbandonedAuthority],
+    [bumpHistoryRevision, bumpTabGen, fenceOrDiscardAbandonedAuthority],
   );
 
   const closeDocument = useCallback(
@@ -2232,16 +2411,14 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       releaseClosedTabResources(target);
       const nextDocs = documentsRef.current.filter((doc) => doc.id !== documentId);
       commitDocuments(nextDocs);
-      if (mountedRef.current) {
-        setActiveByHost((current) => {
-          if (current[target.hostId] !== documentId) return current;
-          const fallback = nextDocs.find((doc) => doc.hostId === target.hostId)?.id ?? null;
-          return { ...current, [target.hostId]: fallback };
-        });
-      }
+      commitActiveByHost((current) => {
+        if (current[target.hostId] !== documentId) return current;
+        const fallback = nextDocs.find((doc) => doc.hostId === target.hostId)?.id ?? null;
+        return { ...current, [target.hostId]: fallback };
+      });
       return true;
     },
-    [commitDocuments, releaseClosedTabResources, updateTab],
+    [commitActiveByHost, commitDocuments, releaseClosedTabResources, updateTab],
   );
 
   const removeHostDocumentsInternal = useCallback(
@@ -2253,11 +2430,9 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
       const nextDocs = documentsRef.current.filter((doc) => doc.hostId !== hostId);
       commitDocuments(nextDocs);
-      if (mountedRef.current) {
-        setActiveByHost((current) => ({ ...current, [hostId]: null }));
-      }
+      commitActiveByHost((current) => ({ ...current, [hostId]: null }));
     },
-    [commitDocuments, releaseClosedTabResources],
+    [commitActiveByHost, commitDocuments, releaseClosedTabResources],
   );
 
   const closeHostDocuments = useCallback(
@@ -2310,9 +2485,16 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const syncRegisteredHosts = useCallback((hostIds: readonly string[]) => {
-    registeredHostIdsRef.current = new Set(hostIds);
-  }, []);
+  const syncRegisteredHosts = useCallback(
+    (hostIds: readonly string[]) => {
+      const nextSet = new Set(hostIds);
+      registeredHostIdsRef.current = nextSet;
+      if (historyStoreRef.current.clearUnregisteredHosts(nextSet)) {
+        bumpHistoryRevision();
+      }
+    },
+    [bumpHistoryRevision],
+  );
 
   const purgeHost = useCallback(
     (hostId: string) => {
@@ -2406,6 +2588,9 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       if (changedPending) syncPendingState();
       sessionByHostRef.current.delete(hostId);
       removeHostDocumentsInternal(hostId);
+      if (historyStoreRef.current.clearHost(hostId)) {
+        bumpHistoryRevision();
+      }
       if (mountedRef.current) {
         setErrorsByHost((current) => {
           if (!(hostId in current)) return current;
@@ -2417,6 +2602,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
     },
     [
+      bumpHistoryRevision,
       recordPurgedHostWatermark,
       removeHostDocumentsInternal,
       retireHostSessionKeys,
@@ -2655,8 +2841,28 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           approvedBufferGeneration: attempt.snapshotGeneration,
           authorityDocumentId: attempt.authority?.documentId ?? null,
         };
+        const liveOnConfirm = isSessionLive(attempt.session) && !tabBefore.disconnected;
+        if (liveOnConfirm) {
+          recordTabHistoryVersion({
+            documentId: tabBefore.id,
+            hostId: attempt.session.hostId,
+            hostSessionId: attempt.session.hostSessionId,
+            sftpSessionId: attempt.session.id,
+            path: attempt.path,
+            provenance: 'confirmedRemote',
+            captureReason: 'saveConfirmed',
+            capturedAt: savedAt,
+            text: attempt.snapshotText,
+            newline: tabBefore.newline,
+            bom: tabBefore.bom,
+            revisionDocumentId: attempt.authority?.documentId ?? null,
+            saveOpId: attempt.saveOpId,
+            bufferGeneration: attempt.snapshotGeneration,
+            modelRevision: tabBefore.modelRevision,
+          });
+        }
 
-        if (!isSessionLive(attempt.session) || tabBefore.disconnected) {
+        if (!liveOnConfirm) {
           updateTab(attempt.tabId, (doc) => {
             if (doc.activeSaveOpId !== attempt.saveOpId) return doc;
             return {
@@ -2766,6 +2972,24 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       };
 
       const liveNow = isSessionLive(attempt.session) && !tabBefore.disconnected;
+      if (outcome === 'outcomeUnknown' && liveNow) {
+        recordTabHistoryVersion({
+          documentId: tabBefore.id,
+          hostId: attempt.session.hostId,
+          hostSessionId: attempt.session.hostSessionId,
+          sftpSessionId: attempt.session.id,
+          path: attempt.path,
+          provenance: 'uncertainOutcome',
+          captureReason: 'outcomeUnknown',
+          text: attempt.snapshotText,
+          newline: tabBefore.newline,
+          bom: tabBefore.bom,
+          revisionDocumentId: attempt.authority?.documentId ?? null,
+          saveOpId: attempt.saveOpId,
+          bufferGeneration: attempt.snapshotGeneration,
+          modelRevision: tabBefore.modelRevision,
+        });
+      }
       if (outcome === 'outcomeUnknown' && isSessionLive(attempt.session)) {
         // Independent destination mutation fence survives even if the tab is later closed (DEF-04).
         recordUnresolvedMutationFence(
@@ -2805,6 +3029,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     [
       bumpTabGen,
       isSessionLive,
+      recordTabHistoryVersion,
       recordUnresolvedMutationFence,
       runPostSaveRefresh,
       updateTab,
@@ -3436,8 +3661,19 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       if (changedDocs) {
         commitDocuments(nextDocs);
       }
+      if (
+        historyStoreRef.current.clearForRetiredSession(
+          hostId,
+          connected,
+          hostSessionId,
+          effectiveSftpSessionId,
+        )
+      ) {
+        bumpHistoryRevision();
+      }
     },
     [
+      bumpHistoryRevision,
       bumpTabGen,
       commitDocuments,
       retireHostSessionKeys,
@@ -3461,9 +3697,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           doc.path === path,
       );
       if (existing) {
-        if (mountedRef.current) {
-          setActiveByHost((current) => ({ ...current, [session.hostId]: existing.id }));
-        }
+        commitActiveByHost((current) => ({ ...current, [session.hostId]: existing.id }));
         return existing;
       }
 
@@ -3536,9 +3770,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             doc.path === path,
         );
         if (existingPostAwait) {
-          if (mountedRef.current) {
-            setActiveByHost((current) => ({ ...current, [session.hostId]: existingPostAwait.id }));
-          }
+          commitActiveByHost((current) => ({
+            ...current,
+            [session.hostId]: existingPostAwait.id,
+          }));
           return existingPostAwait;
         }
 
@@ -3609,9 +3844,26 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         };
         const nextDocs = [...documentsRef.current, tab];
         commitDocuments(nextDocs);
-        if (mountedRef.current) {
-          setActiveByHost((current) => ({ ...current, [session.hostId]: tab.id }));
-        }
+        commitActiveByHost((current) => ({ ...current, [session.hostId]: tab.id }));
+        recordTabHistoryVersion(
+          {
+            documentId: tab.id,
+            hostId: tab.hostId,
+            hostSessionId: tab.hostSessionId,
+            sftpSessionId: tab.sftpSessionId,
+            path: tab.path,
+            provenance: 'confirmedRemote',
+            captureReason: 'initialOpen',
+            text: tab.text,
+            newline: tab.newline,
+            bom: tab.bom,
+            revisionDocumentId: result.id,
+            saveOpId: null,
+            bufferGeneration: 0,
+            modelRevision: 0,
+          },
+          nextDocs,
+        );
         return tab;
       } catch (reason) {
         if (mountedRef.current && !entry.cancelled) {
@@ -3624,7 +3876,14 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         syncPendingState();
       }
     },
-    [clearHostError, commitDocuments, isSessionLive, syncPendingState],
+    [
+      clearHostError,
+      commitActiveByHost,
+      commitDocuments,
+      isSessionLive,
+      recordTabHistoryVersion,
+      syncPendingState,
+    ],
   );
 
   const promoteToEditable = useCallback(
@@ -3739,10 +3998,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
 
         const remoteChangedSinceReadOnly = result.text !== currentTab.text;
         const authority = allocateAuthority(result.id, owner, target.path);
-        let promoted: ReadOnlyDocumentTab | null = null;
-        const nextDocs = documentsRef.current.map((doc) => {
+        let promotedTab: ReadOnlyDocumentTab | null = null;
+        const nextDocs = documentsRef.current.map((doc): ReadOnlyDocumentTab => {
           if (doc.id !== documentId) return doc;
-          promoted = {
+          const nextTab: ReadOnlyDocumentTab = {
             ...doc,
             text: result.text,
             originalBytes: result.originalBytes,
@@ -3768,10 +4027,33 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             canUndo: false,
             canRedo: false,
           };
-          return promoted;
+          promotedTab = nextTab;
+          return nextTab;
         });
         commitDocuments(nextDocs);
-        return promoted;
+        const committedPromoted = nextDocs.find((doc) => doc.id === documentId) ?? promotedTab;
+        if (committedPromoted) {
+          recordTabHistoryVersion(
+            {
+              documentId: committedPromoted.id,
+              hostId: committedPromoted.hostId,
+              hostSessionId: committedPromoted.hostSessionId,
+              sftpSessionId: committedPromoted.sftpSessionId,
+              path: committedPromoted.path,
+              provenance: 'confirmedRemote',
+              captureReason: 'promoteToEditable',
+              text: result.text,
+              newline: result.newline,
+              bom: result.bom,
+              revisionDocumentId: result.id,
+              saveOpId: null,
+              bufferGeneration: committedPromoted.bufferGeneration,
+              modelRevision: committedPromoted.modelRevision,
+            },
+            nextDocs,
+          );
+        }
+        return committedPromoted;
       } catch (reason) {
         const message = applicationError(reason).message;
         updateTab(documentId, (doc) =>
@@ -3797,6 +4079,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       hasActiveEditAuthority,
       isFenceBudgetExhausted,
       isSessionLive,
+      recordTabHistoryVersion,
       updateTab,
     ],
   );
@@ -3824,9 +4107,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           doc.path === path,
       );
       if (existing) {
-        if (mountedRef.current) {
-          setActiveByHost((current) => ({ ...current, [session.hostId]: existing.id }));
-        }
+        commitActiveByHost((current) => ({ ...current, [session.hostId]: existing.id }));
         if (existing.editable || existing.editDocumentId) {
           return existing;
         }
@@ -3999,10 +4280,28 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           lastSavedAt: null,
           lastSettledSave: null,
         };
-        commitDocuments([...documentsRef.current, tab]);
-        if (mountedRef.current) {
-          setActiveByHost((current) => ({ ...current, [session.hostId]: tab.id }));
-        }
+        const nextDocs = [...documentsRef.current, tab];
+        commitDocuments(nextDocs);
+        commitActiveByHost((current) => ({ ...current, [session.hostId]: tab.id }));
+        recordTabHistoryVersion(
+          {
+            documentId: tab.id,
+            hostId: tab.hostId,
+            hostSessionId: tab.hostSessionId,
+            sftpSessionId: tab.sftpSessionId,
+            path: tab.path,
+            provenance: 'confirmedRemote',
+            captureReason: 'initialOpen',
+            text: tab.text,
+            newline: tab.newline,
+            bom: tab.bom,
+            revisionDocumentId: result.id,
+            saveOpId: null,
+            bufferGeneration: 0,
+            modelRevision: 0,
+          },
+          nextDocs,
+        );
         return tab;
       } catch (reason) {
         if (mountedRef.current && !pendingEdit.cancelled) {
@@ -4019,12 +4318,14 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     [
       allocateAuthority,
       clearHostError,
+      commitActiveByHost,
       commitDocuments,
       fenceOrDiscardAbandonedAuthority,
       hasActiveEditAuthority,
       isFenceBudgetExhausted,
       isSessionLive,
       promoteToEditable,
+      recordTabHistoryVersion,
       syncPendingState,
     ],
   );
@@ -4280,6 +4581,24 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           savePlan: immutablePlan,
           editError: null,
         }));
+        if (snapshotText !== baselineText) {
+          recordTabHistoryVersion({
+            documentId: current.id,
+            hostId: current.hostId,
+            hostSessionId: current.hostSessionId,
+            sftpSessionId: current.sftpSessionId,
+            path: current.path,
+            provenance: 'localDraft',
+            captureReason: 'preSaveDraft',
+            text: snapshotText,
+            newline: snapshotNewline,
+            bom: snapshotBom,
+            revisionDocumentId: editDocumentId,
+            saveOpId: null,
+            bufferGeneration: snapshotGeneration,
+            modelRevision: current.modelRevision,
+          });
+        }
         return plan;
       } catch (reason) {
         const err = applicationError(reason);
@@ -4322,7 +4641,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return null;
       }
     },
-    [bumpTabGen, isSessionLive, updateTab],
+    [bumpTabGen, isSessionLive, recordTabHistoryVersion, updateTab],
   );
 
   const cancelSavePreparation = useCallback(
@@ -4636,6 +4955,32 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
 
       const owner = ownerTuple(session);
+      const currentTabOwner = tabSession(target);
+      if (
+        target.dirty &&
+        options?.allowDirtyDiscard &&
+        !target.disconnected &&
+        sameSessionOwnerTuple(currentTabOwner, owner) &&
+        isSessionLive(currentTabOwner)
+      ) {
+        recordTabHistoryVersion({
+          documentId: target.id,
+          hostId: target.hostId,
+          hostSessionId: target.hostSessionId,
+          sftpSessionId: target.sftpSessionId,
+          path: target.path,
+          provenance: 'localDraft',
+          captureReason: 'preReloadCheckpoint',
+          text: target.draftText,
+          newline: target.newline,
+          bom: target.bom,
+          revisionDocumentId: target.editDocumentId,
+          saveOpId: null,
+          bufferGeneration: target.bufferGeneration,
+          modelRevision: target.modelRevision,
+        });
+      }
+
       const reloadDestKey = mutationDestinationKey(
         owner.hostId,
         owner.hostSessionId,
@@ -4808,10 +5153,9 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             return null;
           }
           const freshAuthority = allocateAuthority(fresh.id, freshOwner, fresh.path);
-          let updatedTab: ReadOnlyDocumentTab | null = null;
-          const nextDocs = documentsRef.current.map((doc) => {
+          const nextDocs = documentsRef.current.map((doc): ReadOnlyDocumentTab => {
             if (doc.id !== documentId) return doc;
-            updatedTab = {
+            return {
               ...doc,
               hostId: fresh.hostId,
               hostSessionId: fresh.hostSessionId,
@@ -4842,10 +5186,31 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               canUndo: false,
               canRedo: false,
             };
-            return updatedTab;
           });
           commitDocuments(nextDocs);
-          return updatedTab;
+          const committedReloaded = nextDocs.find((doc) => doc.id === documentId) ?? null;
+          if (committedReloaded) {
+            recordTabHistoryVersion(
+              {
+                documentId: committedReloaded.id,
+                hostId: committedReloaded.hostId,
+                hostSessionId: committedReloaded.hostSessionId,
+                sftpSessionId: committedReloaded.sftpSessionId,
+                path: committedReloaded.path,
+                provenance: 'confirmedRemote',
+                captureReason: 'reloadConfirmed',
+                text: fresh.text,
+                newline: fresh.newline,
+                bom: fresh.bom,
+                revisionDocumentId: fresh.id,
+                saveOpId: null,
+                bufferGeneration: committedReloaded.bufferGeneration,
+                modelRevision: committedReloaded.modelRevision,
+              },
+              nextDocs,
+            );
+          }
+          return committedReloaded;
         } catch (reason) {
           releaseReloadRecord();
           updateTab(documentId, (doc) =>
@@ -4884,11 +5249,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         ) {
           return null;
         }
-        let updatedTab: ReadOnlyDocumentTab | null = null;
         const stillFenced = unresolvedMutationFencesRef.current.has(reloadDestKey);
-        const nextDocs = documentsRef.current.map((doc) => {
+        const nextDocs = documentsRef.current.map((doc): ReadOnlyDocumentTab => {
           if (doc.id !== documentId) return doc;
-          updatedTab = {
+          return {
             ...doc,
             hostId: freshRo.hostId,
             hostSessionId: freshRo.hostSessionId,
@@ -4920,10 +5284,31 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               ? 'Reloaded remote file for read-only inspection. Write access remains locked while the previous save outcome is unresolved.'
               : null,
           };
-          return updatedTab;
         });
         commitDocuments(nextDocs);
-        return updatedTab;
+        const committedRo = nextDocs.find((doc) => doc.id === documentId) ?? null;
+        if (committedRo) {
+          recordTabHistoryVersion(
+            {
+              documentId: committedRo.id,
+              hostId: committedRo.hostId,
+              hostSessionId: committedRo.hostSessionId,
+              sftpSessionId: committedRo.sftpSessionId,
+              path: committedRo.path,
+              provenance: 'confirmedRemote',
+              captureReason: 'reloadConfirmed',
+              text: freshRo.text,
+              newline: freshRo.newline,
+              bom: freshRo.bom,
+              revisionDocumentId: freshRo.id,
+              saveOpId: null,
+              bufferGeneration: committedRo.bufferGeneration,
+              modelRevision: committedRo.modelRevision,
+            },
+            nextDocs,
+          );
+        }
+        return committedRo;
       } catch (reason) {
         releaseReloadRecord();
         const stillFenced = unresolvedMutationFencesRef.current.has(reloadDestKey);
@@ -4951,6 +5336,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       fenceOrDiscardAbandonedAuthority,
       isFenceBudgetExhausted,
       isSessionLive,
+      recordTabHistoryVersion,
       removeFenceIfExactGeneration,
       updateTab,
     ],
@@ -4987,6 +5373,30 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       ) {
         return false;
       }
+      const currentTabOwner = tabSession(target);
+      if (
+        target.dirty &&
+        target.draftText !== target.baselineText &&
+        !target.disconnected &&
+        isSessionLive(currentTabOwner)
+      ) {
+        recordTabHistoryVersion({
+          documentId: target.id,
+          hostId: target.hostId,
+          hostSessionId: target.hostSessionId,
+          sftpSessionId: target.sftpSessionId,
+          path: target.path,
+          provenance: 'localDraft',
+          captureReason: 'preDiscardCheckpoint',
+          text: target.draftText,
+          newline: target.newline,
+          bom: target.bom,
+          revisionDocumentId: target.editDocumentId,
+          saveOpId: null,
+          bufferGeneration: target.bufferGeneration,
+          modelRevision: target.modelRevision,
+        });
+      }
       return updateTab(documentId, (doc) => {
         const restoredState: DocumentEditState =
           doc.editState === 'outcomeUnknown' || doc.lastSaveOutcome === 'outcomeUnknown'
@@ -5015,7 +5425,275 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         };
       });
     },
-    [updateTab],
+    [isSessionLive, recordTabHistoryVersion, updateTab],
+  );
+
+  const restoreHistoryVersion = useCallback(
+    (
+      documentId: string,
+      versionId: string,
+      options?: RestoreHistoryVersionOptions,
+    ): RestoreHistoryResult => {
+      const fail = (
+        reason: string,
+        partialMutation = false,
+      ): RestoreHistoryResult => ({
+        ok: false,
+        reason,
+        saveLimitWarning: null,
+        dirtyDraftCheckpointCreated: false,
+        compactedUndoHistory: false,
+        partialMutation,
+      });
+
+      if (restoringDocumentsRef.current.has(documentId)) {
+        return fail('Historical restoration is already in progress for this document.');
+      }
+      restoringDocumentsRef.current.add(documentId);
+      try {
+        if (closeAdmissionFrozenRef.current) {
+          return fail('Application closing is in progress; history restoration is blocked.');
+        }
+
+        const target = documentsRef.current.find((doc) => doc.id === documentId);
+        if (!target) {
+          return fail('Cannot restore history because the target document is no longer open.');
+        }
+        if (!target.editable || target.disconnected || target.editState === 'disconnected') {
+          return fail('Cannot restore history while the document is disconnected or read-only.');
+        }
+        if (
+          target.savePlan !== null ||
+          target.activeSaveOpId !== null ||
+          target.refreshPending ||
+          target.reloadPending ||
+          activeSaveAttemptByTabRef.current.has(documentId) ||
+          activeRefreshByTabRef.current.has(documentId) ||
+          activeReloadByTabRef.current.has(documentId) ||
+          target.editState === 'openingForEdit' ||
+          target.editState === 'savePreparation' ||
+          target.editState === 'cancellingSave' ||
+          target.editState === 'saving' ||
+          target.editState === 'reloading'
+        ) {
+          return fail('Wait for the active save or reload operation to settle before restoring history.');
+        }
+        const owner = tabSession(target);
+        if (
+          target.editState === 'outcomeUnknown' ||
+          target.lastSaveOutcome === 'outcomeUnknown' ||
+          hasUnresolvedMutationFence(owner, target.path)
+        ) {
+          return fail(
+            'Cannot restore history while a previous remote save outcome is unresolved. Reload the remote file first.',
+          );
+        }
+        if (
+          !isSessionLive(owner) ||
+          (options?.expectedHostSessionId !== undefined &&
+            options.expectedHostSessionId !== null &&
+            target.hostSessionId !== options.expectedHostSessionId) ||
+          (options?.expectedSftpSessionId !== undefined &&
+            options.expectedSftpSessionId !== null &&
+            target.sftpSessionId !== options.expectedSftpSessionId)
+        ) {
+          return fail('Cannot restore history because the SFTP session is no longer active or matching.');
+        }
+        if (
+          options?.expectedBufferGeneration !== undefined &&
+          options.expectedBufferGeneration !== null &&
+          target.bufferGeneration !== options.expectedBufferGeneration
+        ) {
+          return fail('Document buffer changed before history restoration could be applied.');
+        }
+        if (
+          options?.expectedModelGeneration !== undefined &&
+          options.expectedModelGeneration !== null
+        ) {
+          const liveModelGeneration = peekRegisteredModelGeneration(documentId);
+          if (liveModelGeneration !== options.expectedModelGeneration) {
+            return fail('Editor model generation is stale; reopen history before restoring.');
+          }
+        }
+
+        const version = historyStoreRef.current.getVersion(documentId, versionId, {
+          hostId: target.hostId,
+          hostSessionId: target.hostSessionId,
+          sftpSessionId: target.sftpSessionId,
+          path: target.path,
+        });
+        if (!version) {
+          return fail('Selected historical version is no longer available in this session.');
+        }
+        if (
+          version.documentId !== target.id ||
+          version.hostId !== target.hostId ||
+          version.hostSessionId !== target.hostSessionId ||
+          version.sftpSessionId !== target.sftpSessionId ||
+          version.path !== target.path
+        ) {
+          return fail('Historical version does not belong to the active document session.');
+        }
+
+        const validation = validateEditableText(version.text, target.newline, target.bom);
+        if (!validation.canHoldLocally) {
+          return fail(
+            validation.reason ?? 'Historical version exceeds the local editor buffer safety ceiling.',
+          );
+        }
+
+        const saveLimitWarning = !validation.canSave
+          ? validation.reason ??
+            'Restored locally within the 1.5 MiB buffer ceiling, but exceeds the 1 MiB safe-save remote payload limit and cannot be saved remotely.'
+          : null;
+
+        // Capture immutable pre-restore snapshot values BEFORE model mutation; publish checkpoint
+        // ONLY after model restoration and coordinator state commit both succeed atomically.
+        const preDraftText = target.draftText;
+        const preDirty = target.dirty;
+        const preNewline = target.newline;
+        const preBom = target.bom;
+        const preBufferGeneration = target.bufferGeneration;
+        const preModelRevision = target.modelRevision;
+        const preEditDocId = target.editDocumentId;
+        const preDraftValid = validateEditableText(preDraftText, preNewline, preBom).canHoldLocally;
+
+        let modelResult: ModelRestorerResult | null = null;
+        if (registeredModelRestorer) {
+          try {
+            modelResult = registeredModelRestorer(
+              documentId,
+              version.text,
+              options?.expectedModelGeneration ?? undefined,
+              target.newline,
+              target.bom,
+            );
+          } catch {
+            return fail('Editor model threw an error while applying historical restoration.', false);
+          }
+          if (!modelResult.ok || modelResult.staleGeneration) {
+            const partialMutation = modelResult.partialMutation === true;
+            if (partialMutation) {
+              const postFail = documentsRef.current.find((doc) => doc.id === documentId);
+              if (
+                postFail &&
+                !postFail.disconnected &&
+                postFail.bufferGeneration === preBufferGeneration &&
+                postFail.modelRevision === preModelRevision &&
+                sameSessionOwnerTuple(tabSession(postFail), owner)
+              ) {
+                const reconciledText =
+                  typeof modelResult.recoveredTextLf === 'string'
+                    ? modelResult.recoveredTextLf
+                    : postFail.draftText;
+                updateTab(documentId, (doc) => ({
+                  ...doc,
+                  draftText: reconciledText,
+                  dirty: reconciledText !== doc.baselineText,
+                  bufferGeneration: doc.bufferGeneration + 1,
+                  savePlan: null,
+                  canUndo: modelResult!.canUndo,
+                  canRedo: modelResult!.canRedo,
+                  editError:
+                    'Partial editor mutation occurred during failed historical restore; buffer was reconciled without committing history.',
+                }));
+              }
+            }
+            return fail(
+              modelResult.staleGeneration
+                ? 'Editor model generation is stale; restoration rejected.'
+                : partialMutation
+                  ? 'Historical restoration failed partway; local buffer was reconciled.'
+                  : 'Could not apply historical snapshot cleanly to the active editor model.',
+              partialMutation,
+            );
+          }
+        }
+
+        // Re-validate after restorer callback: never commit over drifted edits or retired authority.
+        const currentAfterModel = documentsRef.current.find((doc) => doc.id === documentId);
+        if (
+          closeAdmissionFrozenRef.current ||
+          !currentAfterModel ||
+          currentAfterModel.disconnected ||
+          currentAfterModel.bufferGeneration !== preBufferGeneration ||
+          currentAfterModel.modelRevision !== preModelRevision ||
+          !sameSessionOwnerTuple(tabSession(currentAfterModel), owner) ||
+          !isSessionLive(tabSession(currentAfterModel))
+        ) {
+          return fail(
+            'Document or session state changed during restoration; historical restore aborted.',
+            modelResult?.appliedToModel ?? false,
+          );
+        }
+
+        const appliedModel = modelResult;
+        const committed = updateTab(documentId, (doc) => {
+          const nextDirty = version.text !== doc.baselineText;
+          let nextEditState: DocumentEditState = doc.editState;
+          if (
+            doc.editState === 'editableClean' ||
+            doc.editState === 'editableModified' ||
+            doc.editState === 'saveConfirmed' ||
+            doc.editState === 'saveFailed' ||
+            doc.editState === 'savePreparation'
+          ) {
+            nextEditState = nextDirty ? 'editableModified' : 'editableClean';
+          }
+          return {
+            ...doc,
+            draftText: version.text,
+            dirty: nextDirty,
+            bufferGeneration: doc.bufferGeneration + 1,
+            savePlan: null,
+            editState: nextEditState,
+            canUndo: appliedModel?.appliedToModel ? appliedModel.canUndo : doc.canUndo,
+            canRedo: appliedModel?.appliedToModel ? appliedModel.canRedo : doc.canRedo,
+            editError: saveLimitWarning ?? (doc.editState === 'saveFailed' ? null : doc.editError),
+          };
+        });
+
+        if (!committed) {
+          return fail(
+            'Could not commit restored historical buffer to document coordinator.',
+            modelResult?.appliedToModel ?? false,
+          );
+        }
+
+        let dirtyDraftCheckpointCreated = false;
+        if (preDirty && preDraftText !== version.text && preDraftValid) {
+          const checkpoint = recordTabHistoryVersion({
+            documentId: target.id,
+            hostId: owner.hostId,
+            hostSessionId: owner.hostSessionId,
+            sftpSessionId: owner.id,
+            path: target.path,
+            provenance: 'localDraft',
+            captureReason: 'preRestoreCheckpoint',
+            text: preDraftText,
+            newline: preNewline,
+            bom: preBom,
+            revisionDocumentId: preEditDocId,
+            saveOpId: null,
+            bufferGeneration: preBufferGeneration,
+            modelRevision: preModelRevision,
+          });
+          dirtyDraftCheckpointCreated = checkpoint !== null;
+        }
+
+        return {
+          ok: true,
+          reason: null,
+          saveLimitWarning,
+          dirtyDraftCheckpointCreated,
+          compactedUndoHistory: modelResult?.compacted ?? false,
+          partialMutation: false,
+        };
+      } finally {
+        restoringDocumentsRef.current.delete(documentId);
+      }
+    },
+    [hasUnresolvedMutationFence, isSessionLive, recordTabHistoryVersion, updateTab],
   );
 
   const api = useMemo<RegistryApi>(
@@ -5026,6 +5704,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       errorsByHost,
       unresolvedMutationFences,
       closeAdmissionFrozen,
+      historyRevision,
+      getDocumentHistory,
+      getHistoryBudgetStats,
+      restoreHistoryVersion,
       isCloseAdmissionFrozen,
       openDocument,
       openEditableDocument,
@@ -5080,6 +5762,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       errorsByHost,
       unresolvedMutationFences,
       closeAdmissionFrozen,
+      historyRevision,
+      getDocumentHistory,
+      getHistoryBudgetStats,
+      restoreHistoryVersion,
       isCloseAdmissionFrozen,
       openDocument,
       openEditableDocument,
