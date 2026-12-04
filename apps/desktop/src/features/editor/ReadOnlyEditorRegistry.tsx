@@ -182,6 +182,7 @@ export interface RestoreHistoryResult {
   readonly saveLimitWarning: string | null;
   readonly dirtyDraftCheckpointCreated: boolean;
   readonly compactedUndoHistory: boolean;
+  readonly partialMutation?: boolean;
 }
 
 export interface ModelRestorerResult {
@@ -191,6 +192,8 @@ export interface ModelRestorerResult {
   readonly canUndo: boolean;
   readonly canRedo: boolean;
   readonly compacted: boolean;
+  readonly partialMutation?: boolean;
+  readonly recoveredTextLf?: string | null;
 }
 
 type ModelDisposer = (documentId: string) => void;
@@ -578,6 +581,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const documentsRef = useRef<ReadOnlyDocumentTab[]>([]);
   const activeByHostRef = useRef<Record<string, string | null>>({});
   const historyStoreRef = useRef<SessionVersionHistoryStore>(new SessionVersionHistoryStore());
+  const restoringDocumentsRef = useRef<Set<string>>(new Set());
   const pendingRef = useRef<Map<string, InternalPendingOpen>>(new Map());
   const pendingEditOpenRef = useRef<Map<string, InternalPendingEditOpen>>(new Map());
   const activeSaveAttemptByTabRef = useRef<Map<string, SaveAttemptRecord>>(new Map());
@@ -715,27 +719,81 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const isSessionLive = useCallback((session: SessionOwnerTuple): boolean => {
+    if (
+      purgedHostWatermarksRef.current.has(session.hostId) ||
+      (registeredHostIdsRef.current !== null && !registeredHostIdsRef.current.has(session.hostId)) ||
+      retiredSessionKeysRef.current.has(retiredHostSessionKey(session.hostId, session.hostSessionId)) ||
+      retiredSessionKeysRef.current.has(
+        retiredSftpSessionKey(session.hostId, session.hostSessionId, session.id),
+      )
+    ) {
+      return false;
+    }
+    const tracked = sessionByHostRef.current.get(session.hostId);
+    if (!tracked) return true;
+    return (
+      tracked.connected &&
+      tracked.hostSessionId === session.hostSessionId &&
+      tracked.sftpSessionId === session.id
+    );
+  }, []);
+
   const recordTabHistoryVersion = useCallback(
     (
       input: RecordHistoryVersionInput,
       docsOverride?: readonly ReadOnlyDocumentTab[],
     ): SessionHistoryVersion | null => {
+      if (!mountedRef.current) {
+        return null;
+      }
+      const docsList = docsOverride ?? documentsRef.current;
+      const liveTab = docsList.find((doc) => doc.id === input.documentId);
+      if (
+        !liveTab ||
+        liveTab.disconnected ||
+        liveTab.hostId !== input.hostId ||
+        liveTab.hostSessionId !== input.hostSessionId ||
+        liveTab.sftpSessionId !== input.sftpSessionId ||
+        liveTab.path !== input.path
+      ) {
+        return null;
+      }
+      if (
+        !isSessionLive({
+          hostId: input.hostId,
+          hostSessionId: input.hostSessionId,
+          id: input.sftpSessionId,
+        })
+      ) {
+        return null;
+      }
       const recorded = historyStoreRef.current.recordVersion(
         input,
-        buildHistoryEvictionContext(docsOverride),
+        buildHistoryEvictionContext(docsList),
       );
       if (recorded) {
         bumpHistoryRevision();
       }
       return recorded;
     },
-    [buildHistoryEvictionContext, bumpHistoryRevision],
+    [buildHistoryEvictionContext, bumpHistoryRevision, isSessionLive],
   );
 
   const getDocumentHistory = useCallback(
-    (documentId: string): readonly SessionHistoryVersion[] =>
-      historyStoreRef.current.getDocumentVersions(documentId),
-    [],
+    (documentId: string): readonly SessionHistoryVersion[] => {
+      const tab = documentsRef.current.find((doc) => doc.id === documentId);
+      if (!tab || tab.disconnected || !isSessionLive(tabSession(tab))) {
+        return [];
+      }
+      return historyStoreRef.current.getDocumentVersions(tab.id, {
+        hostId: tab.hostId,
+        hostSessionId: tab.hostSessionId,
+        sftpSessionId: tab.sftpSessionId,
+        path: tab.path,
+      });
+    },
+    [isSessionLive],
   );
 
   const getHistoryBudgetStats = useCallback(
@@ -780,26 +838,6 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     },
     [],
   );
-
-  const isSessionLive = useCallback((session: SessionOwnerTuple): boolean => {
-    if (
-      purgedHostWatermarksRef.current.has(session.hostId) ||
-      (registeredHostIdsRef.current !== null && !registeredHostIdsRef.current.has(session.hostId)) ||
-      retiredSessionKeysRef.current.has(retiredHostSessionKey(session.hostId, session.hostSessionId)) ||
-      retiredSessionKeysRef.current.has(
-        retiredSftpSessionKey(session.hostId, session.hostSessionId, session.id),
-      )
-    ) {
-      return false;
-    }
-    const tracked = sessionByHostRef.current.get(session.hostId);
-    if (!tracked) return true;
-    return (
-      tracked.connected &&
-      tracked.hostSessionId === session.hostSessionId &&
-      tracked.sftpSessionId === session.id
-    );
-  }, []);
 
   const syncMutationFenceState = useCallback(() => {
     if (!mountedRef.current) return;
@@ -2447,9 +2485,16 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const syncRegisteredHosts = useCallback((hostIds: readonly string[]) => {
-    registeredHostIdsRef.current = new Set(hostIds);
-  }, []);
+  const syncRegisteredHosts = useCallback(
+    (hostIds: readonly string[]) => {
+      const nextSet = new Set(hostIds);
+      registeredHostIdsRef.current = nextSet;
+      if (historyStoreRef.current.clearUnregisteredHosts(nextSet)) {
+        bumpHistoryRevision();
+      }
+    },
+    [bumpHistoryRevision],
+  );
 
   const purgeHost = useCallback(
     (hostId: string) => {
@@ -2796,25 +2841,28 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           approvedBufferGeneration: attempt.snapshotGeneration,
           authorityDocumentId: attempt.authority?.documentId ?? null,
         };
-        recordTabHistoryVersion({
-          documentId: tabBefore.id,
-          hostId: attempt.session.hostId,
-          hostSessionId: attempt.session.hostSessionId,
-          sftpSessionId: attempt.session.id,
-          path: attempt.path,
-          provenance: 'confirmedRemote',
-          captureReason: 'saveConfirmed',
-          capturedAt: savedAt,
-          text: attempt.snapshotText,
-          newline: tabBefore.newline,
-          bom: tabBefore.bom,
-          revisionDocumentId: attempt.authority?.documentId ?? null,
-          saveOpId: attempt.saveOpId,
-          bufferGeneration: attempt.snapshotGeneration,
-          modelRevision: tabBefore.modelRevision,
-        });
+        const liveOnConfirm = isSessionLive(attempt.session) && !tabBefore.disconnected;
+        if (liveOnConfirm) {
+          recordTabHistoryVersion({
+            documentId: tabBefore.id,
+            hostId: attempt.session.hostId,
+            hostSessionId: attempt.session.hostSessionId,
+            sftpSessionId: attempt.session.id,
+            path: attempt.path,
+            provenance: 'confirmedRemote',
+            captureReason: 'saveConfirmed',
+            capturedAt: savedAt,
+            text: attempt.snapshotText,
+            newline: tabBefore.newline,
+            bom: tabBefore.bom,
+            revisionDocumentId: attempt.authority?.documentId ?? null,
+            saveOpId: attempt.saveOpId,
+            bufferGeneration: attempt.snapshotGeneration,
+            modelRevision: tabBefore.modelRevision,
+          });
+        }
 
-        if (!isSessionLive(attempt.session) || tabBefore.disconnected) {
+        if (!liveOnConfirm) {
           updateTab(attempt.tabId, (doc) => {
             if (doc.activeSaveOpId !== attempt.saveOpId) return doc;
             return {
@@ -4906,7 +4954,15 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return null;
       }
 
-      if (target.dirty && options?.allowDirtyDiscard) {
+      const owner = ownerTuple(session);
+      const currentTabOwner = tabSession(target);
+      if (
+        target.dirty &&
+        options?.allowDirtyDiscard &&
+        !target.disconnected &&
+        sameSessionOwnerTuple(currentTabOwner, owner) &&
+        isSessionLive(currentTabOwner)
+      ) {
         recordTabHistoryVersion({
           documentId: target.id,
           hostId: target.hostId,
@@ -4925,7 +4981,6 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         });
       }
 
-      const owner = ownerTuple(session);
       const reloadDestKey = mutationDestinationKey(
         owner.hostId,
         owner.hostSessionId,
@@ -5318,7 +5373,13 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       ) {
         return false;
       }
-      if (target.dirty && target.draftText !== target.baselineText) {
+      const currentTabOwner = tabSession(target);
+      if (
+        target.dirty &&
+        target.draftText !== target.baselineText &&
+        !target.disconnected &&
+        isSessionLive(currentTabOwner)
+      ) {
         recordTabHistoryVersion({
           documentId: target.id,
           hostId: target.hostId,
@@ -5364,7 +5425,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         };
       });
     },
-    [recordTabHistoryVersion, updateTab],
+    [isSessionLive, recordTabHistoryVersion, updateTab],
   );
 
   const restoreHistoryVersion = useCallback(
@@ -5373,177 +5434,264 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       versionId: string,
       options?: RestoreHistoryVersionOptions,
     ): RestoreHistoryResult => {
-      const fail = (reason: string): RestoreHistoryResult => ({
+      const fail = (
+        reason: string,
+        partialMutation = false,
+      ): RestoreHistoryResult => ({
         ok: false,
         reason,
         saveLimitWarning: null,
         dirtyDraftCheckpointCreated: false,
         compactedUndoHistory: false,
+        partialMutation,
       });
 
-      if (closeAdmissionFrozenRef.current) {
-        return fail('Application closing is in progress; history restoration is blocked.');
+      if (restoringDocumentsRef.current.has(documentId)) {
+        return fail('Historical restoration is already in progress for this document.');
       }
-
-      const target = documentsRef.current.find((doc) => doc.id === documentId);
-      if (!target) {
-        return fail('Cannot restore history because the target document is no longer open.');
-      }
-      if (!target.editable || target.disconnected || target.editState === 'disconnected') {
-        return fail('Cannot restore history while the document is disconnected or read-only.');
-      }
-      if (
-        target.savePlan !== null ||
-        target.activeSaveOpId !== null ||
-        target.refreshPending ||
-        target.reloadPending ||
-        activeSaveAttemptByTabRef.current.has(documentId) ||
-        activeRefreshByTabRef.current.has(documentId) ||
-        activeReloadByTabRef.current.has(documentId) ||
-        target.editState === 'openingForEdit' ||
-        target.editState === 'savePreparation' ||
-        target.editState === 'cancellingSave' ||
-        target.editState === 'saving' ||
-        target.editState === 'reloading'
-      ) {
-        return fail('Wait for the active save or reload operation to settle before restoring history.');
-      }
-      const owner = tabSession(target);
-      if (
-        target.editState === 'outcomeUnknown' ||
-        target.lastSaveOutcome === 'outcomeUnknown' ||
-        hasUnresolvedMutationFence(owner, target.path)
-      ) {
-        return fail(
-          'Cannot restore history while a previous remote save outcome is unresolved. Reload the remote file first.',
-        );
-      }
-      if (
-        !isSessionLive(owner) ||
-        (options?.expectedHostSessionId !== undefined &&
-          options.expectedHostSessionId !== null &&
-          target.hostSessionId !== options.expectedHostSessionId) ||
-        (options?.expectedSftpSessionId !== undefined &&
-          options.expectedSftpSessionId !== null &&
-          target.sftpSessionId !== options.expectedSftpSessionId)
-      ) {
-        return fail('Cannot restore history because the SFTP session is no longer active or matching.');
-      }
-      if (
-        options?.expectedBufferGeneration !== undefined &&
-        options.expectedBufferGeneration !== null &&
-        target.bufferGeneration !== options.expectedBufferGeneration
-      ) {
-        return fail('Document buffer changed before history restoration could be applied.');
-      }
-      if (
-        options?.expectedModelGeneration !== undefined &&
-        options.expectedModelGeneration !== null
-      ) {
-        const liveModelGeneration = peekRegisteredModelGeneration(documentId);
-        if (liveModelGeneration !== options.expectedModelGeneration) {
-          return fail('Editor model generation is stale; reopen history before restoring.');
+      restoringDocumentsRef.current.add(documentId);
+      try {
+        if (closeAdmissionFrozenRef.current) {
+          return fail('Application closing is in progress; history restoration is blocked.');
         }
-      }
 
-      const version = historyStoreRef.current.getVersion(documentId, versionId);
-      if (!version) {
-        return fail('Selected historical version is no longer available in this session.');
-      }
-      if (
-        version.documentId !== target.id ||
-        version.hostId !== target.hostId ||
-        version.hostSessionId !== target.hostSessionId ||
-        version.sftpSessionId !== target.sftpSessionId ||
-        version.path !== target.path
-      ) {
-        return fail('Historical version does not belong to the active document session.');
-      }
+        const target = documentsRef.current.find((doc) => doc.id === documentId);
+        if (!target) {
+          return fail('Cannot restore history because the target document is no longer open.');
+        }
+        if (!target.editable || target.disconnected || target.editState === 'disconnected') {
+          return fail('Cannot restore history while the document is disconnected or read-only.');
+        }
+        if (
+          target.savePlan !== null ||
+          target.activeSaveOpId !== null ||
+          target.refreshPending ||
+          target.reloadPending ||
+          activeSaveAttemptByTabRef.current.has(documentId) ||
+          activeRefreshByTabRef.current.has(documentId) ||
+          activeReloadByTabRef.current.has(documentId) ||
+          target.editState === 'openingForEdit' ||
+          target.editState === 'savePreparation' ||
+          target.editState === 'cancellingSave' ||
+          target.editState === 'saving' ||
+          target.editState === 'reloading'
+        ) {
+          return fail('Wait for the active save or reload operation to settle before restoring history.');
+        }
+        const owner = tabSession(target);
+        if (
+          target.editState === 'outcomeUnknown' ||
+          target.lastSaveOutcome === 'outcomeUnknown' ||
+          hasUnresolvedMutationFence(owner, target.path)
+        ) {
+          return fail(
+            'Cannot restore history while a previous remote save outcome is unresolved. Reload the remote file first.',
+          );
+        }
+        if (
+          !isSessionLive(owner) ||
+          (options?.expectedHostSessionId !== undefined &&
+            options.expectedHostSessionId !== null &&
+            target.hostSessionId !== options.expectedHostSessionId) ||
+          (options?.expectedSftpSessionId !== undefined &&
+            options.expectedSftpSessionId !== null &&
+            target.sftpSessionId !== options.expectedSftpSessionId)
+        ) {
+          return fail('Cannot restore history because the SFTP session is no longer active or matching.');
+        }
+        if (
+          options?.expectedBufferGeneration !== undefined &&
+          options.expectedBufferGeneration !== null &&
+          target.bufferGeneration !== options.expectedBufferGeneration
+        ) {
+          return fail('Document buffer changed before history restoration could be applied.');
+        }
+        if (
+          options?.expectedModelGeneration !== undefined &&
+          options.expectedModelGeneration !== null
+        ) {
+          const liveModelGeneration = peekRegisteredModelGeneration(documentId);
+          if (liveModelGeneration !== options.expectedModelGeneration) {
+            return fail('Editor model generation is stale; reopen history before restoring.');
+          }
+        }
 
-      const validation = validateEditableText(version.text, target.newline, target.bom);
-      if (!validation.canHoldLocally) {
-        return fail(
-          validation.reason ?? 'Historical version exceeds the local editor buffer safety ceiling.',
-        );
-      }
-
-      const saveLimitWarning = !validation.canSave
-        ? validation.reason ??
-          'Restored locally within the 1.5 MiB buffer ceiling, but exceeds the 1 MiB safe-save remote payload limit and cannot be saved remotely.'
-        : null;
-
-      let dirtyDraftCheckpointCreated = false;
-      if (target.dirty && target.draftText !== version.text) {
-        const checkpoint = recordTabHistoryVersion({
-          documentId: target.id,
+        const version = historyStoreRef.current.getVersion(documentId, versionId, {
           hostId: target.hostId,
           hostSessionId: target.hostSessionId,
           sftpSessionId: target.sftpSessionId,
           path: target.path,
-          provenance: 'localDraft',
-          captureReason: 'preRestoreCheckpoint',
-          text: target.draftText,
-          newline: target.newline,
-          bom: target.bom,
-          revisionDocumentId: target.editDocumentId,
-          saveOpId: null,
-          bufferGeneration: target.bufferGeneration,
-          modelRevision: target.modelRevision,
         });
-        dirtyDraftCheckpointCreated = checkpoint !== null;
-      }
+        if (!version) {
+          return fail('Selected historical version is no longer available in this session.');
+        }
+        if (
+          version.documentId !== target.id ||
+          version.hostId !== target.hostId ||
+          version.hostSessionId !== target.hostSessionId ||
+          version.sftpSessionId !== target.sftpSessionId ||
+          version.path !== target.path
+        ) {
+          return fail('Historical version does not belong to the active document session.');
+        }
 
-      let modelResult: ModelRestorerResult | null = null;
-      if (registeredModelRestorer) {
-        modelResult = registeredModelRestorer(
-          documentId,
-          version.text,
-          options?.expectedModelGeneration ?? undefined,
-          target.newline,
-          target.bom,
-        );
-        if (!modelResult.ok || modelResult.staleGeneration) {
+        const validation = validateEditableText(version.text, target.newline, target.bom);
+        if (!validation.canHoldLocally) {
           return fail(
-            modelResult.staleGeneration
-              ? 'Editor model generation is stale; restoration rejected.'
-              : 'Could not apply historical snapshot cleanly to the active editor model.',
+            validation.reason ?? 'Historical version exceeds the local editor buffer safety ceiling.',
           );
         }
-      }
 
-      const appliedModel = modelResult;
-      updateTab(documentId, (doc) => {
-        const nextDirty = version.text !== doc.baselineText;
-        let nextEditState: DocumentEditState = doc.editState;
-        if (
-          doc.editState === 'editableClean' ||
-          doc.editState === 'editableModified' ||
-          doc.editState === 'saveConfirmed' ||
-          doc.editState === 'saveFailed' ||
-          doc.editState === 'savePreparation'
-        ) {
-          nextEditState = nextDirty ? 'editableModified' : 'editableClean';
+        const saveLimitWarning = !validation.canSave
+          ? validation.reason ??
+            'Restored locally within the 1.5 MiB buffer ceiling, but exceeds the 1 MiB safe-save remote payload limit and cannot be saved remotely.'
+          : null;
+
+        // Capture immutable pre-restore snapshot values BEFORE model mutation; publish checkpoint
+        // ONLY after model restoration and coordinator state commit both succeed atomically.
+        const preDraftText = target.draftText;
+        const preDirty = target.dirty;
+        const preNewline = target.newline;
+        const preBom = target.bom;
+        const preBufferGeneration = target.bufferGeneration;
+        const preModelRevision = target.modelRevision;
+        const preEditDocId = target.editDocumentId;
+        const preDraftValid = validateEditableText(preDraftText, preNewline, preBom).canHoldLocally;
+
+        let modelResult: ModelRestorerResult | null = null;
+        if (registeredModelRestorer) {
+          try {
+            modelResult = registeredModelRestorer(
+              documentId,
+              version.text,
+              options?.expectedModelGeneration ?? undefined,
+              target.newline,
+              target.bom,
+            );
+          } catch {
+            return fail('Editor model threw an error while applying historical restoration.', false);
+          }
+          if (!modelResult.ok || modelResult.staleGeneration) {
+            const partialMutation = modelResult.partialMutation === true;
+            if (partialMutation) {
+              const postFail = documentsRef.current.find((doc) => doc.id === documentId);
+              if (
+                postFail &&
+                !postFail.disconnected &&
+                postFail.bufferGeneration === preBufferGeneration &&
+                postFail.modelRevision === preModelRevision &&
+                sameSessionOwnerTuple(tabSession(postFail), owner)
+              ) {
+                const reconciledText =
+                  typeof modelResult.recoveredTextLf === 'string'
+                    ? modelResult.recoveredTextLf
+                    : postFail.draftText;
+                updateTab(documentId, (doc) => ({
+                  ...doc,
+                  draftText: reconciledText,
+                  dirty: reconciledText !== doc.baselineText,
+                  bufferGeneration: doc.bufferGeneration + 1,
+                  savePlan: null,
+                  canUndo: modelResult!.canUndo,
+                  canRedo: modelResult!.canRedo,
+                  editError:
+                    'Partial editor mutation occurred during failed historical restore; buffer was reconciled without committing history.',
+                }));
+              }
+            }
+            return fail(
+              modelResult.staleGeneration
+                ? 'Editor model generation is stale; restoration rejected.'
+                : partialMutation
+                  ? 'Historical restoration failed partway; local buffer was reconciled.'
+                  : 'Could not apply historical snapshot cleanly to the active editor model.',
+              partialMutation,
+            );
+          }
         }
-        return {
-          ...doc,
-          draftText: version.text,
-          dirty: nextDirty,
-          bufferGeneration: doc.bufferGeneration + 1,
-          savePlan: null,
-          editState: nextEditState,
-          canUndo: appliedModel?.appliedToModel ? appliedModel.canUndo : doc.canUndo,
-          canRedo: appliedModel?.appliedToModel ? appliedModel.canRedo : doc.canRedo,
-          editError: saveLimitWarning ?? (doc.editState === 'saveFailed' ? null : doc.editError),
-        };
-      });
 
-      return {
-        ok: true,
-        reason: null,
-        saveLimitWarning,
-        dirtyDraftCheckpointCreated,
-        compactedUndoHistory: modelResult?.compacted ?? false,
-      };
+        // Re-validate after restorer callback: never commit over drifted edits or retired authority.
+        const currentAfterModel = documentsRef.current.find((doc) => doc.id === documentId);
+        if (
+          closeAdmissionFrozenRef.current ||
+          !currentAfterModel ||
+          currentAfterModel.disconnected ||
+          currentAfterModel.bufferGeneration !== preBufferGeneration ||
+          currentAfterModel.modelRevision !== preModelRevision ||
+          !sameSessionOwnerTuple(tabSession(currentAfterModel), owner) ||
+          !isSessionLive(tabSession(currentAfterModel))
+        ) {
+          return fail(
+            'Document or session state changed during restoration; historical restore aborted.',
+            modelResult?.appliedToModel ?? false,
+          );
+        }
+
+        const appliedModel = modelResult;
+        const committed = updateTab(documentId, (doc) => {
+          const nextDirty = version.text !== doc.baselineText;
+          let nextEditState: DocumentEditState = doc.editState;
+          if (
+            doc.editState === 'editableClean' ||
+            doc.editState === 'editableModified' ||
+            doc.editState === 'saveConfirmed' ||
+            doc.editState === 'saveFailed' ||
+            doc.editState === 'savePreparation'
+          ) {
+            nextEditState = nextDirty ? 'editableModified' : 'editableClean';
+          }
+          return {
+            ...doc,
+            draftText: version.text,
+            dirty: nextDirty,
+            bufferGeneration: doc.bufferGeneration + 1,
+            savePlan: null,
+            editState: nextEditState,
+            canUndo: appliedModel?.appliedToModel ? appliedModel.canUndo : doc.canUndo,
+            canRedo: appliedModel?.appliedToModel ? appliedModel.canRedo : doc.canRedo,
+            editError: saveLimitWarning ?? (doc.editState === 'saveFailed' ? null : doc.editError),
+          };
+        });
+
+        if (!committed) {
+          return fail(
+            'Could not commit restored historical buffer to document coordinator.',
+            modelResult?.appliedToModel ?? false,
+          );
+        }
+
+        let dirtyDraftCheckpointCreated = false;
+        if (preDirty && preDraftText !== version.text && preDraftValid) {
+          const checkpoint = recordTabHistoryVersion({
+            documentId: target.id,
+            hostId: owner.hostId,
+            hostSessionId: owner.hostSessionId,
+            sftpSessionId: owner.id,
+            path: target.path,
+            provenance: 'localDraft',
+            captureReason: 'preRestoreCheckpoint',
+            text: preDraftText,
+            newline: preNewline,
+            bom: preBom,
+            revisionDocumentId: preEditDocId,
+            saveOpId: null,
+            bufferGeneration: preBufferGeneration,
+            modelRevision: preModelRevision,
+          });
+          dirtyDraftCheckpointCreated = checkpoint !== null;
+        }
+
+        return {
+          ok: true,
+          reason: null,
+          saveLimitWarning,
+          dirtyDraftCheckpointCreated,
+          compactedUndoHistory: modelResult?.compacted ?? false,
+          partialMutation: false,
+        };
+      } finally {
+        restoringDocumentsRef.current.delete(documentId);
+      }
     },
     [hasUnresolvedMutationFence, isSessionLive, recordTabHistoryVersion, updateTab],
   );

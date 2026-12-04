@@ -13,7 +13,6 @@ import type { MonacoViewerHandle } from './MonacoViewerSurface';
 import { SUPPORTED_LANGUAGES } from './languageDetection';
 import {
   MAX_HISTORY_VERSIONS_PER_DOCUMENT,
-  MAX_READONLY_BYTES,
   MAX_READONLY_DOCUMENTS,
   type PendingReadOnlyOpen,
   type ReadOnlyDocumentTab,
@@ -24,6 +23,7 @@ import {
   peekRegisteredModelGeneration,
   useOptionalReadOnlyEditor,
 } from './ReadOnlyEditorRegistry';
+import { calculateEncodedBytes } from './textCodec';
 
 const LazyMonacoViewerSurface = lazy(() => import('./MonacoViewerSurface'));
 const LazyMonacoDiffSurface = lazy(() => import('./MonacoDiffSurface'));
@@ -798,10 +798,24 @@ export function ReadOnlyEditorPanel({
     [activeHistoryCompareKey, historyCompareDiffSnapshotState],
   );
 
+  const projectedRestoreMetrics = useMemo(() => {
+    if (!activeTab || !selectedHistoryVersion) return null;
+    return calculateEncodedBytes(selectedHistoryVersion.text, activeTab.newline, activeTab.bom);
+  }, [activeTab, selectedHistoryVersion]);
+
+  const targetEncodingDiffers = Boolean(
+    activeTab &&
+      selectedHistoryVersion &&
+      (selectedHistoryVersion.newline !== activeTab.newline ||
+        selectedHistoryVersion.bom !== activeTab.bom),
+  );
+
   const restoreHandler = onRestoreHistoryVersion ?? registry?.restoreHistoryVersion ?? null;
   const canRestoreSelectedHistory = Boolean(
     activeTab &&
       selectedHistoryVersion &&
+      projectedRestoreMetrics &&
+      !projectedRestoreMetrics.exceedsLocalBufferCap &&
       restoreHandler &&
       activeTab.editable &&
       hostConnected &&
@@ -1522,12 +1536,29 @@ export function ReadOnlyEditorPanel({
                               ? 'Preview: Read-only'
                               : 'Compare: Read-only'}
                           </span>
-                          {selectedHistoryVersion.encodedBytes > MAX_READONLY_BYTES && (
+                          {targetEncodingDiffers && projectedRestoreMetrics && (
+                            <span
+                              className="diff-flag-pill"
+                              data-testid="history-projected-encoding"
+                              title="Restoration preserves the active tab encoding without rewriting line endings or BOM"
+                            >
+                              Captured: {selectedHistoryVersion.newline === 'crLf' ? 'CRLF' : 'LF'}
+                              {selectedHistoryVersion.bom ? ' BOM' : ''} (
+                              {formatHistoryBytes(selectedHistoryVersion.encodedBytes)}) · Restores
+                              as: {activeTab.newline === 'crLf' ? 'CRLF' : 'LF'}
+                              {activeTab.bom ? ' BOM' : ''} (
+                              {formatHistoryBytes(projectedRestoreMetrics.encodedBytes)})
+                            </span>
+                          )}
+                          {projectedRestoreMetrics?.exceedsPayloadCap && (
                             <span
                               className="diff-stat-pill diff-stat-pill--warning"
                               data-testid="history-save-cap-warning"
                             >
-                              Exceeds 1 MiB remote save limit
+                              Exceeds 1 MiB remote save limit under{' '}
+                              {activeTab.newline === 'crLf' ? 'CRLF' : 'LF'}
+                              {activeTab.bom ? '+BOM' : ''} (
+                              {formatHistoryBytes(projectedRestoreMetrics.encodedBytes)})
                             </span>
                           )}
                           <Button

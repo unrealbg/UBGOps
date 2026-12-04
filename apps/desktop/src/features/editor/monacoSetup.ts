@@ -250,6 +250,7 @@ export interface RetainedDocumentMetadata {
   appliedRevision?: number;
   undoBytes: number;
   undoSteps: number;
+  restoreEpoch: number;
   lastValidLf?: string;
   newline?: TextNewline;
   bom?: boolean;
@@ -293,6 +294,7 @@ export function getRetainedDocumentMetadata(documentId: string): RetainedDocumen
       modelGeneration: nextGenerationId(),
       undoBytes: 0,
       undoSteps: 0,
+      restoreEpoch: 0,
       pendingInvalidRecovery: null,
       viewState: null,
     };
@@ -376,11 +378,14 @@ export interface RetainedModelRestoreResult {
   readonly canUndo: boolean;
   readonly canRedo: boolean;
   readonly compacted: boolean;
+  readonly partialMutation?: boolean;
+  readonly recoveredTextLf?: string | null;
 }
 
 /**
  * Applies a local historical restoration onto the authoritative retained Monaco model
- * as an undoable edit step when bounds permit, preserving modelGeneration and Undo/Redo.
+ * as an undoable edit step when bounds permit, while eliminating any tainted undo frames
+ * from pending R1 invalid recovery and rolling back cleanly if mutation fails.
  */
 export function applyHistoryRestoreToRetainedModel(
   documentId: string,
@@ -422,7 +427,16 @@ export function applyHistoryRestoreToRetainedModel(
       compacted: false,
     };
   }
-  if (getModelValueLf(liveModel) === nextLfText) {
+
+  const targetMeta = meta ?? getRetainedDocumentMetadata(documentId);
+  const pendingRec = targetMeta.pendingInvalidRecovery ?? null;
+  const currentLiveLf = getModelValueLf(liveModel);
+  const recNewline = pendingRec?.newline ?? targetMeta.newline ?? newline;
+  const recBom = pendingRec?.bom ?? targetMeta.bom ?? bom;
+  const currentLiveValid = validateEditableText(currentLiveLf, recNewline, recBom).canHoldLocally;
+  const hasTaintedRecovery = pendingRec !== null || !currentLiveValid;
+
+  if (currentLiveLf === nextLfText && !hasTaintedRecovery) {
     return {
       ok: true,
       staleGeneration: false,
@@ -430,10 +444,13 @@ export function applyHistoryRestoreToRetainedModel(
       canUndo: liveModel.canUndo(),
       canRedo: liveModel.canRedo(),
       compacted: false,
+      partialMutation: false,
     };
   }
 
-  const targetMeta = meta ?? getRetainedDocumentMetadata(documentId);
+  const cleanPreRestoreLf = currentLiveValid
+    ? currentLiveLf
+    : (pendingRec?.preInvalidLf ?? targetMeta.lastValidLf ?? '');
   const addedUndoBytes = utf8HistoryEncoder.encode(nextLfText).length;
   const exceedsUndoBounds =
     targetMeta.undoSteps + 1 > MAX_UNDO_STEPS ||
@@ -443,47 +460,100 @@ export function applyHistoryRestoreToRetainedModel(
   beginProgrammaticRestore(documentId);
   try {
     liveModel.setEOL(monaco.editor.EndOfLineSequence.LF);
-    const hasRangeOps =
-      !exceedsUndoBounds &&
-      typeof (liveModel as { getFullModelRange?: () => monaco.IRange }).getFullModelRange ===
-        'function' &&
-      typeof liveModel.pushEditOperations === 'function';
-    if (hasRangeOps) {
-      liveModel.pushStackElement?.();
-      const fullRange = (liveModel as { getFullModelRange: () => monaco.IRange }).getFullModelRange();
-      liveModel.pushEditOperations([], [{ range: fullRange, text: nextLfText }], () => null);
-      liveModel.pushStackElement?.();
-      if (getModelValueLf(liveModel) === nextLfText) {
-        targetMeta.undoSteps += 1;
-        targetMeta.undoBytes += addedUndoBytes;
+    if (hasTaintedRecovery) {
+      // Eliminate any tainted undo frames before or during restoration so Undo/Redo cannot
+      // resurrect invalid bytes. Preserve valid cleanPreRestoreLf step when bounds allow.
+      compacted = true;
+      const canRebuildCleanUndo =
+        !exceedsUndoBounds &&
+        cleanPreRestoreLf !== nextLfText &&
+        validateEditableText(cleanPreRestoreLf, newline, bom).canHoldLocally;
+      if (canRebuildCleanUndo) {
+        const sanitizedOk = sanitizeModelUndoWithValidText(liveModel, cleanPreRestoreLf, nextLfText);
+        if (sanitizedOk && getModelValueLf(liveModel) === nextLfText) {
+          targetMeta.undoSteps = 1;
+          targetMeta.undoBytes = addedUndoBytes;
+        } else {
+          resetModelValueLf(liveModel, nextLfText);
+          targetMeta.undoSteps = 0;
+          targetMeta.undoBytes = 0;
+        }
+      } else {
+        resetModelValueLf(liveModel, nextLfText);
+        targetMeta.undoSteps = 0;
+        targetMeta.undoBytes = 0;
+      }
+    } else {
+      const hasRangeOps =
+        !exceedsUndoBounds &&
+        typeof (liveModel as { getFullModelRange?: () => monaco.IRange }).getFullModelRange ===
+          'function' &&
+        typeof liveModel.pushEditOperations === 'function';
+      if (hasRangeOps) {
+        liveModel.pushStackElement?.();
+        const fullRange = (liveModel as { getFullModelRange: () => monaco.IRange }).getFullModelRange();
+        liveModel.pushEditOperations([], [{ range: fullRange, text: nextLfText }], () => null);
+        liveModel.pushStackElement?.();
+        if (getModelValueLf(liveModel) === nextLfText) {
+          targetMeta.undoSteps += 1;
+          targetMeta.undoBytes += addedUndoBytes;
+        } else {
+          resetModelValueLf(liveModel, nextLfText);
+          targetMeta.undoSteps = 0;
+          targetMeta.undoBytes = 0;
+          compacted = true;
+        }
       } else {
         resetModelValueLf(liveModel, nextLfText);
         targetMeta.undoSteps = 0;
         targetMeta.undoBytes = 0;
         compacted = true;
       }
-    } else {
-      resetModelValueLf(liveModel, nextLfText);
-      targetMeta.undoSteps = 0;
-      targetMeta.undoBytes = 0;
-      compacted = true;
     }
+
+    if (getModelValueLf(liveModel) !== nextLfText) {
+      throw new Error('Restored model text verification mismatch.');
+    }
+
     targetMeta.lastValidLf = nextLfText;
     targetMeta.newline = newline;
     targetMeta.bom = bom;
     targetMeta.pendingInvalidRecovery = null;
+    targetMeta.restoreEpoch += 1;
+
+    return {
+      ok: true,
+      staleGeneration: false,
+      appliedToModel: true,
+      canUndo: liveModel.canUndo(),
+      canRedo: liveModel.canRedo(),
+      compacted,
+      partialMutation: false,
+    };
+  } catch {
+    const rollbackTarget = currentLiveValid ? currentLiveLf : cleanPreRestoreLf;
+    try {
+      if (getModelValueLf(liveModel) !== rollbackTarget) {
+        resetModelValueLf(liveModel, rollbackTarget);
+      }
+    } catch {
+      // Best-effort rollback only.
+    }
+    const postRollbackLf = getModelValueLf(liveModel);
+    const partialMutation = postRollbackLf !== currentLiveLf;
+    return {
+      ok: false,
+      staleGeneration: false,
+      appliedToModel: false,
+      partialMutation,
+      recoveredTextLf: partialMutation ? postRollbackLf : null,
+      canUndo: liveModel.canUndo(),
+      canRedo: liveModel.canRedo(),
+      compacted: false,
+    };
   } finally {
     endProgrammaticRestore(documentId);
   }
-
-  return {
-    ok: getModelValueLf(liveModel) === nextLfText,
-    staleGeneration: false,
-    appliedToModel: true,
-    canUndo: liveModel.canUndo(),
-    canRedo: liveModel.canRedo(),
-    compacted,
-  };
 }
 
 export function disposeReadOnlyModel(documentId: string): void {
