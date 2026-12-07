@@ -464,32 +464,121 @@ function isRepeatedBoundaryAmbiguity(
   return false;
 }
 
+interface EditEnvelope {
+  readonly envStart: number;
+  readonly envEnd: number;
+}
+
+function computeEditEnvelopes(
+  edits: readonly LineEdit[],
+  baseTokens: readonly string[],
+): EditEnvelope[] {
+  return edits.map((edit, idx) => {
+    const prev = idx > 0 ? edits[idx - 1]! : null;
+    const next = idx + 1 < edits.length ? edits[idx + 1]! : null;
+    const minBound = prev ? prev.baseEnd : 0;
+    const maxBound = next ? next.baseStart : baseTokens.length;
+
+    if (edit.inserted.length === 0 && edit.baseEnd > edit.baseStart) {
+      let leftStart = edit.baseStart;
+      let leftEnd = edit.baseEnd;
+      while (
+        leftStart > minBound &&
+        baseTokens[leftStart - 1] === baseTokens[leftEnd - 1]
+      ) {
+        leftStart -= 1;
+        leftEnd -= 1;
+      }
+      let rightStart = edit.baseStart;
+      let rightEnd = edit.baseEnd;
+      while (
+        rightEnd < maxBound &&
+        baseTokens[rightStart] === baseTokens[rightEnd]
+      ) {
+        rightStart += 1;
+        rightEnd += 1;
+      }
+      return { envStart: leftStart, envEnd: rightEnd };
+    }
+
+    if (edit.baseStart === edit.baseEnd && edit.inserted.length > 0) {
+      const firstToken = edit.inserted[0]!;
+      const uniformTokenRun = edit.inserted.every((tok) => tok === firstToken);
+      if (uniformTokenRun) {
+        let leftStart = edit.baseStart;
+        while (leftStart > minBound && baseTokens[leftStart - 1] === firstToken) {
+          leftStart -= 1;
+        }
+        let rightEnd = edit.baseStart;
+        while (rightEnd < maxBound && baseTokens[rightEnd] === firstToken) {
+          rightEnd += 1;
+        }
+        return { envStart: leftStart, envEnd: rightEnd };
+      }
+    }
+
+    return { envStart: edit.baseStart, envEnd: edit.baseEnd };
+  });
+}
+
+function insertionInteractsWithRange(
+  ins: LineEdit,
+  envIns: EditEnvelope,
+  other: LineEdit,
+  envOther: EditEnvelope,
+  baseTokens: readonly string[],
+): boolean {
+  if (envOther.envStart < ins.baseStart && ins.baseStart < envOther.envEnd) {
+    return true;
+  }
+  if (envIns.envStart < envOther.envEnd && envOther.envStart < envIns.envEnd) {
+    return true;
+  }
+  if (ins.baseStart === other.baseStart || ins.baseStart === other.baseEnd) {
+    if (isRepeatedBoundaryAmbiguity(ins, other, baseTokens)) {
+      return true;
+    }
+  }
+  if (envOther.envStart !== other.baseStart || envOther.envEnd !== other.baseEnd) {
+    const widenedOther: LineEdit = {
+      ...other,
+      baseStart: envOther.envStart,
+      baseEnd: envOther.envEnd,
+    };
+    if (
+      (ins.baseStart === envOther.envStart || ins.baseStart === envOther.envEnd) &&
+      isRepeatedBoundaryAmbiguity(ins, widenedOther, baseTokens)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function editsInteract(
   a: LineEdit,
   b: LineEdit,
   baseTokens: readonly string[],
+  envA: EditEnvelope = { envStart: a.baseStart, envEnd: a.baseEnd },
+  envB: EditEnvelope = { envStart: b.baseStart, envEnd: b.baseEnd },
 ): boolean {
   const aPureInsert = a.baseStart === a.baseEnd;
   const bPureInsert = b.baseStart === b.baseEnd;
 
   if (aPureInsert && bPureInsert) {
-    return a.baseStart === b.baseStart;
+    if (a.baseStart === b.baseStart) return true;
+    if (envA.envStart < envA.envEnd || envB.envStart < envB.envEnd) {
+      return Math.max(envA.envStart, envB.envStart) <= Math.min(envA.envEnd, envB.envEnd);
+    }
+    return false;
   }
   if (aPureInsert) {
-    if (b.baseStart < a.baseStart && a.baseStart < b.baseEnd) return true;
-    if (a.baseStart === b.baseStart || a.baseStart === b.baseEnd) {
-      return isRepeatedBoundaryAmbiguity(a, b, baseTokens);
-    }
-    return false;
+    return insertionInteractsWithRange(a, envA, b, envB, baseTokens);
   }
   if (bPureInsert) {
-    if (a.baseStart < b.baseStart && b.baseStart < a.baseEnd) return true;
-    if (b.baseStart === a.baseStart || b.baseStart === a.baseEnd) {
-      return isRepeatedBoundaryAmbiguity(b, a, baseTokens);
-    }
-    return false;
+    return insertionInteractsWithRange(b, envB, a, envA, baseTokens);
   }
-  if (Math.max(a.baseStart, b.baseStart) < Math.min(a.baseEnd, b.baseEnd)) {
+  if (Math.max(envA.envStart, envB.envStart) < Math.min(envA.envEnd, envB.envEnd)) {
     return true;
   }
   if (a.baseEnd === b.baseStart || b.baseEnd === a.baseStart) {
@@ -726,6 +815,9 @@ export function computeThreeWayMerge(input: ComputeThreeWayMergeInput): ThreeWay
     }
   };
 
+  const localEnvelopes = computeEditEnvelopes(localEdits, baseTokens);
+  const remoteEnvelopes = computeEditEnvelopes(remoteEdits, baseTokens);
+
   let baseCursor = 0;
   let lIdx = 0;
   let rIdx = 0;
@@ -733,9 +825,11 @@ export function computeThreeWayMerge(input: ComputeThreeWayMergeInput): ThreeWay
   while (lIdx < localEdits.length || rIdx < remoteEdits.length) {
     const nextL = localEdits[lIdx];
     const nextR = remoteEdits[rIdx];
+    const nextLEnv = nextL ? localEnvelopes[lIdx]! : undefined;
+    const nextREnv = nextR ? remoteEnvelopes[rIdx]! : undefined;
 
     if (nextL && (!nextR || nextL.baseStart < nextR.baseStart || (nextL.baseStart === nextR.baseStart && nextL.baseEnd < nextR.baseEnd))) {
-      if (!nextR || !editsInteract(nextL, nextR, baseTokens)) {
+      if (!nextR || !editsInteract(nextL, nextR, baseTokens, nextLEnv, nextREnv)) {
         if (baseCursor < nextL.baseStart) {
           pushResolved(baseTokens.slice(baseCursor, nextL.baseStart).join(''), 'base');
         }
@@ -748,7 +842,7 @@ export function computeThreeWayMerge(input: ComputeThreeWayMergeInput): ThreeWay
     }
 
     if (nextR && (!nextL || nextR.baseStart < nextL.baseStart || (nextR.baseStart === nextL.baseStart && nextR.baseEnd < nextL.baseEnd))) {
-      if (!nextL || !editsInteract(nextL, nextR, baseTokens)) {
+      if (!nextL || !editsInteract(nextL, nextR, baseTokens, nextLEnv, nextREnv)) {
         if (baseCursor < nextR.baseStart) {
           pushResolved(baseTokens.slice(baseCursor, nextR.baseStart).join(''), 'base');
         }
@@ -765,12 +859,16 @@ export function computeThreeWayMerge(input: ComputeThreeWayMergeInput): ThreeWay
     let spanEnd = Math.max(nextL!.baseEnd, nextR!.baseEnd);
     const groupLocal: LineEdit[] = [];
     const groupRemote: LineEdit[] = [];
+    const groupLocalEnvs: EditEnvelope[] = [];
+    const groupRemoteEnvs: EditEnvelope[] = [];
 
     if (nextL!.baseStart <= nextR!.baseStart) {
       groupLocal.push(nextL!);
+      groupLocalEnvs.push(nextLEnv!);
       lIdx += 1;
     } else {
       groupRemote.push(nextR!);
+      groupRemoteEnvs.push(nextREnv!);
       rIdx += 1;
     }
 
@@ -779,11 +877,14 @@ export function computeThreeWayMerge(input: ComputeThreeWayMergeInput): ThreeWay
       expanded = false;
       if (lIdx < localEdits.length) {
         const candL = localEdits[lIdx]!;
+        const candLEnv = localEnvelopes[lIdx]!;
         const interactsWithGroup =
-          groupRemote.some((r) => editsInteract(candL, r, baseTokens)) ||
-          candL.baseStart < spanEnd;
+          groupRemote.some((r, idx) =>
+            editsInteract(candL, r, baseTokens, candLEnv, groupRemoteEnvs[idx]!),
+          ) || candL.baseStart < spanEnd;
         if (interactsWithGroup) {
           groupLocal.push(candL);
+          groupLocalEnvs.push(candLEnv);
           spanStart = Math.min(spanStart, candL.baseStart);
           spanEnd = Math.max(spanEnd, candL.baseEnd);
           lIdx += 1;
@@ -792,11 +893,14 @@ export function computeThreeWayMerge(input: ComputeThreeWayMergeInput): ThreeWay
       }
       if (rIdx < remoteEdits.length) {
         const candR = remoteEdits[rIdx]!;
+        const candREnv = remoteEnvelopes[rIdx]!;
         const interactsWithGroup =
-          groupLocal.some((l) => editsInteract(l, candR, baseTokens)) ||
-          candR.baseStart < spanEnd;
+          groupLocal.some((l, idx) =>
+            editsInteract(l, candR, baseTokens, groupLocalEnvs[idx]!, candREnv),
+          ) || candR.baseStart < spanEnd;
         if (interactsWithGroup) {
           groupRemote.push(candR);
+          groupRemoteEnvs.push(candREnv);
           spanStart = Math.min(spanStart, candR.baseStart);
           spanEnd = Math.max(spanEnd, candR.baseEnd);
           rIdx += 1;

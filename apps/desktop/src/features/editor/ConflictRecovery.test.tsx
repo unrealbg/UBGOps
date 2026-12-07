@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { useLayoutEffect } from 'react';
+import { StrictMode, useLayoutEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   FileOperationPlan,
@@ -389,6 +389,7 @@ vi.mock('../../api/client', () => ({
 }));
 
 import { filesApi } from '../../api/client';
+import * as conflictMergeModule from './conflictMerge';
 import {
   applyHistoryRestoreToRetainedModel,
   disposeReadOnlyModel,
@@ -1506,5 +1507,520 @@ describe('02B.3C Conflict Recovery Coordinator & UI Matrix (Items 10-24)', () =>
       { hostId: 'host-live', hostSessionId: 'hs-live', id: 'sftp-live' },
       'doc-unm-2',
     );
+  });
+});
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe('ConflictRecovery 02B.3C targeted authority lifecycle and draft fixes', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    cleanup();
+    mockMonaco.reset();
+  });
+
+  it('DEF-02B3C-01: refuses restart when an unreleased authority fence failed cleanup or cleanup is in flight (zero openText)', async () => {
+    const session = makeSession({ id: 'sftp-def1', hostId: 'host-def1', hostSessionId: 'hs-def1' });
+    const apiRef: { current: ReturnType<typeof useReadOnlyEditor> | null } = { current: null };
+    render(
+      <ReadOnlyEditorProvider>
+        <ConflictCoordinatorShell hostId="host-def1" session={session} apiRef={apiRef} />
+      </ReadOnlyEditorProvider>,
+    );
+
+    const tabId = await enterConflictState(
+      apiRef,
+      session,
+      'k=base\n',
+      'k=local\n',
+      '/srv/def1.conf',
+      'doc-def1-orig',
+    );
+
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteDoc({
+        id: 'doc-def1-a',
+        hostId: 'host-def1',
+        hostSessionId: 'hs-def1',
+        sftpSessionId: 'sftp-def1',
+        path: '/srv/def1.conf',
+        text: 'k=remote\n',
+      }),
+    );
+    await act(async () => {
+      await apiRef.current!.startConflictRecovery(tabId, session);
+    });
+
+    // Scenario A: cancel triggers discardTextDocument(doc-def1-a) which rejects -> failed fence remains
+    vi.mocked(filesApi.discardTextDocument).mockRejectedValueOnce(new Error('network timeout'));
+    await act(async () => {
+      await apiRef.current!.cancelConflictRecovery(tabId);
+    });
+    expect(apiRef.current!.hasActiveEditAuthority(session, '/srv/def1.conf')).toBe(true);
+    expect(apiRef.current!.getProtectedWorkSnapshot().unresolvedFenceCount).toBeGreaterThanOrEqual(1);
+
+    const callsBeforeFailedRestart = vi.mocked(filesApi.openText).mock.calls.length;
+    await act(async () => {
+      const restarted = await apiRef.current!.startConflictRecovery(tabId, session);
+      expect(restarted).toBeNull();
+    });
+    expect(vi.mocked(filesApi.openText).mock.calls.length).toBe(callsBeforeFailedRestart);
+    const failedTab = apiRef.current!.documents.find((d) => d.id === tabId)!;
+    expect(failedTab.conflictRecovery?.phase).toBe('acquisitionFailed');
+    expect(failedTab.conflictRecovery?.failureKind).toBe('authorityCleanupFailed');
+    expect(failedTab.conflictRecovery?.remoteRevision).toBeNull();
+
+    // Scenario B: cancel during another tab/file where discard stays in flight -> blocked until settled
+    const inflightTabId = await enterConflictState(
+      apiRef,
+      session,
+      'a=1\n',
+      'a=2\n',
+      '/srv/def1b.conf',
+      'doc-def1b-orig',
+    );
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteDoc({
+        id: 'doc-def1b-a',
+        hostId: 'host-def1',
+        hostSessionId: 'hs-def1',
+        sftpSessionId: 'sftp-def1',
+        path: '/srv/def1b.conf',
+        text: 'a=3\n',
+      }),
+    );
+    await act(async () => {
+      await apiRef.current!.startConflictRecovery(inflightTabId, session);
+    });
+
+    const deferredFenceCleanup = createDeferred<void>();
+    vi.mocked(filesApi.discardTextDocument).mockReturnValueOnce(deferredFenceCleanup.promise);
+    await act(async () => {
+      await apiRef.current!.cancelConflictRecovery(inflightTabId);
+    });
+    expect(apiRef.current!.hasActiveEditAuthority(session, '/srv/def1b.conf')).toBe(true);
+
+    const callsBeforeInflightRestart = vi.mocked(filesApi.openText).mock.calls.length;
+    await act(async () => {
+      const restarted = await apiRef.current!.startConflictRecovery(inflightTabId, session);
+      expect(restarted).toBeNull();
+    });
+    expect(vi.mocked(filesApi.openText).mock.calls.length).toBe(callsBeforeInflightRestart);
+    expect(
+      apiRef.current!.documents.find((d) => d.id === inflightTabId)!.conflictRecovery?.failureKind,
+    ).toBe('authorityCleanupFailed');
+
+    // Once the in-flight fence cleanup resolves, the fence clears and restart succeeds cleanly.
+    await act(async () => {
+      deferredFenceCleanup.resolve();
+      await deferredFenceCleanup.promise;
+    });
+    // Scenario A's failed fence stays fenced (=1), while Scenario B's in-flight cleanup clears (=0 pendingCleanupCount).
+    expect(apiRef.current!.getProtectedWorkSnapshot().unresolvedFenceCount).toBe(1);
+    expect(apiRef.current!.getProtectedWorkSnapshot().pendingCleanupCount).toBe(0);
+
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteDoc({
+        id: 'doc-def1b-b',
+        hostId: 'host-def1',
+        hostSessionId: 'hs-def1',
+        sftpSessionId: 'sftp-def1',
+        path: '/srv/def1b.conf',
+        text: 'a=4\n',
+      }),
+    );
+    await act(async () => {
+      const res = await apiRef.current!.startConflictRecovery(inflightTabId, session);
+      expect(res?.phase).toBe('resolving');
+      expect(res?.remoteRevision?.authority.documentId).toBe('doc-def1b-b');
+    });
+  });
+
+  it('DEF-02B3C-02 (Step 1 cancel): transitions to cancelling, blocks mutations & force-close, avoids duplicate discard/openText, and allows clean retry after settle', async () => {
+    const session = makeSession({ id: 'sftp-def2a', hostId: 'host-def2a', hostSessionId: 'hs-def2a' });
+    const apiRef: { current: ReturnType<typeof useReadOnlyEditor> | null } = { current: null };
+    render(
+      <ReadOnlyEditorProvider>
+        <ConflictCoordinatorShell hostId="host-def2a" session={session} apiRef={apiRef} />
+      </ReadOnlyEditorProvider>,
+    );
+
+    const tabId = await enterConflictState(
+      apiRef,
+      session,
+      'x=base\n',
+      'x=local\n',
+      '/srv/step1.conf',
+      'doc-step1-orig',
+    );
+    const discardCallsBefore = vi.mocked(filesApi.discardTextDocument).mock.calls.length;
+    const openCallsBefore = vi.mocked(filesApi.openText).mock.calls.length;
+
+    const deferredDiscard = createDeferred<void>();
+    vi.mocked(filesApi.discardTextDocument).mockReturnValueOnce(deferredDiscard.promise);
+
+    fireEvent.click(screen.getByTestId('resolve-conflict-button'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('conflict-cancel-button')).not.toBeDisabled();
+    });
+
+    // Click Cancel while Step 1 discard is still in flight
+    fireEvent.click(screen.getByTestId('conflict-cancel-button'));
+
+    await waitFor(() => {
+      expect(
+        apiRef.current!.documents.find((d) => d.id === tabId)?.conflictRecovery?.phase,
+      ).toBe('cancelling');
+    });
+    expect(screen.getByTestId('conflict-cancelling-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('conflict-cancel-button')).toBeDisabled();
+    expect(apiRef.current!.hasActiveEditAuthority(session, '/srv/step1.conf')).toBe(true);
+    expect(apiRef.current!.canCloseTab(tabId).allowed).toBe(false);
+    expect(apiRef.current!.canPurgeHost('host-def2a').allowed).toBe(false);
+    expect(apiRef.current!.getProtectedWorkSnapshot().pendingOpenCount).toBeGreaterThanOrEqual(1);
+    expect(apiRef.current!.getProtectedWorkSnapshot().dirtyTabCount).toBeGreaterThanOrEqual(1);
+
+    // Force close, save prep, reload, discard, concurrent start, and repeated cancel must all be blocked/idempotent
+    act(() => {
+      expect(apiRef.current!.closeDocument(tabId, { confirmDiscard: true })).toBe(false);
+    });
+    await act(async () => {
+      expect(await apiRef.current!.cancelConflictRecovery(tabId)).toBe(false);
+      expect(await apiRef.current!.startConflictRecovery(tabId, session)).toBeNull();
+      expect(await apiRef.current!.prepareSave(tabId, session)).toBeNull();
+      expect(await apiRef.current!.reloadDocument(tabId, session, { allowDirtyDiscard: true })).toBeNull();
+      expect(await apiRef.current!.discardChanges(tabId)).toBe(false);
+    });
+    expect(vi.mocked(filesApi.discardTextDocument).mock.calls.length).toBe(discardCallsBefore + 1);
+    expect(vi.mocked(filesApi.openText).mock.calls.length).toBe(openCallsBefore);
+
+    // Resolve Step 1 discard -> must settle cleanly WITHOUT calling openText
+    await act(async () => {
+      deferredDiscard.resolve();
+      await deferredDiscard.promise;
+    });
+    await waitFor(() => {
+      expect(apiRef.current!.documents.find((d) => d.id === tabId)?.conflictRecovery).toBeNull();
+    });
+    expect(vi.mocked(filesApi.openText).mock.calls.length).toBe(openCallsBefore);
+    const settledTab = apiRef.current!.documents.find((d) => d.id === tabId)!;
+    expect(settledTab.retainedAuthority).toBeNull();
+    expect(settledTab.editDocumentId).toBeNull();
+    expect(settledTab.editState).toBe('conflictDetected');
+
+    // Now retry cleanly -> zero duplicate discard, single openText succeeds
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteDoc({
+        id: 'doc-step1-fresh',
+        hostId: 'host-def2a',
+        hostSessionId: 'hs-def2a',
+        sftpSessionId: 'sftp-def2a',
+        path: '/srv/step1.conf',
+        text: 'x=remote\n',
+      }),
+    );
+    await act(async () => {
+      const recovered = await apiRef.current!.startConflictRecovery(tabId, session);
+      expect(recovered?.phase).toBe('resolving');
+      expect(recovered?.remoteRevision?.authority.documentId).toBe('doc-step1-fresh');
+    });
+    expect(vi.mocked(filesApi.discardTextDocument).mock.calls.length).toBe(discardCallsBefore + 1);
+  });
+
+  it('DEF-02B3C-02 (Step 2 cancel): holds destination fence until in-flight openText settles, then discards late remote authority', async () => {
+    const session = makeSession({ id: 'sftp-def2b', hostId: 'host-def2b', hostSessionId: 'hs-def2b' });
+    const apiRef: { current: ReturnType<typeof useReadOnlyEditor> | null } = { current: null };
+    render(
+      <ReadOnlyEditorProvider>
+        <ConflictCoordinatorShell hostId="host-def2b" session={session} apiRef={apiRef} />
+      </ReadOnlyEditorProvider>,
+    );
+
+    const tabId = await enterConflictState(
+      apiRef,
+      session,
+      'y=base\n',
+      'y=local\n',
+      '/srv/step2.conf',
+      'doc-step2-orig',
+    );
+    const deferredOpen = createDeferred<RemoteTextDocument>();
+    vi.mocked(filesApi.openText).mockReturnValueOnce(deferredOpen.promise);
+
+    let op1!: Promise<unknown>;
+    act(() => {
+      op1 = apiRef.current!.startConflictRecovery(tabId, session);
+    });
+    await waitFor(() => {
+      expect(vi.mocked(filesApi.openText)).toHaveBeenCalledTimes(2);
+    });
+
+    await act(async () => {
+      expect(await apiRef.current!.cancelConflictRecovery(tabId)).toBe(true);
+    });
+    expect(
+      apiRef.current!.documents.find((d) => d.id === tabId)?.conflictRecovery?.phase,
+    ).toBe('cancelling');
+    expect(apiRef.current!.hasActiveEditAuthority(session, '/srv/step2.conf')).toBe(true);
+
+    const openCallsBeforeRetry = vi.mocked(filesApi.openText).mock.calls.length;
+    await act(async () => {
+      expect(await apiRef.current!.startConflictRecovery(tabId, session)).toBeNull();
+    });
+    expect(vi.mocked(filesApi.openText).mock.calls.length).toBe(openCallsBeforeRetry);
+
+    vi.mocked(filesApi.discardTextDocument).mockClear();
+    await act(async () => {
+      deferredOpen.resolve(
+        makeRemoteDoc({
+          id: 'doc-step2-late',
+          hostId: 'host-def2b',
+          hostSessionId: 'hs-def2b',
+          sftpSessionId: 'sftp-def2b',
+          path: '/srv/step2.conf',
+          text: 'y=remote\n',
+        }),
+      );
+      await op1;
+    });
+    expect(filesApi.discardTextDocument).toHaveBeenCalledWith(
+      { hostId: 'host-def2b', hostSessionId: 'hs-def2b', id: 'sftp-def2b' },
+      'doc-step2-late',
+    );
+    expect(apiRef.current!.documents.find((d) => d.id === tabId)?.conflictRecovery).toBeNull();
+  });
+
+  it('LIM-02B3C-03: discards/fences opened remote authority if processing throws after openText resolves', async () => {
+    const session = makeSession({ id: 'sftp-lim3', hostId: 'host-lim3', hostSessionId: 'hs-lim3' });
+    const apiRef: { current: ReturnType<typeof useReadOnlyEditor> | null } = { current: null };
+    render(
+      <ReadOnlyEditorProvider>
+        <ConflictCoordinatorShell hostId="host-lim3" session={session} apiRef={apiRef} />
+      </ReadOnlyEditorProvider>,
+    );
+
+    const tabId = await enterConflictState(
+      apiRef,
+      session,
+      'z=1\n',
+      'z=2\n',
+      '/srv/throw.conf',
+      'doc-lim3-orig',
+    );
+
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteDoc({
+        id: 'doc-lim3-opened',
+        hostId: 'host-lim3',
+        hostSessionId: 'hs-lim3',
+        sftpSessionId: 'sftp-lim3',
+        path: '/srv/throw.conf',
+        text: 'z=3\n',
+      }),
+    );
+    const mergeSpy = vi
+      .spyOn(conflictMergeModule, 'computeThreeWayMerge')
+      .mockImplementationOnce(() => {
+        throw new Error('simulated merge computation fault');
+      });
+
+    vi.mocked(filesApi.discardTextDocument).mockClear();
+    await act(async () => {
+      const res = await apiRef.current!.startConflictRecovery(tabId, session);
+      expect(res).toBeNull();
+    });
+    mergeSpy.mockRestore();
+
+    expect(filesApi.discardTextDocument).toHaveBeenCalledWith(
+      { hostId: 'host-lim3', hostSessionId: 'hs-lim3', id: 'sftp-lim3' },
+      'doc-lim3-opened',
+    );
+    const failedTab = apiRef.current!.documents.find((d) => d.id === tabId)!;
+    expect(failedTab.conflictRecovery?.phase).toBe('acquisitionFailed');
+    expect(failedTab.conflictRecovery?.failureMessage).toContain(
+      'simulated merge computation fault',
+    );
+  });
+
+  it('LIM-02B3C-01: preserves region choices, manual text (including empty string), inspection pair, and selection across views, tabs, and StrictMode, then discards on cancel/disconnect/close', async () => {
+    const session = makeSession({ id: 'sftp-lim1', hostId: 'host-lim1', hostSessionId: 'hs-lim1' });
+    const apiRef: { current: ReturnType<typeof useReadOnlyEditor> | null } = { current: null };
+    render(
+      <StrictMode>
+        <ReadOnlyEditorProvider>
+          <ConflictCoordinatorShell hostId="host-lim1" session={session} apiRef={apiRef} />
+        </ReadOnlyEditorProvider>
+      </StrictMode>,
+    );
+
+    const tabId1 = await enterConflictState(
+      apiRef,
+      session,
+      'k1=base\nk2=mid\nk3=base\n',
+      'k1=LOCAL\nk2=mid\nk3=LOCAL3\n',
+      '/srv/draft1.conf',
+      'doc-lim1-a',
+    );
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteDoc({
+        id: 'doc-lim1-a2',
+        hostId: 'host-lim1',
+        hostSessionId: 'hs-lim1',
+        sftpSessionId: 'sftp-lim1',
+        path: '/srv/draft1.conf',
+        text: 'k1=REMOTE\nk2=mid\nk3=REMOTE3\n',
+      }),
+    );
+    await act(async () => {
+      await apiRef.current!.startConflictRecovery(tabId1, session);
+    });
+
+    fireEvent.click(screen.getByTestId('view-mode-recovery-button'));
+    await waitFor(() => {
+      expect(screen.getByTestId('conflict-recovery-shell')).toBeInTheDocument();
+    });
+
+    // Make choices, change selectedIndex via Next conflict, switch inspection pair
+    fireEvent.click(screen.getByTestId('conflict-choose-local-conflict-1'));
+    fireEvent.click(screen.getByTestId('conflict-next-button'));
+    fireEvent.click(screen.getByTestId('conflict-inspect-base-remote'));
+    expect(screen.getByTestId('conflict-inspect-base-remote')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    // Enter manual mode and edit text
+    fireEvent.click(screen.getByTestId('conflict-manual-edit-button'));
+    const textarea = screen.getByTestId('conflict-manual-textarea') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: 'k1=MANUAL_KEPT\n' } });
+
+    // Switch Recovery -> Editor -> Diff -> History -> Recovery
+    fireEvent.click(screen.getByRole('button', { name: 'Editor' }));
+    expect(screen.queryByTestId('conflict-recovery-shell')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Diff' }));
+    fireEvent.click(screen.getByTestId('view-mode-history-button'));
+    fireEvent.click(screen.getByTestId('view-mode-recovery-button'));
+
+    expect(screen.getByTestId('conflict-manual-textarea')).toHaveValue('k1=MANUAL_KEPT\n');
+    expect(screen.getByTestId('conflict-inspect-base-remote')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(apiRef.current!.documents.find((d) => d.id === tabId1)!.conflictRecovery?.resolutionDraft).toMatchObject({
+      choices: { 'conflict-1': 'local' },
+      selectedIndex: 1,
+      manualMode: true,
+      manualModeExplicit: true,
+      manualText: 'k1=MANUAL_KEPT\n',
+      inspectionPair: 'base-vs-remote',
+    });
+
+    // Empty string manual draft also persists cleanly and enables Apply
+    fireEvent.change(screen.getByTestId('conflict-manual-textarea'), { target: { value: '' } });
+
+    // Open a second tab via openEditableDocument, switch to it, and switch back
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteDoc({
+        id: 'doc-other-edit',
+        hostId: 'host-lim1',
+        hostSessionId: 'hs-lim1',
+        sftpSessionId: 'sftp-lim1',
+        path: '/srv/other.conf',
+        text: 'other=1\n',
+      }),
+    );
+    await act(async () => {
+      await apiRef.current!.openEditableDocument(session, '/srv/other.conf');
+    });
+    expect(screen.queryByTestId('conflict-recovery-shell')).not.toBeInTheDocument();
+
+    act(() => {
+      apiRef.current!.selectDocument('host-lim1', tabId1);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('conflict-manual-textarea')).toHaveValue('');
+    });
+    expect(screen.getByTestId('conflict-apply-button')).not.toBeDisabled();
+
+    // Cancel discards proposal completely
+    await act(async () => {
+      await apiRef.current!.cancelConflictRecovery(tabId1);
+    });
+    expect(apiRef.current!.documents.find((d) => d.id === tabId1)!.conflictRecovery).toBeNull();
+  });
+
+  it('LIM-02B3C-02: enters manual mode immediately on acquiringRemote -> resolving when fallbackToManual triggers without clobbering user actions', async () => {
+    const session = makeSession({ id: 'sftp-lim2', hostId: 'host-lim2', hostSessionId: 'hs-lim2' });
+    const apiRef: { current: ReturnType<typeof useReadOnlyEditor> | null } = { current: null };
+    render(
+      <ReadOnlyEditorProvider>
+        <ConflictCoordinatorShell hostId="host-lim2" session={session} apiRef={apiRef} />
+      </ReadOnlyEditorProvider>,
+    );
+
+    await enterConflictState(
+      apiRef,
+      session,
+      'row=0\n',
+      'row=local\n',
+      '/srv/fallback.conf',
+      'doc-lim2-orig',
+    );
+
+    const deferredOpen = createDeferred<RemoteTextDocument>();
+    vi.mocked(filesApi.openText).mockReturnValueOnce(deferredOpen.promise);
+
+    fireEvent.click(screen.getByTestId('resolve-conflict-button'));
+    await waitFor(() => {
+      expect(screen.getByTestId('conflict-recovery-shell')).toHaveAttribute(
+        'data-recovery-phase',
+        'acquiringRemote',
+      );
+    });
+
+    // Resolve with > 25,000 lines so computeThreeWayMerge sets fallbackToManual: true
+    const overLimitRemote = Array.from({ length: 26_000 }, (_, i) => `l_${i}=1\n`).join('');
+    await act(async () => {
+      deferredOpen.resolve(
+        makeRemoteDoc({
+          id: 'doc-lim2-big',
+          hostId: 'host-lim2',
+          hostSessionId: 'hs-lim2',
+          sftpSessionId: 'sftp-lim2',
+          path: '/srv/fallback.conf',
+          text: overLimitRemote,
+        }),
+      );
+      await deferredOpen.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('conflict-fallback-badge')).toBeInTheDocument();
+      expect(screen.getByTestId('conflict-manual-box')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('conflict-manual-edit-button')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    // User edits manually, switches to Editor and back -> preserved cleanly
+    fireEvent.change(screen.getByTestId('conflict-manual-textarea'), {
+      target: { value: 'fallback=RESOLVED\n' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Editor' }));
+    fireEvent.click(screen.getByTestId('view-mode-recovery-button'));
+    expect(screen.getByTestId('conflict-manual-textarea')).toHaveValue('fallback=RESOLVED\n');
   });
 });

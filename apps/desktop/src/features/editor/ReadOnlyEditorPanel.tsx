@@ -17,7 +17,9 @@ import {
   MAX_READONLY_DOCUMENTS,
   type ApplyConflictRecoveryInput,
   type ApplyConflictRecoveryResult,
+  type ConflictRecoveryDraftPatch,
   type ConflictRecoveryState,
+  type ConflictResolutionDraft,
   type PendingReadOnlyOpen,
   type ReadOnlyDocumentTab,
   type RestoreHistoryResult,
@@ -313,6 +315,7 @@ export function ReadOnlyEditorPanel({
   onStartConflictRecovery,
   onApplyConflictRecovery,
   onCancelConflictRecovery,
+  onUpdateConflictRecoveryDraft,
 }: {
   hostDisplayName: string;
   tabs: readonly ReadOnlyDocumentTab[];
@@ -371,6 +374,13 @@ export function ReadOnlyEditorPanel({
     input: ApplyConflictRecoveryInput,
   ) => ApplyConflictRecoveryResult;
   onCancelConflictRecovery?: (documentId: string) => Promise<boolean> | boolean;
+  onUpdateConflictRecoveryDraft?: (
+    documentId: string,
+    recoveryId: string,
+    patchOrUpdater:
+      | ConflictRecoveryDraftPatch
+      | ((current: ConflictResolutionDraft) => ConflictRecoveryDraftPatch),
+  ) => boolean;
 }) {
   const registry = useOptionalReadOnlyEditor();
   const closeFrozen = registry?.closeAdmissionFrozen ?? false;
@@ -647,7 +657,9 @@ export function ReadOnlyEditorPanel({
       tab.activeSaveOpId !== null ||
       tab.refreshPending ||
       tab.reloadPending ||
-      tab.editState === 'reloading'
+      tab.editState === 'reloading' ||
+      tab.conflictRecovery?.phase === 'acquiringRemote' ||
+      tab.conflictRecovery?.phase === 'cancelling'
     ) {
       onCloseTab(tab.id);
       return;
@@ -674,7 +686,9 @@ export function ReadOnlyEditorPanel({
         tab.activeSaveOpId !== null ||
         tab.refreshPending ||
         tab.reloadPending ||
-        tab.editState === 'reloading',
+        tab.editState === 'reloading' ||
+        tab.conflictRecovery?.phase === 'acquiringRemote' ||
+        tab.conflictRecovery?.phase === 'cancelling',
     );
     if (blockedActive) {
       onCloseAllHostTabs();
@@ -707,6 +721,7 @@ export function ReadOnlyEditorPanel({
         activeTab.editState === 'reloading' ||
         activeTab.reloadPending ||
         activeTab.conflictRecovery?.phase === 'acquiringRemote' ||
+        activeTab.conflictRecovery?.phase === 'cancelling' ||
         activeTab.editState === 'outcomeUnknown'),
   );
   const saveInProgress = Boolean(
@@ -877,6 +892,8 @@ export function ReadOnlyEditorPanel({
   const applyRecoveryHandler = onApplyConflictRecovery ?? registry?.applyConflictRecovery ?? null;
   const cancelRecoveryHandler =
     onCancelConflictRecovery ?? registry?.cancelConflictRecovery ?? null;
+  const updateRecoveryDraftHandler =
+    onUpdateConflictRecoveryDraft ?? registry?.updateConflictRecoveryDraft ?? null;
 
   const canStartConflictRecovery = Boolean(
     activeTab &&
@@ -922,8 +939,13 @@ export function ReadOnlyEditorPanel({
 
   const handleCancelConflictRecovery = useCallback(() => {
     if (!activeTab || !cancelRecoveryHandler) return;
+    const isPendingCancel =
+      activeTab.conflictRecovery?.phase === 'acquiringRemote' ||
+      activeTab.conflictRecovery?.phase === 'cancelling';
     void cancelRecoveryHandler(activeTab.id);
-    setViewMode('editor');
+    if (!isPendingCancel) {
+      setViewMode('editor');
+    }
   }, [activeTab, cancelRecoveryHandler]);
 
   return (
@@ -1577,6 +1599,7 @@ export function ReadOnlyEditorPanel({
                 onApplyRecovery={handleApplyConflictRecovery}
                 onCancelRecovery={handleCancelConflictRecovery}
                 onReacquireRemote={handleStartConflictRecovery}
+                onUpdateDraft={updateRecoveryDraftHandler ?? undefined}
               />
             ) : effectiveViewMode === 'history' ? (
               <div className="session-history-shell" data-testid="session-history-shell">

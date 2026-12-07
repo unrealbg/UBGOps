@@ -11,9 +11,13 @@ import {
 } from './diffMetrics';
 import type { MonacoDiffHandle } from './MonacoDiffSurface';
 import {
+  INITIAL_CONFLICT_RESOLUTION_DRAFT,
   peekRegisteredModelGeneration,
   type ApplyConflictRecoveryInput,
+  type ConflictInspectionPair,
+  type ConflictRecoveryDraftPatch,
   type ConflictRecoveryState,
+  type ConflictResolutionDraft,
   type ReadOnlyDocumentTab,
 } from './ReadOnlyEditorRegistry';
 
@@ -59,6 +63,13 @@ export interface ConflictRecoveryViewProps {
   readonly onApplyRecovery: (input: ApplyConflictRecoveryInput) => void;
   readonly onCancelRecovery: () => void;
   readonly onReacquireRemote: () => void;
+  readonly onUpdateDraft?: (
+    documentId: string,
+    recoveryId: string,
+    patchOrUpdater:
+      | ConflictRecoveryDraftPatch
+      | ((current: ConflictResolutionDraft) => ConflictRecoveryDraftPatch),
+  ) => boolean;
 }
 
 export function ConflictRecoveryView({
@@ -72,47 +83,71 @@ export function ConflictRecoveryView({
   onApplyRecovery,
   onCancelRecovery,
   onReacquireRemote,
+  onUpdateDraft,
 }: ConflictRecoveryViewProps) {
-  const [choiceState, setChoiceState] = useState<{
+  const [fallbackDraftState, setFallbackDraftState] = useState<{
     recoveryId: string;
-    choices: Record<string, ConflictRegionChoice>;
-    selectedIndex: number;
-    manualMode: boolean;
-    manualText: string | null;
+    draft: ConflictResolutionDraft;
   }>(() => ({
     recoveryId: recovery.recoveryId,
-    choices: {},
-    selectedIndex: 0,
-    manualMode: Boolean(recovery.mergeResult?.fallbackToManual),
-    manualText: null,
+    draft: recovery.resolutionDraft ?? INITIAL_CONFLICT_RESOLUTION_DRAFT,
   }));
 
-  const activeChoices = useMemo(
-    () => (choiceState.recoveryId === recovery.recoveryId ? choiceState.choices : {}),
-    [choiceState.choices, choiceState.recoveryId, recovery.recoveryId],
-  );
-  const selectedConflictIndex =
-    choiceState.recoveryId === recovery.recoveryId ? choiceState.selectedIndex : 0;
-  const manualMode =
-    choiceState.recoveryId === recovery.recoveryId
-      ? choiceState.manualMode
-      : Boolean(recovery.mergeResult?.fallbackToManual);
-  const manualDraftText =
-    choiceState.recoveryId === recovery.recoveryId ? choiceState.manualText : null;
+  const draft: ConflictResolutionDraft = onUpdateDraft
+    ? (recovery.resolutionDraft ?? INITIAL_CONFLICT_RESOLUTION_DRAFT)
+    : fallbackDraftState.recoveryId === recovery.recoveryId
+      ? fallbackDraftState.draft
+      : (recovery.resolutionDraft ?? INITIAL_CONFLICT_RESOLUTION_DRAFT);
+
+  const commitDraftPatch = (
+    patchOrUpdater:
+      | ConflictRecoveryDraftPatch
+      | ((current: ConflictResolutionDraft) => ConflictRecoveryDraftPatch),
+  ) => {
+    if (onUpdateDraft) {
+      onUpdateDraft(tab.id, recovery.recoveryId, patchOrUpdater);
+      return;
+    }
+    setFallbackDraftState((prevState) => {
+      const prev =
+        prevState.recoveryId === recovery.recoveryId
+          ? prevState.draft
+          : INITIAL_CONFLICT_RESOLUTION_DRAFT;
+      const patch =
+        typeof patchOrUpdater === 'function' ? patchOrUpdater(prev) : patchOrUpdater;
+      return {
+        recoveryId: recovery.recoveryId,
+        draft: {
+          choices: patch.choices !== undefined ? patch.choices : prev.choices,
+          selectedIndex:
+            patch.selectedIndex !== undefined ? patch.selectedIndex : prev.selectedIndex,
+          manualMode: patch.manualMode !== undefined ? patch.manualMode : prev.manualMode,
+          manualModeExplicit:
+            patch.manualModeExplicit !== undefined
+              ? patch.manualModeExplicit
+              : prev.manualModeExplicit,
+          manualText: patch.manualText !== undefined ? patch.manualText : prev.manualText,
+          inspectionPair:
+            patch.inspectionPair !== undefined ? patch.inspectionPair : prev.inspectionPair,
+        },
+      };
+    });
+  };
+
+  const activeChoices = draft.choices;
+  const selectedConflictIndex = draft.selectedIndex;
+  const manualMode = draft.manualModeExplicit
+    ? draft.manualMode
+    : Boolean(recovery.mergeResult?.fallbackToManual);
+  const manualDraftText = draft.manualText;
 
   const conflicts = recovery.mergeResult?.conflicts ?? [];
-  const [inspectionPairState, setInspectionPairState] = useState<{
-    recoveryId: string;
-    pair: InspectionPair;
-  } | null>(null);
-  const defaultPair: InspectionPair =
+  const defaultPair: ConflictInspectionPair =
     conflicts.length === 0 ? 'remote-vs-proposed' : 'local-vs-remote';
-  const inspectionPair: InspectionPair =
-    inspectionPairState && inspectionPairState.recoveryId === recovery.recoveryId
-      ? inspectionPairState.pair
-      : defaultPair;
+  const inspectionPair: ConflictInspectionPair =
+    (draft.inspectionPair as InspectionPair | null) ?? defaultPair;
   const setInspectionPair = (pair: InspectionPair) =>
-    setInspectionPairState({ recoveryId: recovery.recoveryId, pair });
+    commitDraftPatch({ inspectionPair: pair });
   const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>('side-by-side');
   const [effectiveLayout, setEffectiveLayout] = useState<DiffLayoutMode>('side-by-side');
   const [diffSnapshotState, setDiffSnapshotState] = useState<{
@@ -172,27 +207,15 @@ export function ConflictRecoveryView({
   );
 
   const updateChoice = (regionId: string, nextChoice: ConflictRegionChoice) => {
-    setChoiceState((prev) => {
-      const base =
-        prev.recoveryId === recovery.recoveryId
-          ? prev
-          : {
-              recoveryId: recovery.recoveryId,
-              choices: {},
-              selectedIndex: 0,
-              manualMode: false,
-              manualText: null,
-            };
-      return {
-        ...base,
-        manualMode: false,
-        manualText: null,
-        choices: {
-          ...base.choices,
-          [regionId]: nextChoice,
-        },
-      };
-    });
+    commitDraftPatch((prev) => ({
+      manualMode: false,
+      manualModeExplicit: true,
+      manualText: null,
+      choices: {
+        ...prev.choices,
+        [regionId]: nextChoice,
+      },
+    }));
   };
 
   const chooseAll = (choice: 'local' | 'remote') => {
@@ -200,11 +223,11 @@ export function ConflictRecoveryView({
     for (const region of conflicts) {
       nextMap[region.id] = choice;
     }
-    setChoiceState({
-      recoveryId: recovery.recoveryId,
+    commitDraftPatch({
       choices: nextMap,
       selectedIndex: selectedConflictIndex,
       manualMode: false,
+      manualModeExplicit: true,
       manualText: null,
     });
   };
@@ -215,13 +238,11 @@ export function ConflictRecoveryView({
       composed?.resolvedText ??
       recovery.remoteRevision?.text ??
       recovery.localDraftText;
-    setChoiceState((prev) => ({
-      recoveryId: recovery.recoveryId,
-      choices: prev.recoveryId === recovery.recoveryId ? prev.choices : {},
-      selectedIndex: prev.recoveryId === recovery.recoveryId ? prev.selectedIndex : 0,
+    commitDraftPatch({
       manualMode: true,
+      manualModeExplicit: true,
       manualText: initial,
-    }));
+    });
   };
 
   const inspectionTexts = useMemo(() => {
@@ -287,11 +308,13 @@ export function ConflictRecoveryView({
           >
             {recovery.phase === 'acquiringRemote'
               ? 'Acquiring fresh remote revision…'
-              : recovery.phase === 'acquisitionFailed'
-                ? 'Remote acquisition blocked/failed'
-                : unresolvedCount > 0
-                  ? `${unresolvedCount} unresolved ${unresolvedCount === 1 ? 'conflict' : 'conflicts'}`
-                  : 'All conflicts resolved — ready for local apply'}
+              : recovery.phase === 'cancelling'
+                ? 'Cancelling conflict recovery…'
+                : recovery.phase === 'acquisitionFailed'
+                  ? 'Remote acquisition blocked/failed'
+                  : unresolvedCount > 0
+                    ? `${unresolvedCount} unresolved ${unresolvedCount === 1 ? 'conflict' : 'conflicts'}`
+                    : 'All conflicts resolved — ready for local apply'}
           </span>
           {recovery.mergeResult && (
             <span className="diff-flag-pill" data-testid="conflict-automerge-stats">
@@ -340,14 +363,9 @@ export function ConflictRecoveryView({
                 disabled={conflicts.length === 0 || selectedConflictIndex <= 0}
                 data-testid="conflict-prev-button"
                 onClick={() =>
-                  setChoiceState((prev) => ({
-                    ...prev,
-                    recoveryId: recovery.recoveryId,
-                    choices: prev.recoveryId === recovery.recoveryId ? prev.choices : {},
-                    manualMode: prev.recoveryId === recovery.recoveryId ? prev.manualMode : false,
-                    manualText: prev.recoveryId === recovery.recoveryId ? prev.manualText : null,
+                  commitDraftPatch({
                     selectedIndex: Math.max(0, selectedConflictIndex - 1),
-                  }))
+                  })
                 }
               >
                 Prev conflict
@@ -356,14 +374,9 @@ export function ConflictRecoveryView({
                 disabled={conflicts.length === 0 || selectedConflictIndex >= conflicts.length - 1}
                 data-testid="conflict-next-button"
                 onClick={() =>
-                  setChoiceState((prev) => ({
-                    ...prev,
-                    recoveryId: recovery.recoveryId,
-                    choices: prev.recoveryId === recovery.recoveryId ? prev.choices : {},
-                    manualMode: prev.recoveryId === recovery.recoveryId ? prev.manualMode : false,
-                    manualText: prev.recoveryId === recovery.recoveryId ? prev.manualText : null,
+                  commitDraftPatch({
                     selectedIndex: Math.min(conflicts.length - 1, selectedConflictIndex + 1),
-                  }))
+                  })
                 }
               >
                 Next conflict
@@ -388,12 +401,11 @@ export function ConflictRecoveryView({
               data-testid="conflict-manual-edit-button"
               onClick={() => {
                 if (manualMode) {
-                  setChoiceState((prev) => ({
-                    ...prev,
-                    recoveryId: recovery.recoveryId,
+                  commitDraftPatch({
                     manualMode: false,
+                    manualModeExplicit: true,
                     manualText: null,
-                  }));
+                  });
                 } else {
                   enterManualMode();
                 }
@@ -413,11 +425,17 @@ export function ConflictRecoveryView({
           )}
           <Button
             variant="ghost"
-            disabled={busy}
+            disabled={
+              closeFrozen ||
+              recovery.phase === 'cancelling' ||
+              (busy && recovery.phase !== 'acquiringRemote')
+            }
             data-testid="conflict-cancel-button"
             onClick={onCancelRecovery}
           >
-            Cancel recovery (Keep local draft)
+            {recovery.phase === 'cancelling'
+              ? 'Cancelling recovery…'
+              : 'Cancel recovery (Keep local draft)'}
           </Button>
           <Button
             variant="primary"
@@ -446,6 +464,12 @@ export function ConflictRecoveryView({
       {recovery.phase === 'acquiringRemote' && (
         <div className="conflict-recovery-banner">
           <Spinner label="Retiring stale authority and acquiring fresh authoritative remote revision…" />
+        </div>
+      )}
+
+      {recovery.phase === 'cancelling' && (
+        <div className="conflict-recovery-banner" data-testid="conflict-cancelling-banner">
+          <Spinner label="Cancelling conflict recovery and retiring remote acquisition…" />
         </div>
       )}
 
@@ -508,16 +532,9 @@ export function ConflictRecoveryView({
                         type="button"
                         className="conflict-region-select"
                         onClick={() =>
-                          setChoiceState((prev) => ({
-                            ...prev,
-                            recoveryId: recovery.recoveryId,
-                            choices: prev.recoveryId === recovery.recoveryId ? prev.choices : {},
-                            manualMode:
-                              prev.recoveryId === recovery.recoveryId ? prev.manualMode : false,
-                            manualText:
-                              prev.recoveryId === recovery.recoveryId ? prev.manualText : null,
+                          commitDraftPatch({
                             selectedIndex: idx,
-                          }))
+                          })
                         }
                       >
                         <span>
@@ -603,14 +620,11 @@ export function ConflictRecoveryView({
                   value={manualDraftText ?? ''}
                   onChange={(event) => {
                     const nextVal = event.target.value;
-                    setChoiceState((prev) => ({
-                      recoveryId: recovery.recoveryId,
-                      choices: prev.recoveryId === recovery.recoveryId ? prev.choices : {},
-                      selectedIndex:
-                        prev.recoveryId === recovery.recoveryId ? prev.selectedIndex : 0,
+                    commitDraftPatch({
                       manualMode: true,
+                      manualModeExplicit: true,
                       manualText: nextVal,
-                    }));
+                    });
                   }}
                 />
               </div>

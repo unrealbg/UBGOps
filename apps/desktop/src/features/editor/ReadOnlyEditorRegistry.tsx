@@ -65,7 +65,12 @@ import {
   type VersionCaptureReason,
   type VersionProvenance,
 } from './sessionVersionHistory';
-import { MAX_EDITOR_PAYLOAD_BYTES, validateEditableText } from './textCodec';
+import {
+  MAX_EDITOR_PAYLOAD_BYTES,
+  MAX_LOCAL_BUFFER_BYTES,
+  calculateEncodedBytes,
+  validateEditableText,
+} from './textCodec';
 
 export const MAX_READONLY_DOCUMENTS = 8;
 export const MAX_EDITOR_DOCUMENTS = MAX_READONLY_DOCUMENTS;
@@ -119,7 +124,44 @@ export interface ConflictRemoteSnapshot {
   readonly acquiredAt: string;
 }
 
-export type ConflictRecoveryPhase = 'acquiringRemote' | 'resolving' | 'acquisitionFailed';
+export type ConflictRecoveryPhase =
+  | 'acquiringRemote'
+  | 'cancelling'
+  | 'resolving'
+  | 'acquisitionFailed';
+
+export type ConflictInspectionPair =
+  | 'local-vs-remote'
+  | 'base-vs-local'
+  | 'base-vs-remote'
+  | 'remote-vs-proposed';
+
+export interface ConflictResolutionDraft {
+  readonly choices: Readonly<Record<string, ConflictRegionChoice>>;
+  readonly selectedIndex: number;
+  readonly manualMode: boolean;
+  readonly manualModeExplicit: boolean;
+  readonly manualText: string | null;
+  readonly inspectionPair: ConflictInspectionPair | null;
+}
+
+export interface ConflictRecoveryDraftPatch {
+  readonly choices?: Readonly<Record<string, ConflictRegionChoice>>;
+  readonly selectedIndex?: number;
+  readonly manualMode?: boolean;
+  readonly manualModeExplicit?: boolean;
+  readonly manualText?: string | null;
+  readonly inspectionPair?: ConflictInspectionPair | null;
+}
+
+export const INITIAL_CONFLICT_RESOLUTION_DRAFT: ConflictResolutionDraft = {
+  choices: {},
+  selectedIndex: 0,
+  manualMode: false,
+  manualModeExplicit: false,
+  manualText: null,
+  inspectionPair: null,
+};
 
 export interface ConflictRecoveryState {
   readonly recoveryId: string;
@@ -138,6 +180,7 @@ export interface ConflictRecoveryState {
   readonly phase: ConflictRecoveryPhase;
   readonly remoteRevision: ConflictRemoteSnapshot | null;
   readonly mergeResult: ThreeWayMergeResult | null;
+  readonly resolutionDraft: ConflictResolutionDraft;
   readonly failureKind: ConflictAcquisitionFailureKind | null;
   readonly failureMessage: string | null;
   readonly startedAt: string;
@@ -357,6 +400,13 @@ interface RegistryApi {
     input: ApplyConflictRecoveryInput,
   ) => ApplyConflictRecoveryResult;
   readonly cancelConflictRecovery: (documentId: string) => Promise<boolean>;
+  readonly updateConflictRecoveryDraft: (
+    documentId: string,
+    recoveryId: string,
+    patchOrUpdater:
+      | ConflictRecoveryDraftPatch
+      | ((current: ConflictResolutionDraft) => ConflictRecoveryDraftPatch),
+  ) => boolean;
   readonly isCloseAdmissionFrozen: () => boolean;
   readonly openDocument: (
     session: SftpSessionInfo,
@@ -565,8 +615,11 @@ function unbypassableCloseReason(doc: ReadOnlyDocumentTab): string | null {
   if (doc.reloadPending || doc.editState === 'reloading') {
     return 'Wait for remote file reload to complete before closing this tab.';
   }
-  if (doc.conflictRecovery?.phase === 'acquiringRemote') {
-    return 'Wait for fresh remote acquisition during conflict recovery before closing this tab.';
+  if (
+    doc.conflictRecovery?.phase === 'acquiringRemote' ||
+    doc.conflictRecovery?.phase === 'cancelling'
+  ) {
+    return 'Wait for fresh remote acquisition or cancellation during conflict recovery to settle before closing this tab.';
   }
   return null;
 }
@@ -1437,7 +1490,6 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
       for (const recovery of activeRecoveryByTabRef.current.values()) {
         if (
-          !recovery.cancelled &&
           isSessionLive(recovery.session) &&
           sameSessionTuple(
             {
@@ -2175,7 +2227,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         pendingReloadCount += 1;
         hosts.add(doc.hostId);
       }
-      if (doc.editState === 'openingForEdit' || doc.conflictRecovery?.phase === 'acquiringRemote') {
+      if (
+        doc.editState === 'openingForEdit' ||
+        doc.conflictRecovery?.phase === 'acquiringRemote' ||
+        doc.conflictRecovery?.phase === 'cancelling'
+      ) {
         pendingOpenCount += 1;
         hosts.add(doc.hostId);
       }
@@ -2467,10 +2523,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         }
       }
       for (const recovery of activeRecoveryByTabRef.current.values()) {
-        if (recovery.session.hostId === hostId && !recovery.cancelled) {
+        if (recovery.session.hostId === hostId) {
           return {
             allowed: false,
-            reason: 'Wait for conflict recovery remote acquisition on this host to complete before deleting it.',
+            reason: 'Wait for conflict recovery remote acquisition on this host to settle before deleting it.',
           };
         }
       }
@@ -4711,6 +4767,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         activeSaveAttemptByTabRef.current.has(documentId) ||
         activeRefreshByTabRef.current.has(documentId) ||
         activeReloadByTabRef.current.has(documentId) ||
+        activeRecoveryByTabRef.current.has(documentId) ||
         !target.editDocumentId ||
         target.staleRevision ||
         target.editState === 'openingForEdit' ||
@@ -5168,6 +5225,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         activeReloadByTabRef.current.has(documentId) ||
         activeRecoveryByTabRef.current.has(documentId) ||
         target.conflictRecovery?.phase === 'acquiringRemote' ||
+        target.conflictRecovery?.phase === 'cancelling' ||
         target.editState === 'saving' ||
         target.editState === 'cancellingSave' ||
         target.editState === 'openingForEdit' ||
@@ -5615,6 +5673,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         activeReloadByTabRef.current.has(documentId) ||
         activeRecoveryByTabRef.current.has(documentId) ||
         target.conflictRecovery?.phase === 'acquiringRemote' ||
+        target.conflictRecovery?.phase === 'cancelling' ||
         target.editState === 'saving' ||
         target.editState === 'cancellingSave' ||
         target.editState === 'openingForEdit' ||
@@ -5737,6 +5796,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           activeReloadByTabRef.current.has(documentId) ||
           activeRecoveryByTabRef.current.has(documentId) ||
           target.conflictRecovery?.phase === 'acquiringRemote' ||
+          target.conflictRecovery?.phase === 'cancelling' ||
           target.editState === 'openingForEdit' ||
           target.editState === 'savePreparation' ||
           target.editState === 'cancellingSave' ||
@@ -5963,22 +6023,229 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     [hasUnresolvedMutationFence, isSessionLive, recordTabHistoryVersion, updateTab],
   );
 
+  const findBlockingUnreleasedAuthority = useCallback(
+    (owner: SessionOwnerTuple, path: string): AuthorityFenceRecord | null => {
+      const targetTuple = {
+        hostId: owner.hostId,
+        hostSessionId: owner.hostSessionId,
+        sftpSessionId: owner.id,
+      };
+      for (const rec of unreleasedAuthoritiesRef.current.values()) {
+        if (
+          isSessionLive(rec.authority.session) &&
+          sameSessionTuple(
+            {
+              hostId: rec.authority.session.hostId,
+              hostSessionId: rec.authority.session.hostSessionId,
+              sftpSessionId: rec.authority.session.id,
+            },
+            targetTuple,
+          ) &&
+          rec.authority.path === path
+        ) {
+          return rec;
+        }
+      }
+      return null;
+    },
+    [isSessionLive],
+  );
+
+  const hasPendingRecoveryForDestination = useCallback(
+    (owner: SessionOwnerTuple, path: string, excludeRecoveryId?: string): boolean => {
+      const targetTuple = {
+        hostId: owner.hostId,
+        hostSessionId: owner.hostSessionId,
+        sftpSessionId: owner.id,
+      };
+      for (const recovery of activeRecoveryByTabRef.current.values()) {
+        if (excludeRecoveryId && recovery.recoveryId === excludeRecoveryId) {
+          continue;
+        }
+        if (
+          isSessionLive(recovery.session) &&
+          sameSessionTuple(
+            {
+              hostId: recovery.session.hostId,
+              hostSessionId: recovery.session.hostSessionId,
+              sftpSessionId: recovery.session.id,
+            },
+            targetTuple,
+          ) &&
+          recovery.path === path
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [isSessionLive],
+  );
+
+  const hasOtherLiveAuthorityForDestination = useCallback(
+    (excludeDocumentId: string, owner: SessionOwnerTuple, path: string): boolean => {
+      const targetTuple = {
+        hostId: owner.hostId,
+        hostSessionId: owner.hostSessionId,
+        sftpSessionId: owner.id,
+      };
+      for (const doc of documentsRef.current) {
+        if (doc.id === excludeDocumentId || doc.disconnected) continue;
+        if (
+          doc.path === path &&
+          sameSessionTuple(doc, targetTuple) &&
+          isSessionLive(tabSession(doc)) &&
+          (doc.editable ||
+            doc.editDocumentId !== null ||
+            doc.retainedAuthority !== null ||
+            doc.conflictRecovery?.remoteRevision != null)
+        ) {
+          return true;
+        }
+      }
+      for (const res of externalReservationsRef.current.values()) {
+        if (
+          res.path === path &&
+          sameSessionTuple(res, targetTuple) &&
+          isSessionLive({
+            hostId: res.hostId,
+            hostSessionId: res.hostSessionId,
+            id: res.sftpSessionId,
+          })
+        ) {
+          return true;
+        }
+      }
+      for (const ext of externalEditsRef.current.values()) {
+        if (
+          !ext.disconnected &&
+          ext.path === path &&
+          sameSessionTuple(ext, targetTuple) &&
+          isSessionLive({
+            hostId: ext.hostId,
+            hostSessionId: ext.hostSessionId,
+            id: ext.sftpSessionId,
+          })
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [isSessionLive],
+  );
+
+  const updateConflictRecoveryDraft = useCallback(
+    (
+      documentId: string,
+      recoveryId: string,
+      patchOrUpdater:
+        | ConflictRecoveryDraftPatch
+        | ((current: ConflictResolutionDraft) => ConflictRecoveryDraftPatch),
+    ): boolean => {
+      if (!mountedRef.current || closeAdmissionFrozenRef.current) {
+        return false;
+      }
+      const target = documentsRef.current.find((doc) => doc.id === documentId);
+      if (
+        !target ||
+        target.disconnected ||
+        !target.conflictRecovery ||
+        target.conflictRecovery.recoveryId !== recoveryId ||
+        target.conflictRecovery.phase !== 'resolving'
+      ) {
+        return false;
+      }
+      let rejectedOversize = false;
+      const changed = updateTab(documentId, (doc) => {
+        if (
+          doc.disconnected ||
+          !doc.conflictRecovery ||
+          doc.conflictRecovery.recoveryId !== recoveryId ||
+          doc.conflictRecovery.phase !== 'resolving'
+        ) {
+          return doc;
+        }
+        const prev = doc.conflictRecovery.resolutionDraft;
+        const patch =
+          typeof patchOrUpdater === 'function' ? patchOrUpdater(prev) : patchOrUpdater;
+        let nextManualText =
+          patch.manualText !== undefined ? patch.manualText : prev.manualText;
+        if (nextManualText !== null) {
+          const metrics = calculateEncodedBytes(nextManualText, 'lf', false);
+          if (metrics.exceedsLocalBufferCap || metrics.lfUtf8Bytes > MAX_LOCAL_BUFFER_BYTES) {
+            rejectedOversize = true;
+            nextManualText = prev.manualText;
+          }
+        }
+        const nextDraft: ConflictResolutionDraft = {
+          choices: patch.choices !== undefined ? patch.choices : prev.choices,
+          selectedIndex:
+            patch.selectedIndex !== undefined ? patch.selectedIndex : prev.selectedIndex,
+          manualMode: patch.manualMode !== undefined ? patch.manualMode : prev.manualMode,
+          manualModeExplicit:
+            patch.manualModeExplicit !== undefined
+              ? patch.manualModeExplicit
+              : prev.manualModeExplicit,
+          manualText: nextManualText,
+          inspectionPair:
+            patch.inspectionPair !== undefined ? patch.inspectionPair : prev.inspectionPair,
+        };
+        if (
+          nextDraft.choices === prev.choices &&
+          nextDraft.selectedIndex === prev.selectedIndex &&
+          nextDraft.manualMode === prev.manualMode &&
+          nextDraft.manualModeExplicit === prev.manualModeExplicit &&
+          nextDraft.manualText === prev.manualText &&
+          nextDraft.inspectionPair === prev.inspectionPair &&
+          !rejectedOversize
+        ) {
+          return doc;
+        }
+        return {
+          ...doc,
+          conflictRecovery: {
+            ...doc.conflictRecovery,
+            resolutionDraft: nextDraft,
+          },
+          editError: rejectedOversize
+            ? `Manual recovery draft cannot exceed ${MAX_LOCAL_BUFFER_BYTES} bytes.`
+            : doc.editError,
+        };
+      });
+      return changed && !rejectedOversize;
+    },
+    [updateTab],
+  );
+
   const cancelConflictRecovery = useCallback(
     async (documentId: string): Promise<boolean> => {
       const target = documentsRef.current.find((doc) => doc.id === documentId);
       const pending = activeRecoveryByTabRef.current.get(documentId);
       if (pending) {
+        const alreadyCancelled = pending.cancelled;
         pending.cancelled = true;
-        activeRecoveryByTabRef.current.delete(documentId);
+        bumpTabGen(documentId);
+        if (target && target.conflictRecovery && target.conflictRecovery.phase !== 'cancelling') {
+          updateTab(documentId, (doc) =>
+            doc.conflictRecovery && doc.conflictRecovery.phase !== 'cancelling'
+              ? {
+                  ...doc,
+                  conflictRecovery: {
+                    ...doc.conflictRecovery,
+                    phase: 'cancelling',
+                  },
+                }
+              : doc,
+          );
+        }
+        return !alreadyCancelled;
       }
-      if (!target) {
-        return pending !== undefined;
-      }
-      if (!target.conflictRecovery && !pending) {
+      if (!target || !target.conflictRecovery) {
         return false;
       }
       bumpTabGen(documentId);
-      const recoveryAuth = target.conflictRecovery?.remoteRevision?.authority ?? null;
+      const recoveryAuth = target.conflictRecovery.remoteRevision?.authority ?? null;
       if (
         recoveryAuth &&
         recoveryAuth.documentId !== target.retainedAuthority?.documentId
@@ -6028,6 +6295,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         activeReloadByTabRef.current.has(documentId) ||
         activeRecoveryByTabRef.current.has(documentId) ||
         target.conflictRecovery?.phase === 'acquiringRemote' ||
+        target.conflictRecovery?.phase === 'cancelling' ||
         target.editState === 'openingForEdit' ||
         target.editState === 'savePreparation' ||
         target.editState === 'cancellingSave' ||
@@ -6074,6 +6342,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           phase: 'acquisitionFailed',
           remoteRevision: null,
           mergeResult: null,
+          resolutionDraft: INITIAL_CONFLICT_RESOLUTION_DRAFT,
           failureKind: 'sftpInterrupted',
           failureMessage: 'Cannot start conflict recovery because the SFTP session is no longer active.',
           startedAt,
@@ -6108,6 +6377,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           phase: 'acquisitionFailed',
           remoteRevision: null,
           mergeResult: null,
+          resolutionDraft: INITIAL_CONFLICT_RESOLUTION_DRAFT,
           failureKind: 'mutationFenceBlocked',
           failureMessage:
             'Conflict recovery is blocked while an unresolved save outcomeUnknown mutation fence exists for this remote file.',
@@ -6117,6 +6387,47 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           ...doc,
           conflictRecovery: fencedState,
           editError: fencedState.failureMessage,
+        }));
+        return null;
+      }
+
+      const blockingFence = findBlockingUnreleasedAuthority(owner, target.path);
+      if (
+        blockingFence !== null ||
+        hasPendingRecoveryForDestination(owner, target.path) ||
+        hasOtherLiveAuthorityForDestination(documentId, owner, target.path)
+      ) {
+        const blockedMsg = blockingFence
+          ? blockingFence.cleanupInFlight
+            ? 'Previous editor write authority cleanup for this remote file is still in flight; wait for cleanup to settle before retrying conflict recovery.'
+            : 'Previous editor write authority for this remote file failed to retire cleanly; cannot acquire a duplicate remote authority.'
+          : 'Another authority or recovery operation is still settling for this remote file.';
+        const cleanupBlockedState: ConflictRecoveryState = {
+          recoveryId,
+          documentId: target.id,
+          hostId: target.hostId,
+          hostSessionId: target.hostSessionId,
+          sftpSessionId: target.sftpSessionId,
+          path: target.path,
+          localBufferGeneration: localBufferGenSnapshot,
+          modelGeneration: modelGenSnapshot,
+          originalBaselineText: baselineTextSnapshot,
+          originalAuthorityDocumentId: originalAuthorityDocId,
+          originalNewline: target.newline,
+          originalBom: target.bom,
+          localDraftText: localDraftSnapshot,
+          phase: 'acquisitionFailed',
+          remoteRevision: null,
+          mergeResult: null,
+          resolutionDraft: INITIAL_CONFLICT_RESOLUTION_DRAFT,
+          failureKind: 'authorityCleanupFailed',
+          failureMessage: blockedMsg,
+          startedAt,
+        };
+        updateTab(documentId, (doc) => ({
+          ...doc,
+          conflictRecovery: cleanupBlockedState,
+          editError: blockedMsg,
         }));
         return null;
       }
@@ -6145,6 +6456,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           phase: 'acquisitionFailed',
           remoteRevision: null,
           mergeResult: null,
+          resolutionDraft: INITIAL_CONFLICT_RESOLUTION_DRAFT,
           failureKind: 'capacityExhausted',
           failureMessage: `Cannot acquire replacement remote authority while ${MAX_UNRESOLVED_AUTHORITY_FENCES} authority slots are already fenced.`,
           startedAt,
@@ -6184,6 +6496,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         phase: 'acquiringRemote',
         remoteRevision: null,
         mergeResult: null,
+        resolutionDraft: INITIAL_CONFLICT_RESOLUTION_DRAFT,
         failureKind: null,
         failureMessage: null,
         startedAt,
@@ -6202,291 +6515,438 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         }
       };
 
-      // Step 1: Retire/discard previous editable authority BEFORE acquiring replacement authority.
-      const authorityToDiscard =
-        target.conflictRecovery?.remoteRevision?.authority ?? effectiveTabAuthority(target);
-      if (authorityToDiscard) {
+      const clearCancelledRecovery = () => {
+        updateTab(documentId, (doc) => {
+          if (doc.conflictRecovery?.recoveryId !== recoveryId) {
+            return doc;
+          }
+          return {
+            ...doc,
+            conflictRecovery: null,
+            editState: doc.disconnected
+              ? 'disconnected'
+              : doc.editState === 'outcomeUnknown'
+                ? 'outcomeUnknown'
+                : 'conflictDetected',
+          };
+        });
+      };
+
+      try {
+        // Step 1: Retire/discard previous editable authority BEFORE acquiring replacement authority.
+        const authorityToDiscard =
+          target.conflictRecovery?.remoteRevision?.authority ?? effectiveTabAuthority(target);
+        if (authorityToDiscard) {
+          if (
+            authorityToDiscard.ownershipState === 'executionAmbiguous' ||
+            !isSessionLive(authorityToDiscard.session)
+          ) {
+            fenceOrDiscardAbandonedAuthority(
+              authorityToDiscard.session,
+              authorityToDiscard.documentId,
+              authorityToDiscard.path,
+              'executionAmbiguous',
+              authorityToDiscard,
+            );
+            if (pendingRec.cancelled) {
+              updateTab(documentId, (doc) => ({
+                ...doc,
+                editDocumentId:
+                  doc.editDocumentId === authorityToDiscard.documentId ? null : doc.editDocumentId,
+                retainedAuthority:
+                  doc.retainedAuthority?.documentId === authorityToDiscard.documentId
+                    ? null
+                    : doc.retainedAuthority,
+                conflictRecovery:
+                  doc.conflictRecovery?.recoveryId === recoveryId ? null : doc.conflictRecovery,
+                editState: doc.disconnected
+                  ? 'disconnected'
+                  : doc.editState === 'outcomeUnknown'
+                    ? 'outcomeUnknown'
+                    : 'conflictDetected',
+              }));
+            } else {
+              updateTab(documentId, (doc) =>
+                opGenByTabRef.current.get(documentId) === recoveryGen
+                  ? {
+                      ...doc,
+                      editDocumentId: null,
+                      retainedAuthority: null,
+                      conflictRecovery: {
+                        ...acquiringState,
+                        phase: 'acquisitionFailed',
+                        failureKind: 'authorityCleanupFailed',
+                        failureMessage:
+                          'Previous edit authority could not be safely retired; replacement authority acquisition was aborted to protect the local draft.',
+                      },
+                    }
+                  : doc,
+              );
+            }
+            return null;
+          }
+          try {
+            await filesApi.discardTextDocument(
+              authorityToDiscard.session,
+              authorityToDiscard.documentId,
+            );
+            removeFenceIfExactGeneration(
+              authorityFenceKey(authorityToDiscard),
+              authorityToDiscard.authorityGeneration,
+            );
+            updateTab(documentId, (doc) => {
+              const matchesDiscarded =
+                doc.editDocumentId === authorityToDiscard.documentId ||
+                doc.retainedAuthority?.documentId === authorityToDiscard.documentId ||
+                doc.conflictRecovery?.remoteRevision?.authority.documentId ===
+                  authorityToDiscard.documentId;
+              if (!matchesDiscarded && opGenByTabRef.current.get(documentId) !== recoveryGen) {
+                return doc;
+              }
+              return {
+                ...doc,
+                savePlan: null,
+                editDocumentId:
+                  doc.editDocumentId === authorityToDiscard.documentId ? null : doc.editDocumentId,
+                retainedAuthority:
+                  doc.retainedAuthority?.documentId === authorityToDiscard.documentId
+                    ? null
+                    : doc.retainedAuthority,
+                staleRevision: true,
+                conflictRecovery:
+                  doc.conflictRecovery?.remoteRevision?.authority.documentId ===
+                  authorityToDiscard.documentId
+                    ? { ...doc.conflictRecovery, remoteRevision: null }
+                    : doc.conflictRecovery,
+              };
+            });
+          } catch (reason) {
+            const msg = applicationError(reason).message;
+            const fencedAuth: EditorAuthorityHandle = {
+              ...authorityToDiscard,
+              usable: false,
+              ownershipState: 'staleCleanupRequired',
+            };
+            if (fencedAuth.authorityGeneration > 0) {
+              recordAuthorityFence(fencedAuth, false);
+            }
+            if (mountedRef.current) {
+              setProtectedWorkVersion((version) => version + 1);
+            }
+            if (pendingRec.cancelled) {
+              updateTab(documentId, (doc) => ({
+                ...doc,
+                editDocumentId:
+                  doc.editDocumentId === authorityToDiscard.documentId ? null : doc.editDocumentId,
+                retainedAuthority:
+                  doc.retainedAuthority?.documentId === authorityToDiscard.documentId
+                    ? null
+                    : doc.retainedAuthority,
+                staleRevision: true,
+                conflictRecovery:
+                  doc.conflictRecovery?.recoveryId === recoveryId ? null : doc.conflictRecovery,
+                editState: doc.disconnected
+                  ? 'disconnected'
+                  : doc.editState === 'outcomeUnknown'
+                    ? 'outcomeUnknown'
+                    : 'conflictDetected',
+              }));
+            } else {
+              updateTab(documentId, (doc) =>
+                opGenByTabRef.current.get(documentId) === recoveryGen
+                  ? {
+                      ...doc,
+                      editDocumentId: null,
+                      staleRevision: true,
+                      retainedAuthority: fencedAuth,
+                      conflictRecovery: {
+                        ...acquiringState,
+                        phase: 'acquisitionFailed',
+                        failureKind: 'authorityCleanupFailed',
+                        failureMessage: `Could not retire previous edit authority (${msg}); local draft preserved without acquiring duplicate authority.`,
+                      },
+                      editError: `Could not retire previous edit authority (${msg}).`,
+                    }
+                  : doc,
+              );
+            }
+            return null;
+          }
+        }
+
+        const afterDiscardTab = documentsRef.current.find((doc) => doc.id === documentId);
+        const postDiscardFence = findBlockingUnreleasedAuthority(owner, target.path);
+        const postDiscardOtherPending = hasPendingRecoveryForDestination(
+          owner,
+          target.path,
+          recoveryId,
+        );
+        const postDiscardOtherLive = hasOtherLiveAuthorityForDestination(
+          documentId,
+          owner,
+          target.path,
+        );
         if (
-          authorityToDiscard.ownershipState === 'executionAmbiguous' ||
-          !isSessionLive(authorityToDiscard.session)
+          !mountedRef.current ||
+          closeAdmissionFrozenRef.current ||
+          pendingRec.cancelled ||
+          !afterDiscardTab ||
+          afterDiscardTab.disconnected ||
+          opGenByTabRef.current.get(documentId) !== recoveryGen ||
+          !isSessionLive(owner) ||
+          !sameSessionTuple(afterDiscardTab, {
+            hostId: owner.hostId,
+            hostSessionId: owner.hostSessionId,
+            sftpSessionId: owner.id,
+          }) ||
+          hasUnresolvedMutationFence(owner, target.path) ||
+          postDiscardFence !== null ||
+          postDiscardOtherPending ||
+          postDiscardOtherLive
         ) {
-          releasePending();
-          fenceOrDiscardAbandonedAuthority(
-            authorityToDiscard.session,
-            authorityToDiscard.documentId,
-            authorityToDiscard.path,
-            'executionAmbiguous',
-            authorityToDiscard,
-          );
-          updateTab(documentId, (doc) =>
-            opGenByTabRef.current.get(documentId) === recoveryGen && !pendingRec.cancelled
-              ? {
+          if (mountedRef.current && afterDiscardTab) {
+            if (pendingRec.cancelled) {
+              clearCancelledRecovery();
+            } else if (opGenByTabRef.current.get(documentId) === recoveryGen) {
+              if (postDiscardFence !== null || postDiscardOtherPending || postDiscardOtherLive) {
+                const blockedMsg =
+                  'Cannot acquire replacement remote authority while another authority cleanup or operation is still pending.';
+                updateTab(documentId, (doc) => ({
                   ...doc,
-                  editDocumentId: null,
-                  retainedAuthority: null,
                   conflictRecovery: {
                     ...acquiringState,
                     phase: 'acquisitionFailed',
                     failureKind: 'authorityCleanupFailed',
-                    failureMessage:
-                      'Previous edit authority could not be safely retired; replacement authority acquisition was aborted to protect the local draft.',
+                    failureMessage: blockedMsg,
                   },
-                }
-              : doc,
-          );
+                  editError: blockedMsg,
+                }));
+              } else {
+                clearCancelledRecovery();
+              }
+            }
+          }
           return null;
         }
+
+        // Step 2: Acquire fresh remote revision and replacement authority cleanly.
+        let acquiredRemote: RemoteTextDocument | null = null;
+        let authorityCommitted = false;
         try {
-          await filesApi.discardTextDocument(
-            authorityToDiscard.session,
-            authorityToDiscard.documentId,
+          acquiredRemote = await filesApi.openText(owner, target.path);
+          const fresh = acquiredRemote;
+          const freshOwner: SessionOwnerTuple = {
+            hostId: fresh.hostId,
+            hostSessionId: fresh.hostSessionId,
+            id: fresh.sftpSessionId,
+          };
+          const currentAfterAwait = documentsRef.current.find((doc) => doc.id === documentId);
+          const remoteValidation = validateEditableText(fresh.text, fresh.newline, fresh.bom);
+          const liveModelGenAfterAwait = peekRegisteredModelGeneration(documentId);
+          const modelGenConsistent =
+            modelGenSnapshot === null || liveModelGenAfterAwait === modelGenSnapshot;
+          const postOpenFence = findBlockingUnreleasedAuthority(owner, target.path);
+          const postOpenOtherPending = hasPendingRecoveryForDestination(
+            owner,
+            target.path,
+            recoveryId,
           );
-          removeFenceIfExactGeneration(
-            authorityFenceKey(authorityToDiscard),
-            authorityToDiscard.authorityGeneration,
+          const postOpenOtherLive = hasOtherLiveAuthorityForDestination(
+            documentId,
+            owner,
+            target.path,
           );
-          updateTab(documentId, (doc) => {
-            if (opGenByTabRef.current.get(documentId) !== recoveryGen || pendingRec.cancelled) {
+          const identityValid =
+            mountedRef.current &&
+            !closeAdmissionFrozenRef.current &&
+            !pendingRec.cancelled &&
+            currentAfterAwait != null &&
+            !currentAfterAwait.disconnected &&
+            opGenByTabRef.current.get(documentId) === recoveryGen &&
+            isSessionLive(owner) &&
+            modelGenConsistent &&
+            Boolean(fresh.id) &&
+            fresh.hostId === owner.hostId &&
+            fresh.hostSessionId === owner.hostSessionId &&
+            fresh.sftpSessionId === owner.id &&
+            fresh.path === target.path &&
+            sameSessionTuple(currentAfterAwait, {
+              hostId: owner.hostId,
+              hostSessionId: owner.hostSessionId,
+              sftpSessionId: owner.id,
+            }) &&
+            !hasUnresolvedMutationFence(owner, target.path) &&
+            postOpenFence === null &&
+            !postOpenOtherPending &&
+            !postOpenOtherLive &&
+            remoteValidation.canHoldLocally;
+
+          if (!identityValid) {
+            if (fresh.id) {
+              fenceOrDiscardAbandonedAuthority(
+                freshOwner,
+                fresh.id,
+                fresh.path,
+                'staleCleanupRequired',
+              );
+            }
+            if (mountedRef.current && currentAfterAwait) {
+              if (pendingRec.cancelled) {
+                clearCancelledRecovery();
+              } else if (opGenByTabRef.current.get(documentId) === recoveryGen) {
+                const failureKind: ConflictAcquisitionFailureKind = !remoteValidation.canHoldLocally
+                  ? 'payloadTooLarge'
+                  : hasUnresolvedMutationFence(owner, target.path)
+                    ? 'mutationFenceBlocked'
+                    : postOpenFence !== null || postOpenOtherPending || postOpenOtherLive
+                      ? 'authorityCleanupFailed'
+                      : 'authorityChanged';
+                const failureMessage = !remoteValidation.canHoldLocally
+                  ? (remoteValidation.reason ??
+                    'Fresh remote content cannot be loaded safely within local buffer bounds.')
+                  : failureKind === 'mutationFenceBlocked'
+                    ? 'Conflict recovery was blocked because an unresolved mutation fence became active.'
+                    : failureKind === 'authorityCleanupFailed'
+                      ? 'Conflict recovery was blocked because another authority cleanup is still unresolved for this remote file.'
+                      : 'Remote authority or session identity changed during acquisition; rejected stale result.';
+                updateTab(documentId, (doc) => ({
+                  ...doc,
+                  conflictRecovery: {
+                    ...acquiringState,
+                    phase: 'acquisitionFailed',
+                    failureKind,
+                    failureMessage,
+                  },
+                  editError: failureMessage,
+                }));
+              }
+            }
+            return null;
+          }
+
+          const freshAuthority = allocateAuthority(fresh.id, freshOwner, fresh.path);
+          const acquiredAt = new Date().toISOString();
+          const latestLocalDraft = currentAfterAwait.draftText;
+          const latestBufferGen = currentAfterAwait.bufferGeneration;
+          const mergeResult = computeThreeWayMerge({
+            baseText: baselineTextSnapshot,
+            localText: latestLocalDraft,
+            remoteText: fresh.text,
+            baseEncoding: { newline: target.newline, bom: target.bom },
+            localEncoding: { newline: currentAfterAwait.newline, bom: currentAfterAwait.bom },
+            remoteEncoding: { newline: fresh.newline, bom: fresh.bom },
+          });
+
+          const resolvingState: ConflictRecoveryState = {
+            recoveryId,
+            documentId: currentAfterAwait.id,
+            hostId: fresh.hostId,
+            hostSessionId: fresh.hostSessionId,
+            sftpSessionId: fresh.sftpSessionId,
+            path: fresh.path,
+            localBufferGeneration: latestBufferGen,
+            modelGeneration: modelGenSnapshot ?? liveModelGenAfterAwait,
+            originalBaselineText: baselineTextSnapshot,
+            originalAuthorityDocumentId: originalAuthorityDocId,
+            originalNewline: target.newline,
+            originalBom: target.bom,
+            localDraftText: latestLocalDraft,
+            phase: 'resolving',
+            remoteRevision: {
+              authority: freshAuthority,
+              text: fresh.text,
+              originalBytes: fresh.originalBytes,
+              newline: fresh.newline,
+              bom: fresh.bom,
+              maxBytes: fresh.maxBytes,
+              acquiredAt,
+            },
+            mergeResult,
+            resolutionDraft: INITIAL_CONFLICT_RESOLUTION_DRAFT,
+            failureKind: null,
+            failureMessage: null,
+            startedAt,
+          };
+
+          const committed = updateTab(documentId, (doc) => {
+            if (
+              opGenByTabRef.current.get(documentId) !== recoveryGen ||
+              doc.disconnected ||
+              pendingRec.cancelled ||
+              closeAdmissionFrozenRef.current
+            ) {
               return doc;
             }
             return {
               ...doc,
-              savePlan: null,
               editDocumentId: null,
               retainedAuthority: null,
-              conflictRecovery: doc.conflictRecovery
-                ? { ...doc.conflictRecovery, remoteRevision: null }
-                : doc.conflictRecovery,
+              staleRevision: true,
+              conflictRecovery: resolvingState,
+              editError: null,
             };
           });
-        } catch (reason) {
-          releasePending();
-          const msg = applicationError(reason).message;
-          const fencedAuth: EditorAuthorityHandle = {
-            ...authorityToDiscard,
-            usable: false,
-            ownershipState: 'staleCleanupRequired',
-          };
-          if (fencedAuth.authorityGeneration > 0) {
-            recordAuthorityFence(fencedAuth, false);
-          }
-          if (mountedRef.current) {
-            setProtectedWorkVersion((version) => version + 1);
-          }
-          updateTab(documentId, (doc) =>
-            opGenByTabRef.current.get(documentId) === recoveryGen && !pendingRec.cancelled
-              ? {
-                  ...doc,
-                  editDocumentId: null,
-                  staleRevision: true,
-                  retainedAuthority: fencedAuth,
-                  conflictRecovery: {
-                    ...acquiringState,
-                    phase: 'acquisitionFailed',
-                    failureKind: 'authorityCleanupFailed',
-                    failureMessage: `Could not retire previous edit authority (${msg}); local draft preserved without acquiring duplicate authority.`,
-                  },
-                  editError: `Could not retire previous edit authority (${msg}).`,
-                }
-              : doc,
-          );
-          return null;
-        }
-      }
-
-      const afterDiscardTab = documentsRef.current.find((doc) => doc.id === documentId);
-      if (
-        !mountedRef.current ||
-        closeAdmissionFrozenRef.current ||
-        pendingRec.cancelled ||
-        !afterDiscardTab ||
-        afterDiscardTab.disconnected ||
-        opGenByTabRef.current.get(documentId) !== recoveryGen ||
-        !isSessionLive(owner) ||
-        !sameSessionTuple(afterDiscardTab, {
-          hostId: owner.hostId,
-          hostSessionId: owner.hostSessionId,
-          sftpSessionId: owner.id,
-        }) ||
-        hasUnresolvedMutationFence(owner, target.path)
-      ) {
-        releasePending();
-        if (mountedRef.current && afterDiscardTab && opGenByTabRef.current.get(documentId) === recoveryGen) {
-          updateTab(documentId, (doc) => ({
-            ...doc,
-            conflictRecovery: null,
-          }));
-        }
-        return null;
-      }
-
-      // Step 2: Acquire fresh remote revision and replacement authority cleanly.
-      try {
-        const fresh = await filesApi.openText(owner, target.path);
-        releasePending();
-        const freshOwner: SessionOwnerTuple = {
-          hostId: fresh.hostId,
-          hostSessionId: fresh.hostSessionId,
-          id: fresh.sftpSessionId,
-        };
-        const currentAfterAwait = documentsRef.current.find((doc) => doc.id === documentId);
-        const remoteValidation = validateEditableText(fresh.text, fresh.newline, fresh.bom);
-        const liveModelGenAfterAwait = peekRegisteredModelGeneration(documentId);
-        const modelGenConsistent =
-          modelGenSnapshot === null || liveModelGenAfterAwait === modelGenSnapshot;
-        const identityValid =
-          mountedRef.current &&
-          !closeAdmissionFrozenRef.current &&
-          !pendingRec.cancelled &&
-          currentAfterAwait != null &&
-          !currentAfterAwait.disconnected &&
-          opGenByTabRef.current.get(documentId) === recoveryGen &&
-          isSessionLive(owner) &&
-          modelGenConsistent &&
-          Boolean(fresh.id) &&
-          fresh.hostId === owner.hostId &&
-          fresh.hostSessionId === owner.hostSessionId &&
-          fresh.sftpSessionId === owner.id &&
-          fresh.path === target.path &&
-          sameSessionTuple(currentAfterAwait, {
-            hostId: owner.hostId,
-            hostSessionId: owner.hostSessionId,
-            sftpSessionId: owner.id,
-          }) &&
-          !hasUnresolvedMutationFence(owner, target.path) &&
-          remoteValidation.canHoldLocally;
-
-        if (!identityValid) {
-          if (fresh.id) {
+          authorityCommitted = committed;
+          if (!committed) {
             fenceOrDiscardAbandonedAuthority(
               freshOwner,
               fresh.id,
               fresh.path,
               'staleCleanupRequired',
+              freshAuthority,
+            );
+            if (pendingRec.cancelled) {
+              clearCancelledRecovery();
+            }
+            return null;
+          }
+          return resolvingState;
+        } catch (reason) {
+          if (acquiredRemote && acquiredRemote.id && !authorityCommitted) {
+            const acquiredOwner: SessionOwnerTuple = {
+              hostId: acquiredRemote.hostId,
+              hostSessionId: acquiredRemote.hostSessionId,
+              id: acquiredRemote.sftpSessionId,
+            };
+            fenceOrDiscardAbandonedAuthority(
+              acquiredOwner,
+              acquiredRemote.id,
+              acquiredRemote.path,
+              'staleCleanupRequired',
             );
           }
-          if (
-            mountedRef.current &&
-            currentAfterAwait &&
-            !pendingRec.cancelled &&
-            opGenByTabRef.current.get(documentId) === recoveryGen
-          ) {
-            const failureKind: ConflictAcquisitionFailureKind = !remoteValidation.canHoldLocally
-              ? 'payloadTooLarge'
-              : hasUnresolvedMutationFence(owner, target.path)
-                ? 'mutationFenceBlocked'
-                : 'authorityChanged';
-            const failureMessage = !remoteValidation.canHoldLocally
-              ? (remoteValidation.reason ??
-                'Fresh remote content cannot be loaded safely within local buffer bounds.')
-              : failureKind === 'mutationFenceBlocked'
-                ? 'Conflict recovery was blocked because an unresolved mutation fence became active.'
-                : 'Remote authority or session identity changed during acquisition; rejected stale result.';
-            updateTab(documentId, (doc) => ({
-              ...doc,
-              conflictRecovery: {
-                ...acquiringState,
-                phase: 'acquisitionFailed',
-                failureKind,
-                failureMessage,
-              },
-              editError: failureMessage,
-            }));
+          if (pendingRec.cancelled) {
+            clearCancelledRecovery();
+            return null;
           }
-          return null;
-        }
-
-        const freshAuthority = allocateAuthority(fresh.id, freshOwner, fresh.path);
-        const acquiredAt = new Date().toISOString();
-        const latestLocalDraft = currentAfterAwait.draftText;
-        const latestBufferGen = currentAfterAwait.bufferGeneration;
-        const mergeResult = computeThreeWayMerge({
-          baseText: baselineTextSnapshot,
-          localText: latestLocalDraft,
-          remoteText: fresh.text,
-          baseEncoding: { newline: target.newline, bom: target.bom },
-          localEncoding: { newline: currentAfterAwait.newline, bom: currentAfterAwait.bom },
-          remoteEncoding: { newline: fresh.newline, bom: fresh.bom },
-        });
-
-        const resolvingState: ConflictRecoveryState = {
-          recoveryId,
-          documentId: currentAfterAwait.id,
-          hostId: fresh.hostId,
-          hostSessionId: fresh.hostSessionId,
-          sftpSessionId: fresh.sftpSessionId,
-          path: fresh.path,
-          localBufferGeneration: latestBufferGen,
-          modelGeneration: modelGenSnapshot ?? liveModelGenAfterAwait,
-          originalBaselineText: baselineTextSnapshot,
-          originalAuthorityDocumentId: originalAuthorityDocId,
-          originalNewline: target.newline,
-          originalBom: target.bom,
-          localDraftText: latestLocalDraft,
-          phase: 'resolving',
-          remoteRevision: {
-            authority: freshAuthority,
-            text: fresh.text,
-            originalBytes: fresh.originalBytes,
-            newline: fresh.newline,
-            bom: fresh.bom,
-            maxBytes: fresh.maxBytes,
-            acquiredAt,
-          },
-          mergeResult,
-          failureKind: null,
-          failureMessage: null,
-          startedAt,
-        };
-
-        const committed = updateTab(documentId, (doc) => {
-          if (opGenByTabRef.current.get(documentId) !== recoveryGen || doc.disconnected) {
-            return doc;
-          }
-          return {
-            ...doc,
-            editDocumentId: null,
-            retainedAuthority: null,
-            staleRevision: true,
-            conflictRecovery: resolvingState,
-            editError: null,
-          };
-        });
-        if (!committed) {
-          fenceOrDiscardAbandonedAuthority(
-            freshOwner,
-            fresh.id,
-            fresh.path,
-            'staleCleanupRequired',
-            freshAuthority,
+          const classified = classifyConflictAcquisitionError(reason);
+          updateTab(documentId, (doc) =>
+            opGenByTabRef.current.get(documentId) === recoveryGen && !pendingRec.cancelled
+              ? {
+                  ...doc,
+                  conflictRecovery: {
+                    ...acquiringState,
+                    phase: 'acquisitionFailed',
+                    failureKind: classified.kind,
+                    failureMessage: classified.message,
+                  },
+                  editError: classified.message,
+                }
+              : doc,
           );
           return null;
         }
-        return resolvingState;
-      } catch (reason) {
+      } finally {
         releasePending();
-        const classified = classifyConflictAcquisitionError(reason);
-        updateTab(documentId, (doc) =>
-          opGenByTabRef.current.get(documentId) === recoveryGen && !pendingRec.cancelled
-            ? {
-                ...doc,
-                conflictRecovery: {
-                  ...acquiringState,
-                  phase: 'acquisitionFailed',
-                  failureKind: classified.kind,
-                  failureMessage: classified.message,
-                },
-                editError: classified.message,
-              }
-            : doc,
-        );
-        return null;
       }
     },
     [
       allocateAuthority,
       bumpTabGen,
       fenceOrDiscardAbandonedAuthority,
+      findBlockingUnreleasedAuthority,
+      hasOtherLiveAuthorityForDestination,
+      hasPendingRecoveryForDestination,
       hasUnresolvedMutationFence,
       isFenceBudgetExhausted,
       isSessionLive,
@@ -6834,6 +7294,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       startConflictRecovery,
       applyConflictRecovery,
       cancelConflictRecovery,
+      updateConflictRecoveryDraft,
       isCloseAdmissionFrozen,
       openDocument,
       openEditableDocument,
@@ -6895,6 +7356,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       startConflictRecovery,
       applyConflictRecovery,
       cancelConflictRecovery,
+      updateConflictRecoveryDraft,
       isCloseAdmissionFrozen,
       openDocument,
       openEditableDocument,

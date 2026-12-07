@@ -892,6 +892,7 @@ function FilesWorkspaceInner({
           }}
           onApplyConflictRecovery={registry.applyConflictRecovery}
           onCancelConflictRecovery={registry.cancelConflictRecovery}
+          onUpdateConflictRecoveryDraft={registry.updateConflictRecoveryDraft}
           onCancelPending={(requestId) => { void registry.cancelOpen(host.id, requestId); }}
           onDismissError={() => {
             registry.clearHostError(host.id);

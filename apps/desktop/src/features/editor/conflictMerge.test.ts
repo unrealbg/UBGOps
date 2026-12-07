@@ -348,4 +348,137 @@ describe('02B.3C Bounded Three-Way Merge Engine', () => {
     expect(bigComposed.validation?.canHoldLocally).toBe(true);
     expect(bigComposed.validation?.canSave).toBe(false);
   });
+
+  it('10: flags ambiguous sliding deletion vs remote edit over repeated lines (Task 7)', () => {
+    const base = 'a\nx\nx\nx\nb\n';
+    const localDelOneX = 'a\nx\nx\nb\n';
+    const remoteEditFirstX = 'a\nM\nx\nx\nb\n';
+    const remoteEditLastX = 'a\nx\nx\nM\nb\n';
+
+    const fwdFirst = computeThreeWayMerge({
+      baseText: base,
+      localText: localDelOneX,
+      remoteText: remoteEditFirstX,
+      baseEncoding: LF,
+      localEncoding: LF,
+      remoteEncoding: LF,
+    });
+    expect(fwdFirst.conflicts.length).toBeGreaterThan(0);
+
+    const revFirst = computeThreeWayMerge({
+      baseText: base,
+      localText: remoteEditFirstX,
+      remoteText: localDelOneX,
+      baseEncoding: LF,
+      localEncoding: LF,
+      remoteEncoding: LF,
+    });
+    expect(revFirst.conflicts.length).toBeGreaterThan(0);
+
+    const fwdLast = computeThreeWayMerge({
+      baseText: base,
+      localText: localDelOneX,
+      remoteText: remoteEditLastX,
+      baseEncoding: LF,
+      localEncoding: LF,
+      remoteEncoding: LF,
+    });
+    expect(fwdLast.conflicts.length).toBeGreaterThan(0);
+
+    const revLast = computeThreeWayMerge({
+      baseText: base,
+      localText: remoteEditLastX,
+      remoteText: localDelOneX,
+      baseEncoding: LF,
+      localEncoding: LF,
+      remoteEncoding: LF,
+    });
+    expect(revLast.conflicts.length).toBeGreaterThan(0);
+  });
+
+  it('11: flags ambiguous insertion inside repeated-line run vs deletion', () => {
+    const base = 'x\nx\nx\n';
+    const localInsert = 'x\nINS\nx\nx\n';
+    const remoteDelete = 'x\nx\n';
+
+    const fwd = computeThreeWayMerge({
+      baseText: base,
+      localText: localInsert,
+      remoteText: remoteDelete,
+      baseEncoding: LF,
+      localEncoding: LF,
+      remoteEncoding: LF,
+    });
+    expect(fwd.conflicts.length).toBeGreaterThan(0);
+
+    const rev = computeThreeWayMerge({
+      baseText: base,
+      localText: remoteDelete,
+      remoteText: localInsert,
+      baseEncoding: LF,
+      localEncoding: LF,
+      remoteEncoding: LF,
+    });
+    expect(rev.conflicts.length).toBeGreaterThan(0);
+  });
+
+  it('12: handles uniform-token insertion vs edit and identical concurrent repeated insertion', () => {
+    const base = 'a\nx\nx\nb\n';
+    const localInsertX = 'a\nx\nx\nx\nb\n';
+    const remoteEditX = 'a\nM\nx\nb\n';
+
+    const vsEdit = computeThreeWayMerge({
+      baseText: base,
+      localText: localInsertX,
+      remoteText: remoteEditX,
+      baseEncoding: LF,
+      localEncoding: LF,
+      remoteEncoding: LF,
+    });
+    expect(vsEdit.conflicts.length).toBeGreaterThan(0);
+
+    const vsIdentical = computeThreeWayMerge({
+      baseText: base,
+      localText: localInsertX,
+      remoteText: localInsertX,
+      baseEncoding: LF,
+      localEncoding: LF,
+      remoteEncoding: LF,
+    });
+    expect(vsIdentical.conflicts).toHaveLength(0);
+    expect(vsIdentical.identicalConcurrentCount).toBeGreaterThanOrEqual(1);
+    expect(composeConflictResolution(vsIdentical, {}, localInsertX).resolvedText).toBe(localInsertX);
+  });
+
+  it('13: preserves clean auto-compose for repeated-line blocks separated by unique anchor', () => {
+    const base = 'a\nx\nx\nunique\nx\nx\nb\n';
+    const localTopDel = 'a\nx\nunique\nx\nx\nb\n';
+    const remoteBottomEdit = 'a\nx\nx\nunique\nM\nx\nb\n';
+
+    const fwd = computeThreeWayMerge({
+      baseText: base,
+      localText: localTopDel,
+      remoteText: remoteBottomEdit,
+      baseEncoding: LF,
+      localEncoding: LF,
+      remoteEncoding: LF,
+    });
+    expect(fwd.conflicts).toHaveLength(0);
+    expect(composeConflictResolution(fwd, {}, remoteBottomEdit).resolvedText).toBe(
+      'a\nx\nunique\nM\nx\nb\n',
+    );
+
+    const rev = computeThreeWayMerge({
+      baseText: base,
+      localText: remoteBottomEdit,
+      remoteText: localTopDel,
+      baseEncoding: LF,
+      localEncoding: LF,
+      remoteEncoding: LF,
+    });
+    expect(rev.conflicts).toHaveLength(0);
+    expect(composeConflictResolution(rev, {}, localTopDel).resolvedText).toBe(
+      'a\nx\nunique\nM\nx\nb\n',
+    );
+  });
 });
