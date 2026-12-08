@@ -437,6 +437,8 @@ export function applyHistoryRestoreToRetainedModel(
   const hasTaintedRecovery = pendingRec !== null || !currentLiveValid;
 
   if (currentLiveLf === nextLfText && !hasTaintedRecovery) {
+    targetMeta.newline = newline;
+    targetMeta.bom = bom;
     return {
       ok: true,
       staleGeneration: false,

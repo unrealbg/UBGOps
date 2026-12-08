@@ -886,6 +886,13 @@ function FilesWorkspaceInner({
             return registry.reloadDocument(documentId, sftp, options);
           }}
           onDiscardChanges={(documentId) => registry.discardChanges(documentId)}
+          onStartConflictRecovery={(documentId, options) => {
+            if (!sftp || !canMutate) return Promise.resolve(null);
+            return registry.startConflictRecovery(documentId, sftp, options);
+          }}
+          onApplyConflictRecovery={registry.applyConflictRecovery}
+          onCancelConflictRecovery={registry.cancelConflictRecovery}
+          onUpdateConflictRecoveryDraft={registry.updateConflictRecoveryDraft}
           onCancelPending={(requestId) => { void registry.cancelOpen(host.id, requestId); }}
           onDismissError={() => {
             registry.clearHostError(host.id);

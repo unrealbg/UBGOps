@@ -18,7 +18,9 @@ export type VersionCaptureReason =
   | 'preRestoreCheckpoint'
   | 'preDiscardCheckpoint'
   | 'preReloadCheckpoint'
-  | 'outcomeUnknown';
+  | 'outcomeUnknown'
+  | 'conflictRemoteAcquired'
+  | 'preConflictApplyCheckpoint';
 
 export interface SessionHistoryVersion {
   readonly versionId: string;
@@ -101,6 +103,10 @@ export function defaultVersionLabel(reason: VersionCaptureReason): string {
       return 'Pre-reload local draft';
     case 'outcomeUnknown':
       return 'Uncertain save snapshot';
+    case 'conflictRemoteAcquired':
+      return 'Conflict remote baseline';
+    case 'preConflictApplyCheckpoint':
+      return 'Pre-conflict local draft';
   }
 }
 

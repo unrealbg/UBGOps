@@ -10,16 +10,23 @@ import {
 } from './diffMetrics';
 import type { MonacoDiffHandle } from './MonacoDiffSurface';
 import type { MonacoViewerHandle } from './MonacoViewerSurface';
+import { ConflictRecoveryView } from './ConflictRecoveryView';
 import { SUPPORTED_LANGUAGES } from './languageDetection';
 import {
   MAX_HISTORY_VERSIONS_PER_DOCUMENT,
   MAX_READONLY_DOCUMENTS,
+  type ApplyConflictRecoveryInput,
+  type ApplyConflictRecoveryResult,
+  type ConflictRecoveryDraftPatch,
+  type ConflictRecoveryState,
+  type ConflictResolutionDraft,
   type PendingReadOnlyOpen,
   type ReadOnlyDocumentTab,
   type RestoreHistoryResult,
   type RestoreHistoryVersionOptions,
   type SessionHistoryBudgetStats,
   type SessionHistoryVersion,
+  type StartConflictRecoveryOptions,
   peekRegisteredModelGeneration,
   useOptionalReadOnlyEditor,
 } from './ReadOnlyEditorRegistry';
@@ -305,6 +312,10 @@ export function ReadOnlyEditorPanel({
   historyVersions,
   historyBudget,
   onRestoreHistoryVersion,
+  onStartConflictRecovery,
+  onApplyConflictRecovery,
+  onCancelConflictRecovery,
+  onUpdateConflictRecoveryDraft,
 }: {
   hostDisplayName: string;
   tabs: readonly ReadOnlyDocumentTab[];
@@ -354,6 +365,22 @@ export function ReadOnlyEditorPanel({
     versionId: string,
     options?: RestoreHistoryVersionOptions,
   ) => RestoreHistoryResult;
+  onStartConflictRecovery?: (
+    documentId: string,
+    options?: StartConflictRecoveryOptions,
+  ) => Promise<ConflictRecoveryState | null>;
+  onApplyConflictRecovery?: (
+    documentId: string,
+    input: ApplyConflictRecoveryInput,
+  ) => ApplyConflictRecoveryResult;
+  onCancelConflictRecovery?: (documentId: string) => Promise<boolean> | boolean;
+  onUpdateConflictRecoveryDraft?: (
+    documentId: string,
+    recoveryId: string,
+    patchOrUpdater:
+      | ConflictRecoveryDraftPatch
+      | ((current: ConflictResolutionDraft) => ConflictRecoveryDraftPatch),
+  ) => boolean;
 }) {
   const registry = useOptionalReadOnlyEditor();
   const closeFrozen = registry?.closeAdmissionFrozen ?? false;
@@ -365,7 +392,11 @@ export function ReadOnlyEditorPanel({
     lineNumber: 1,
     column: 1,
   });
-  const [viewMode, setViewMode] = useState<'editor' | 'diff' | 'history'>('editor');
+  const [viewMode, setViewMode] = useState<'editor' | 'diff' | 'history' | 'recovery'>('editor');
+  const [conflictNotice, setConflictNotice] = useState<{
+    docId: string;
+    message: string;
+  } | null>(null);
   const [historyInspectorMode, setHistoryInspectorMode] = useState<'preview' | 'compare'>('preview');
   const [selectedHistorySelection, setSelectedHistorySelection] = useState<{
     docId: string;
@@ -423,11 +454,14 @@ export function ReadOnlyEditorPanel({
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const presentationMode: EditorPresentationMode = focused ? 'focus' : 'docked';
 
+  const effectiveViewMode: 'editor' | 'diff' | 'history' | 'recovery' =
+    viewMode === 'recovery' && !activeTab?.conflictRecovery ? 'editor' : viewMode;
+
   const getActiveSurfaceHandle = useCallback((): MonacoViewerHandle | null => {
-    if (viewMode === 'diff') return diffViewerRef.current;
-    if (viewMode === 'history') return null;
+    if (effectiveViewMode === 'diff') return diffViewerRef.current;
+    if (effectiveViewMode === 'history' || effectiveViewMode === 'recovery') return null;
     return viewerRef.current;
-  }, [viewMode]);
+  }, [effectiveViewMode]);
 
   const measureTabOverflow = useCallback(() => {
     const el = tabListRef.current;
@@ -623,7 +657,9 @@ export function ReadOnlyEditorPanel({
       tab.activeSaveOpId !== null ||
       tab.refreshPending ||
       tab.reloadPending ||
-      tab.editState === 'reloading'
+      tab.editState === 'reloading' ||
+      tab.conflictRecovery?.phase === 'acquiringRemote' ||
+      tab.conflictRecovery?.phase === 'cancelling'
     ) {
       onCloseTab(tab.id);
       return;
@@ -650,7 +686,9 @@ export function ReadOnlyEditorPanel({
         tab.activeSaveOpId !== null ||
         tab.refreshPending ||
         tab.reloadPending ||
-        tab.editState === 'reloading',
+        tab.editState === 'reloading' ||
+        tab.conflictRecovery?.phase === 'acquiringRemote' ||
+        tab.conflictRecovery?.phase === 'cancelling',
     );
     if (blockedActive) {
       onCloseAllHostTabs();
@@ -682,6 +720,8 @@ export function ReadOnlyEditorPanel({
         activeTab.editState === 'cancellingSave' ||
         activeTab.editState === 'reloading' ||
         activeTab.reloadPending ||
+        activeTab.conflictRecovery?.phase === 'acquiringRemote' ||
+        activeTab.conflictRecovery?.phase === 'cancelling' ||
         activeTab.editState === 'outcomeUnknown'),
   );
   const saveInProgress = Boolean(
@@ -849,6 +889,65 @@ export function ReadOnlyEditorPanel({
     setViewMode('editor');
   }, [activeTab, restoreHandler, selectedHistoryVersion]);
 
+  const applyRecoveryHandler = onApplyConflictRecovery ?? registry?.applyConflictRecovery ?? null;
+  const cancelRecoveryHandler =
+    onCancelConflictRecovery ?? registry?.cancelConflictRecovery ?? null;
+  const updateRecoveryDraftHandler =
+    onUpdateConflictRecoveryDraft ?? registry?.updateConflictRecoveryDraft ?? null;
+
+  const canStartConflictRecovery = Boolean(
+    activeTab &&
+      onStartConflictRecovery &&
+      activeTab.editable &&
+      hostConnected &&
+      !activeTab.disconnected &&
+      !closeFrozen &&
+      !activeBusy &&
+      activeTab.editState === 'conflictDetected' &&
+      activeTab.lastSaveOutcome !== 'outcomeUnknown',
+  );
+
+  const handleStartConflictRecovery = useCallback(() => {
+    if (!activeTab || !onStartConflictRecovery) return;
+    const expectedModelGeneration = peekRegisteredModelGeneration(activeTab.id);
+    setViewMode('recovery');
+    setConflictNotice(null);
+    void onStartConflictRecovery(activeTab.id, {
+      expectedModelGeneration: expectedModelGeneration ?? undefined,
+    });
+  }, [activeTab, onStartConflictRecovery]);
+
+  const handleApplyConflictRecovery = useCallback(
+    (input: ApplyConflictRecoveryInput) => {
+      if (!activeTab || !applyRecoveryHandler) return;
+      const result = applyRecoveryHandler(activeTab.id, input);
+      if (!result.ok) {
+        setGuardNotice(result.reason ?? 'Conflict recovery could not be applied.');
+        return;
+      }
+      setGuardNotice(result.saveLimitWarning ?? null);
+      setConflictNotice({
+        docId: activeTab.id,
+        message: result.saveLimitWarning
+          ? 'Applied conflict recovery into local editor buffer only (remote save remains blocked above 1 MiB).'
+          : 'Applied conflict recovery into local editor buffer against fresh remote baseline. Remote file remains unchanged until Save and Approve.',
+      });
+      setViewMode('editor');
+    },
+    [activeTab, applyRecoveryHandler],
+  );
+
+  const handleCancelConflictRecovery = useCallback(() => {
+    if (!activeTab || !cancelRecoveryHandler) return;
+    const isPendingCancel =
+      activeTab.conflictRecovery?.phase === 'acquiringRemote' ||
+      activeTab.conflictRecovery?.phase === 'cancelling';
+    void cancelRecoveryHandler(activeTab.id);
+    if (!isPendingCancel) {
+      setViewMode('editor');
+    }
+  }, [activeTab, cancelRecoveryHandler]);
+
   return (
     <section
       className={`readonly-editor-panel readonly-editor-panel--${presentationMode}`}
@@ -892,19 +991,19 @@ export function ReadOnlyEditorPanel({
           {activeTab && (
             <div className="view-mode-switch" role="group" aria-label="Document view mode">
               <Button
-                aria-pressed={viewMode === 'editor'}
+                aria-pressed={effectiveViewMode === 'editor'}
                 onClick={() => setViewMode('editor')}
               >
                 Editor
               </Button>
               <Button
-                aria-pressed={viewMode === 'diff'}
+                aria-pressed={effectiveViewMode === 'diff'}
                 onClick={() => setViewMode('diff')}
               >
                 Diff
               </Button>
               <Button
-                aria-pressed={viewMode === 'history'}
+                aria-pressed={effectiveViewMode === 'history'}
                 data-testid="view-mode-history-button"
                 onClick={() => setViewMode('history')}
               >
@@ -912,6 +1011,15 @@ export function ReadOnlyEditorPanel({
                   ? `History (${activeHistoryVersions.length})`
                   : 'History'}
               </Button>
+              {activeTab.conflictRecovery && (
+                <Button
+                  aria-pressed={effectiveViewMode === 'recovery'}
+                  data-testid="view-mode-recovery-button"
+                  onClick={() => setViewMode('recovery')}
+                >
+                  Conflict Recovery
+                </Button>
+              )}
             </div>
           )}
           {activeTab && !activeTab.editable && onPromoteToEditable && (
@@ -929,6 +1037,17 @@ export function ReadOnlyEditorPanel({
               Edit file
             </Button>
           )}
+          {activeTab && activeTab.editState === 'conflictDetected' && onStartConflictRecovery && (
+            <Button
+              variant="primary"
+              disabled={!canStartConflictRecovery}
+              data-testid="resolve-conflict-button"
+              title="Open three-way conflict recovery against fresh remote revision"
+              onClick={handleStartConflictRecovery}
+            >
+              Resolve conflict…
+            </Button>
+          )}
           {showEditableActions && onPrepareSave && (
             <Button
               variant="primary"
@@ -944,7 +1063,12 @@ export function ReadOnlyEditorPanel({
           {activeTab?.editable && (
             <>
               <Button
-                disabled={!canEditBufferNow || !activeTab.canUndo || viewMode === 'history'}
+                disabled={
+                  !canEditBufferNow ||
+                  !activeTab.canUndo ||
+                  effectiveViewMode === 'history' ||
+                  effectiveViewMode === 'recovery'
+                }
                 title="Undo (Ctrl+Z)"
                 onClick={() => {
                   const handle = getActiveSurfaceHandle();
@@ -955,7 +1079,12 @@ export function ReadOnlyEditorPanel({
                 Undo
               </Button>
               <Button
-                disabled={!canEditBufferNow || !activeTab.canRedo || viewMode === 'history'}
+                disabled={
+                  !canEditBufferNow ||
+                  !activeTab.canRedo ||
+                  effectiveViewMode === 'history' ||
+                  effectiveViewMode === 'recovery'
+                }
                 title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
                 onClick={() => {
                   const handle = getActiveSurfaceHandle();
@@ -969,7 +1098,7 @@ export function ReadOnlyEditorPanel({
           )}
           <Button
             onClick={() => getActiveSurfaceHandle()?.openFind()}
-            disabled={!activeTab || viewMode === 'history'}
+            disabled={!activeTab || effectiveViewMode === 'history' || effectiveViewMode === 'recovery'}
             title="Search within document (Ctrl+F)"
           >
             Find
@@ -977,7 +1106,7 @@ export function ReadOnlyEditorPanel({
           {activeTab?.editable && (
             <Button
               onClick={() => getActiveSurfaceHandle()?.openReplace()}
-              disabled={!canEditBufferNow || viewMode === 'history'}
+              disabled={!canEditBufferNow || effectiveViewMode === 'history' || effectiveViewMode === 'recovery'}
               title="Find and Replace (Ctrl+H)"
             >
               Replace
@@ -1099,6 +1228,15 @@ export function ReadOnlyEditorPanel({
           <span data-testid="history-restore-notice">{historyNotice.message}</span>
           <div className="notice-action">
             <Button onClick={() => setHistoryNotice(null)}>Dismiss</Button>
+          </div>
+        </Notice>
+      )}
+
+      {conflictNotice && activeTab && conflictNotice.docId === activeTab.id && (
+        <Notice tone="neutral">
+          <span data-testid="conflict-apply-notice">{conflictNotice.message}</span>
+          <div className="notice-action">
+            <Button onClick={() => setConflictNotice(null)}>Dismiss</Button>
           </div>
         </Notice>
       )}
@@ -1378,15 +1516,26 @@ export function ReadOnlyEditorPanel({
               {activeTab.editError}
               {(activeTab.editState === 'conflictDetected' ||
                 activeTab.editState === 'outcomeUnknown') &&
-                onReloadDocument &&
                 hostConnected &&
                 !activeTab.disconnected && (
                   <div className="notice-action">
-                    <Button
-                      onClick={() => setConfirmDialog({ type: 'reload', tab: activeTab })}
-                    >
-                      Reload remote file…
-                    </Button>
+                    {activeTab.editState === 'conflictDetected' && onStartConflictRecovery && (
+                      <Button
+                        variant="primary"
+                        disabled={!canStartConflictRecovery}
+                        data-testid="notice-resolve-conflict-button"
+                        onClick={handleStartConflictRecovery}
+                      >
+                        Resolve conflict…
+                      </Button>
+                    )}
+                    {onReloadDocument && (
+                      <Button
+                        onClick={() => setConfirmDialog({ type: 'reload', tab: activeTab })}
+                      >
+                        Reload remote file…
+                      </Button>
+                    )}
                   </div>
                 )}
             </Notice>
@@ -1418,7 +1567,7 @@ export function ReadOnlyEditorPanel({
             </Notice>
           )}
 
-          {viewMode === 'diff' && (
+          {effectiveViewMode === 'diff' && (
             <DiffModeToolbar
               scope="live"
               layoutMode={diffLayout}
@@ -1438,7 +1587,21 @@ export function ReadOnlyEditorPanel({
           )}
 
           <div className="readonly-viewer-frame">
-            {viewMode === 'history' ? (
+            {effectiveViewMode === 'recovery' && activeTab.conflictRecovery ? (
+              <ConflictRecoveryView
+                tab={activeTab}
+                recovery={activeTab.conflictRecovery}
+                hostConnected={hostConnected}
+                closeFrozen={closeFrozen}
+                busy={activeBusy}
+                fontSize={fontSize}
+                wordWrap={wordWrap}
+                onApplyRecovery={handleApplyConflictRecovery}
+                onCancelRecovery={handleCancelConflictRecovery}
+                onReacquireRemote={handleStartConflictRecovery}
+                onUpdateDraft={updateRecoveryDraftHandler ?? undefined}
+              />
+            ) : effectiveViewMode === 'history' ? (
               <div className="session-history-shell" data-testid="session-history-shell">
                 <aside className="session-history-sidebar" aria-label="Session version history">
                   <div className="session-history-sidebar-header">
@@ -1644,7 +1807,7 @@ export function ReadOnlyEditorPanel({
                   )}
                 </div>
               </div>
-            ) : viewMode === 'diff' ? (
+            ) : effectiveViewMode === 'diff' ? (
               <Suspense fallback={<Spinner label="Loading Monaco diff viewer…" />}>
                 <LazyMonacoDiffSurface
                   mode="live"
