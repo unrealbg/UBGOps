@@ -58,6 +58,7 @@ export function TerminalWorkspace({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [searchRequest, setSearchRequest] = useState<SearchRequest | null>(null);
+  const [focusRequestNonce, setFocusRequestNonce] = useState(0);
   const mutationRevisions = useRef(new Map<string, number>());
 
   const updateSession = useCallback((next: TerminalSession, source: SessionUpdateSource) => {
@@ -107,7 +108,7 @@ export function TerminalWorkspace({
   );
   const connected = hostSession.data?.state === 'connected';
 
-  const openTerminal = useCallback(async () => {
+  const openTerminal = useCallback(async (focusOnOpen = true) => {
     if (!connected || opening) return;
     setOpening(true);
     setError(null);
@@ -120,6 +121,9 @@ export function TerminalWorkspace({
       });
       setSessions((current) => [...current, terminal]);
       setActiveId(terminal.id);
+      if (focusOnOpen) {
+        setFocusRequestNonce((value) => value + 1);
+      }
     } catch (reason) {
       setError(applicationError(reason).message);
     } finally {
@@ -424,10 +428,11 @@ export function TerminalWorkspace({
               active={session.id === activeId}
               visible={visible}
               search={session.id === activeId ? searchRequest : null}
+              focusRequestNonce={session.id === activeId ? focusRequestNonce : 0}
               onSession={acceptPolledSession}
               onError={reportError}
               onOpenSearch={() => setSearchOpen(true)}
-              onNew={() => void openTerminal()}
+              onNew={() => void openTerminal(false)}
               onClose={() => void closeTerminal(session)}
             />
           ))}

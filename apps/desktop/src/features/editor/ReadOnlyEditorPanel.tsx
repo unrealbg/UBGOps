@@ -281,8 +281,10 @@ export function ReadOnlyEditorPanel({
   activeTab,
   pendingOpens,
   error,
+  visible = true,
   hostConnected = true,
   canPromoteToEditable = true,
+  browseFilesLabel = 'Browse files',
   onSelectTab,
   onCloseTab,
   onCloseAllHostTabs,
@@ -292,6 +294,7 @@ export function ReadOnlyEditorPanel({
   onCancelPending,
   onDismissError,
   onBrowseFiles,
+  onConfirmDialogChange,
   onChangeLanguage,
   onPromoteToEditable,
   onBufferChange,
@@ -302,6 +305,8 @@ export function ReadOnlyEditorPanel({
   onDiscardChanges,
   focused = false,
   onToggleFocus,
+  maximized = false,
+  onToggleMaximize,
   availableFiles,
   currentDirectoryPath = null,
   canOpenFiles = true,
@@ -323,8 +328,10 @@ export function ReadOnlyEditorPanel({
   activeTab: ReadOnlyDocumentTab | null;
   pendingOpens: readonly PendingReadOnlyOpen[];
   error: string | null;
+  visible?: boolean;
   hostConnected?: boolean;
   canPromoteToEditable?: boolean;
+  browseFilesLabel?: string;
   onSelectTab: (documentId: string) => void;
   onCloseTab: (documentId: string) => void;
   onCloseAllHostTabs: () => void;
@@ -334,6 +341,7 @@ export function ReadOnlyEditorPanel({
   onCancelPending: (requestId: string) => void;
   onDismissError: () => void;
   onBrowseFiles: () => void;
+  onConfirmDialogChange?: (open: boolean) => void;
   onChangeLanguage?: (documentId: string, languageId: string) => void;
   onPromoteToEditable?: (documentId: string) => void;
   onBufferChange?: (
@@ -351,6 +359,8 @@ export function ReadOnlyEditorPanel({
   onDiscardChanges?: (documentId: string) => Promise<boolean> | unknown;
   focused?: boolean;
   onToggleFocus?: () => void;
+  maximized?: boolean;
+  onToggleMaximize?: () => void;
   availableFiles?: readonly QuickOpenRemoteFile[];
   currentDirectoryPath?: string | null;
   canOpenFiles?: boolean;
@@ -453,6 +463,18 @@ export function ReadOnlyEditorPanel({
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const presentationMode: EditorPresentationMode = focused ? 'focus' : 'docked';
+
+  const confirmDialogOpen = confirmDialog !== null;
+  useEffect(() => {
+    onConfirmDialogChange?.(confirmDialogOpen);
+  }, [confirmDialogOpen, onConfirmDialogChange]);
+
+  useEffect(
+    () => () => {
+      onConfirmDialogChange?.(false);
+    },
+    [onConfirmDialogChange],
+  );
 
   const effectiveViewMode: 'editor' | 'diff' | 'history' | 'recovery' =
     viewMode === 'recovery' && !activeTab?.conflictRecovery ? 'editor' : viewMode;
@@ -1171,6 +1193,17 @@ export function ReadOnlyEditorPanel({
               A+
             </Button>
           </div>
+          {onToggleMaximize && (
+            <Button
+              variant="ghost"
+              aria-pressed={maximized}
+              title={maximized ? 'Restore workspace split' : 'Maximize editor panel'}
+              onClick={onToggleMaximize}
+            >
+              <Icon name={maximized ? 'minimize' : 'maximize'} size={14} />
+              {maximized ? 'Restore split' : 'Maximize'}
+            </Button>
+          )}
           {onToggleFocus && (
             <Button
               variant="ghost"
@@ -1187,7 +1220,7 @@ export function ReadOnlyEditorPanel({
               Transfers ({activeTransferCount})
             </Button>
           )}
-          <Button onClick={onBrowseFiles}>Browse files</Button>
+          <Button onClick={onBrowseFiles}>{browseFilesLabel}</Button>
           {tabs.length > 1 && (
             <Button variant="ghost" onClick={requestCloseAllTabs}>
               Close all
@@ -1444,6 +1477,20 @@ export function ReadOnlyEditorPanel({
               })
             )}
           </div>
+        </div>
+      )}
+
+      {!activeTab && pendingOpens.length === 0 && !error && (
+        <div className="readonly-editor-empty" data-testid="readonly-editor-empty">
+          <span className="large-icon">
+            <Icon name="files" size={26} />
+          </span>
+          <h2>No open documents</h2>
+          <p>
+            Select a file in the Files panel and choose <strong>Edit in Monaco</strong> or{' '}
+            <strong>View</strong> to open it here.
+          </p>
+          <Button onClick={onBrowseFiles}>{browseFilesLabel}</Button>
         </div>
       )}
 
@@ -1768,6 +1815,7 @@ export function ReadOnlyEditorPanel({
                               languageId={activeTab.languageId}
                               fontSize={fontSize}
                               wordWrap={wordWrap}
+                              visible={visible}
                               ariaLabel={`Read-only historical diff for ${basenameDisplay(activeTab.displayName)}`}
                               diffRef={historyDiffRef}
                               editable={false}
@@ -1817,6 +1865,7 @@ export function ReadOnlyEditorPanel({
                   languageId={activeTab.languageId}
                   fontSize={fontSize}
                   wordWrap={wordWrap}
+                  visible={visible}
                   ariaLabel={`${activeTab.editable ? 'Editable diff view for' : 'Read-only diff view of'} ${basenameDisplay(activeTab.displayName)}`}
                   diffRef={diffViewerRef}
                   editable={canEditBufferNow}
@@ -1853,6 +1902,7 @@ export function ReadOnlyEditorPanel({
                   languageId={activeTab.languageId}
                   fontSize={fontSize}
                   wordWrap={wordWrap}
+                  visible={visible}
                   ariaLabel={`${activeTab.editable ? 'Editable Monaco buffer for' : 'Read-only view of'} ${basenameDisplay(activeTab.displayName)}`}
                   viewerRef={viewerRef}
                   editable={canEditBufferNow}

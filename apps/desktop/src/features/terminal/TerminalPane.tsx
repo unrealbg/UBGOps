@@ -27,6 +27,7 @@ export function TerminalPane({
   active,
   visible,
   search,
+  focusRequestNonce = 0,
   onSession,
   onError,
   onOpenSearch,
@@ -37,6 +38,7 @@ export function TerminalPane({
   active: boolean;
   visible: boolean;
   search: SearchRequest | null;
+  focusRequestNonce?: number;
   onSession: (session: TerminalSession) => void;
   onError: (message: string | null) => void;
   onOpenSearch: () => void;
@@ -56,6 +58,7 @@ export function TerminalPane({
   const lastSize = useRef<TerminalSize | null>(null);
   const resizeTimer = useRef<number | null>(null);
   const contextActionTaken = useRef(false);
+  const prevFocusRequestNonceRef = useRef(focusRequestNonce);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; canCopy: boolean } | null>(null);
 
   useEffect(() => {
@@ -272,15 +275,23 @@ export function TerminalPane({
   }, [onError, onSession, session.id]);
 
   useEffect(() => {
+    if (focusRequestNonce === prevFocusRequestNonceRef.current) return;
+    prevFocusRequestNonceRef.current = focusRequestNonce;
+    if (active && visible) {
+      terminalRef.current?.focus();
+    }
+  }, [active, focusRequestNonce, visible]);
+
+  useEffect(() => {
     if (!visible || !active) return;
     const element = containerRef.current;
     const terminal = terminalRef.current;
     const fit = fitRef.current;
     if (!element || !terminal || !fit) return;
     const resize = () => {
-      if (element.clientWidth < 20 || element.clientHeight < 20) return;
+      if (!element.isConnected || element.clientWidth < 20 || element.clientHeight < 20) return;
       fit.fit();
-      terminal.focus();
+      if (terminal.cols <= 0 || terminal.rows <= 0) return;
       if (sessionRef.current.state !== 'open') return;
       const size: TerminalSize = {
         columns: terminal.cols,
@@ -357,7 +368,16 @@ export function TerminalPane({
   const ended = ['closed', 'failed', 'disconnected'].includes(session.state);
   return (
     <div className="terminal-pane" hidden={!active} aria-label={`${session.label} terminal`}>
-      <div ref={containerRef} className="terminal-canvas" data-terminal-id={session.id} />
+      <div
+        ref={containerRef}
+        className="terminal-canvas"
+        data-terminal-id={session.id}
+        onPointerDown={(event) => {
+          if (event.button === 0) {
+            terminalRef.current?.focus();
+          }
+        }}
+      />
       {ended && (
         <div className="terminal-ended" role="status">
           <strong>{session.state === 'failed' ? 'Terminal failed' : 'Connection lost'}</strong>

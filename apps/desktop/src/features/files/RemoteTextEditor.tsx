@@ -13,7 +13,7 @@ function documentOwner(document: RemoteTextDocument) {
   return { hostId: document.hostId, hostSessionId: document.hostSessionId, id: document.sftpSessionId };
 }
 
-export function RemoteTextEditor({ initial, host, session, connected, visible, transfers, onClose, onDirtyChange, onDocumentChange }:
+export function RemoteTextEditor({ initial, host, session, connected, visible, transfers, onClose, onDirtyChange, onDocumentChange, onModalGuardChange }:
   {
     initial: RemoteTextDocument;
     host: Host;
@@ -24,6 +24,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     onClose: () => void;
     onDirtyChange?: (dirty: boolean) => void;
     onDocumentChange?: (document: RemoteTextDocument) => void;
+    onModalGuardChange?: (active: boolean) => void;
   }) {
   const editorRegistry = useOptionalReadOnlyEditor();
   const closeFrozen = editorRegistry?.closeAdmissionFrozen ?? false;
@@ -83,6 +84,18 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
       editorRegistry.setExternalEditDirty(document.id, dirty);
     }
   }, [dirty, document.id, editorRegistry, onDirtyChange]);
+  const modalGuardActive = Boolean(
+    approval || confirm || executing || planning || canceling || reloading,
+  );
+  useEffect(() => {
+    onModalGuardChange?.(modalGuardActive);
+  }, [modalGuardActive, onModalGuardChange]);
+  useEffect(
+    () => () => {
+      onModalGuardChange?.(false);
+    },
+    [onModalGuardChange],
+  );
   const authorityLive = connected && owns(session, document);
   const destinationFenced = Boolean(
     editorRegistry && session && owns(session, document) && editorRegistry.hasUnresolvedMutationFence(documentOwner(document), document.path),

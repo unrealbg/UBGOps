@@ -8,8 +8,8 @@ import { useHostSession } from '../../api/queries';
 import { Icon } from '../../components/Icon';
 import { buildRemoteBreadcrumbs, parentRemotePath } from './remotePath';
 import { RemoteTextEditor } from './RemoteTextEditor';
-import { ReadOnlyEditorPanel } from '../editor/ReadOnlyEditorPanel';
-import { isValidObservationRevision } from '../editor/editorLifecycle';
+import { ReadOnlyEditorPanel, type QuickOpenRemoteFile } from '../editor/ReadOnlyEditorPanel';
+import { sameSftpSession, useHostSftpSession, type HostSftpCoordinatorState } from '../workspace/useHostSftpSession';
 import {
   ReadOnlyEditorProvider,
   useOptionalReadOnlyEditor,
@@ -18,10 +18,6 @@ import {
 
 type EntryDialog = { type: 'mkdir'; value: string } | { type: 'rename'; entry: RemoteEntry; value: string } | null;
 type Approval = { session: SftpSessionInfo; generation: number; plans: FileOperationPlan[] };
-
-function sameSession(left: SftpSessionInfo, right: SftpSessionInfo) {
-  return left.hostId === right.hostId && left.hostSessionId === right.hostSessionId && left.id === right.id;
-}
 
 function ownsPlan(session: SftpSessionInfo, plan: FileOperationPlan) {
   return session.hostId === plan.hostId && session.hostSessionId === plan.hostSessionId && session.id === plan.sftpSessionId;
@@ -39,6 +35,12 @@ export function FilesWorkspace(props: {
   onToggleEditorFocus?: () => void;
   onExitEditorFocus?: () => void;
   onShowFull?: () => void;
+  sftpCoordinator?: HostSftpCoordinatorState;
+  editorHoisted?: boolean;
+  onRevealEditor?: () => void;
+  onDirectorySnapshotChange?: (snapshot: { currentPath: string | null; files: QuickOpenRemoteFile[] }) => void;
+  onTransfersCountChange?: (count: number) => void;
+  onLegacyModalGuardChange?: (active: boolean) => void;
 }) {
   const outerRegistry = useOptionalReadOnlyEditor();
   if (outerRegistry) {
@@ -63,6 +65,12 @@ function FilesWorkspaceInner({
   onToggleEditorFocus,
   onExitEditorFocus,
   onShowFull,
+  sftpCoordinator: externalCoordinator,
+  editorHoisted = false,
+  onRevealEditor,
+  onDirectorySnapshotChange,
+  onTransfersCountChange,
+  onLegacyModalGuardChange,
 }: {
   host: Host;
   visible: boolean;
@@ -75,11 +83,34 @@ function FilesWorkspaceInner({
   onToggleEditorFocus?: () => void;
   onExitEditorFocus?: () => void;
   onShowFull?: () => void;
+  sftpCoordinator?: HostSftpCoordinatorState;
+  editorHoisted?: boolean;
+  onRevealEditor?: () => void;
+  onDirectorySnapshotChange?: (snapshot: { currentPath: string | null; files: QuickOpenRemoteFile[] }) => void;
+  onTransfersCountChange?: (count: number) => void;
+  onLegacyModalGuardChange?: (active: boolean) => void;
 }) {
   const registry = useReadOnlyEditor();
-  const connection = useHostSession(host.id);
-  const [sftp, setSftp] = useState<SftpSessionInfo | null>(null);
-  const [listing, setListing] = useState<{ path: string; entries: RemoteEntry[]; partial: boolean; entryCap: number } | null>(null);
+  const connection = useHostSession(host.id, 1_000);
+  const internalCoordinator = useHostSftpSession({
+    hostId: host.id,
+    connection: connection.data,
+    connectionIsError: connection.isError,
+    shouldEnsureOpen: !externalCoordinator && visible,
+    enabled: !externalCoordinator,
+    syncRegistry: !externalCoordinator,
+  });
+  const coordinator = externalCoordinator ?? internalCoordinator;
+  const sftp = coordinator.sftp;
+  const [listing, setListing] = useState<{
+    hostId: string;
+    hostSessionId: string;
+    sftpSessionId: string;
+    path: string;
+    entries: RemoteEntry[];
+    partial: boolean;
+    entryCap: number;
+  } | null>(null);
   const [address, setAddress] = useState('');
   const [history, setHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
@@ -104,7 +135,6 @@ function FilesWorkspaceInner({
   const [descending, setDescending] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [stale, setStale] = useState(false);
   const [breadcrumbMenuOpen, setBreadcrumbMenuOpen] = useState(false);
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('skip');
   const [approval, setApproval] = useState<Approval | null>(null);
@@ -121,30 +151,45 @@ function FilesWorkspaceInner({
   const approvalGeneration = useRef(0);
   const activeSession = useRef<SftpSessionInfo | null>(null);
   const approvalRef = useRef<Approval | null>(null);
-  const openingSession = useRef<{ owner: string; promise: Promise<SftpSessionInfo> } | null>(null);
+  const loadedSessionRef = useRef<SftpSessionInfo | null>(null);
+  const listingPathRef = useRef<string | null>(null);
 
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
 
-  const hostSessionId = connection.data?.hostSessionId ?? null;
-  const connected = connection.data?.state === 'connected' && hostSessionId !== null;
+  const hostSessionId = coordinator.hostSessionId;
+  const connected = coordinator.connected;
   const connectionOwner = `${host.id}:${connected ? hostSessionId : ''}`;
   const previousOwner = useRef(connectionOwner);
   const compact = presentation === 'compact';
-  const ownsConnection = !!sftp && sftp.hostId === host.id && sftp.hostSessionId === hostSessionId;
+  const ownsConnection = coordinator.ownsConnection;
+  const listingMatchesCurrentSftp =
+    !listing ||
+    (!!sftp &&
+      listing.hostId === sftp.hostId &&
+      listing.hostSessionId === sftp.hostSessionId &&
+      listing.sftpSessionId === sftp.id);
+  const stale = coordinator.sftpStale || !listingMatchesCurrentSftp;
   const canMutate = connected && ownsConnection && !stale && !loading;
-  const liveApproval = connected && ownsConnection && approval && sftp && sameSession(approval.session, sftp) ? approval : null;
+  const liveApproval = connected && ownsConnection && approval && sftp && sameSftpSession(approval.session, sftp) ? approval : null;
+
+  useLayoutEffect(() => {
+    activeSession.current = sftp;
+  }, [sftp]);
+
+  useLayoutEffect(() => {
+    listingPathRef.current = listing?.path ?? null;
+  }, [listing]);
 
   useLayoutEffect(() => {
     if (previousOwner.current === connectionOwner) return;
     previousOwner.current = connectionOwner;
     requestGeneration.current += 1;
     approvalGeneration.current += 1;
-    activeSession.current = null;
-    openingSession.current = null;
     approvalRef.current = null;
+    loadedSessionRef.current = null;
   }, [connectionOwner]);
 
   function clearApproval() {
@@ -152,7 +197,7 @@ function FilesWorkspaceInner({
     setApproval(null);
   }
   function isCurrent(session: SftpSessionInfo, generation: number) {
-    return mounted.current && generation === approvalGeneration.current && !!activeSession.current && sameSession(session, activeSession.current);
+    return mounted.current && generation === approvalGeneration.current && !!activeSession.current && sameSftpSession(session, activeSession.current);
   }
   function discardStale(session: SftpSessionInfo, plans: FileOperationPlan[]) {
     void Promise.allSettled(plans.filter((plan) => ownsPlan(session, plan)).map((plan) => filesApi.discardPlan(session, plan.id)));
@@ -168,14 +213,14 @@ function FilesWorkspaceInner({
     setApproval(next);
   }
 
-  async function loadDirectory(
+  const loadDirectory = useCallback(async (
     session: SftpSessionInfo,
     target: string,
     mode:
       | { type: 'push' }
       | { type: 'replace' }
       | { type: 'history'; targetIndex?: number } = { type: 'push' },
-  ) {
+  ) => {
     const generation = ++requestGeneration.current;
     setLoading(true);
     setError(null);
@@ -184,17 +229,24 @@ function FilesWorkspaceInner({
       if (!mounted.current || generation !== requestGeneration.current) return;
       if (
         !activeSession.current ||
-        !sameSession(activeSession.current, session) ||
+        !sameSftpSession(activeSession.current, session) ||
         result.hostId !== session.hostId ||
         result.hostSessionId !== session.hostSessionId ||
         result.sftpSessionId !== session.id
       ) {
         return;
       }
-      setListing({ path: result.path, entries: result.entries, partial: result.partial, entryCap: result.entryCap });
+      setListing({
+        hostId: result.hostId,
+        hostSessionId: result.hostSessionId,
+        sftpSessionId: result.sftpSessionId,
+        path: result.path,
+        entries: result.entries,
+        partial: result.partial,
+        entryCap: result.entryCap,
+      });
       setAddress(result.path);
       setSelected(new Set());
-      setStale(false);
       setBreadcrumbMenuOpen(false);
       if (mode.type === 'push') {
         const nextHistory = [...historyRef.current.slice(0, historyIndexRef.current + 1), result.path];
@@ -223,124 +275,48 @@ function FilesWorkspaceInner({
     } finally {
       if (mounted.current && generation === requestGeneration.current) setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
-    if (!connected) {
+    if (!sftp) {
+      loadedSessionRef.current = null;
       requestGeneration.current += 1;
       approvalGeneration.current += 1;
-      activeSession.current = null;
       approvalRef.current = null;
       let active = true;
       void Promise.resolve().then(() => {
-        if (!active) return;
-        setSftp(null);
+        if (!active || !mounted.current) return;
         setApproval(null);
-        if (listing) setStale(true);
       });
-      return () => { active = false; };
+      return () => {
+        active = false;
+      };
     }
+
     if (!visible) return;
-    if (activeSession.current?.hostId === host.id && activeSession.current.hostSessionId === hostSessionId) return;
-    let active = true;
-    if (!openingSession.current || openingSession.current.owner !== connectionOwner) {
-      openingSession.current = { owner: connectionOwner, promise: Promise.resolve().then(() => filesApi.open(host.id)) };
-    }
-    const opening = openingSession.current;
-    void opening.promise.then((session) => {
-      if (!active) return;
-      if (session.hostId !== host.id || session.hostSessionId !== hostSessionId) throw new Error('The SFTP session does not match the current connection.');
-      if (!activeSession.current || !sameSession(activeSession.current, session)) {
-        approvalGeneration.current += 1;
-        approvalRef.current = null;
-        setApproval(null);
-        requestGeneration.current += 1;
-        if (listing) setStale(true);
-      }
-      activeSession.current = session;
-      setSftp(session);
-      registry.syncHostConnection({
-        hostId: session.hostId,
-        connected: true,
-        hostSessionId: session.hostSessionId,
-        sftpSessionId: session.id,
-        sftpChannelState: 'active',
-        observationRevision: session.observationRevision,
-        authoritative: true,
-      });
-      void loadDirectory(
-        session,
-        listing?.path ?? session.rootPath,
-        listing ? { type: 'history' } : { type: 'replace' },
-      );
-    }).catch((reason) => {
-      // Retire this failed attempt even after hide, without evicting a newer owner or Promise.
-      if (openingSession.current?.owner === connectionOwner && openingSession.current.promise === opening.promise) {
-        openingSession.current = null;
-      }
-      if (active) setError(applicationError(reason).message);
-    });
-    return () => { active = false; };
-    // Reopen after a visible disconnect/reconnect transition; keep location by host.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [host.id, hostSessionId, connected, connectionOwner, visible]);
 
-  const backendData = connection.data;
-  useEffect(() => {
-    if (
-      !backendData ||
-      connection.isError ||
-      backendData.hostId !== host.id ||
-      !isValidObservationRevision(backendData.observationRevision)
-    ) {
-      return;
-    }
-    const channelRetiredByBackend =
-      sftp !== null &&
-      backendData.observationRevision > sftp.observationRevision &&
-      (!connected ||
-        backendData.hostSessionId !== sftp.hostSessionId ||
-        backendData.sftpChannel.state === 'absent' ||
-        backendData.sftpChannel.state === 'retired' ||
-        (backendData.sftpChannel.state === 'active' &&
-          backendData.sftpChannel.sftpSessionId !== sftp.id));
-    if (channelRetiredByBackend) {
-      requestGeneration.current += 1;
-      approvalGeneration.current += 1;
-      activeSession.current = null;
-      approvalRef.current = null;
-      registry.syncHostConnection({
-        hostId: host.id,
-        connected,
-        hostSessionId,
-        sftpSessionId: backendData.sftpChannel.sftpSessionId,
-        sftpChannelState: backendData.sftpChannel.state,
-        observationRevision: backendData.observationRevision,
-        authoritative: true,
-      });
-      let active = true;
-      void Promise.resolve().then(() => {
-        if (!active) return;
-        setSftp(null);
-        setApproval(null);
-        if (listing) setStale(true);
-      });
-      return () => { active = false; };
-    }
-    const sessionActiveNewer =
-      ownsConnection && sftp !== null && sftp.observationRevision >= backendData.observationRevision;
-    registry.syncHostConnection({
-      hostId: host.id,
-      connected: sessionActiveNewer ? true : connected,
-      hostSessionId: sessionActiveNewer ? sftp.hostSessionId : hostSessionId,
-      sftpSessionId: sessionActiveNewer ? sftp.id : backendData.sftpChannel.sftpSessionId,
-      sftpChannelState: sessionActiveNewer ? 'active' : backendData.sftpChannel.state,
-      observationRevision: sessionActiveNewer
-        ? sftp.observationRevision
-        : backendData.observationRevision,
-      authoritative: true,
+    const alreadyLoadedForSession =
+      loadedSessionRef.current !== null && sameSftpSession(loadedSessionRef.current, sftp);
+    if (alreadyLoadedForSession) return;
+
+    loadedSessionRef.current = sftp;
+    approvalGeneration.current += 1;
+    approvalRef.current = null;
+    const targetPath = listingPathRef.current;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active || !mounted.current) return;
+      setApproval(null);
+      void loadDirectory(
+        sftp,
+        targetPath ?? sftp.rootPath,
+        targetPath ? { type: 'history' } : { type: 'replace' },
+      );
     });
-  }, [registry, host.id, backendData, connection.isError, connected, hostSessionId, ownsConnection, sftp, listing]);
+    return () => {
+      active = false;
+    };
+  }, [loadDirectory, sftp, visible]);
 
   useEffect(() => {
     if (!visible || !connected) return;
@@ -431,7 +407,7 @@ function FilesWorkspaceInner({
     clearApproval(); setError(null);
     try {
       const session = owner();
-      if (!isCurrent(pending.session, pending.generation) || !sameSession(session, pending.session)) {
+      if (!isCurrent(pending.session, pending.generation) || !sameSftpSession(session, pending.session)) {
         discardStale(pending.session, pending.plans);
         return;
       }
@@ -527,13 +503,21 @@ function FilesWorkspaceInner({
   async function viewReadOnly(entry: RemoteEntry) {
     if (entry.kind !== 'file' || editor || !sftp || !connected || !ownsConnection || stale) return;
     setError(null);
-    updateViewerOpen(true);
+    if (editorHoisted) {
+      onRevealEditor?.();
+    } else {
+      updateViewerOpen(true);
+    }
     await registry.openDocument(sftp, entry.path);
   }
   async function openInMonaco(entry: RemoteEntry) {
     if (entry.kind !== 'file' || editor || !sftp || !connected || !ownsConnection || stale) return;
     setError(null);
-    updateViewerOpen(true);
+    if (editorHoisted) {
+      onRevealEditor?.();
+    } else {
+      updateViewerOpen(true);
+    }
     await registry.openEditableDocument(sftp, entry.path);
   }
   async function retry(job: TransferJob) {
@@ -615,9 +599,25 @@ function FilesWorkspaceInner({
     [listing],
   );
   const showReadOnlyViewer =
-    !compact && !editor && viewerOpen && (hostTabs.length > 0 || hostPending.length > 0 || hostViewerError !== null);
+    !editorHoisted &&
+    !compact &&
+    !editor &&
+    viewerOpen &&
+    (hostTabs.length > 0 || hostPending.length > 0 || hostViewerError !== null);
   const viewerFocusedNow = showReadOnlyViewer && hostTabs.length > 0 && editorFocused;
   const showTransfersQueue = transfers.length > 0 && (!viewerFocusedNow || focusTransfersExpanded);
+  const displayedError = error ?? coordinator.sftpError;
+
+  useEffect(() => {
+    onDirectorySnapshotChange?.({
+      currentPath,
+      files: availableViewerFiles,
+    });
+  }, [availableViewerFiles, currentPath, onDirectorySnapshotChange]);
+
+  useEffect(() => {
+    onTransfersCountChange?.(transfers.length);
+  }, [onTransfersCountChange, transfers.length]);
 
   const maxVisibleCrumbs = compact ? 4 : 6;
   const shouldCollapseCrumbs = breadcrumbs.length > maxVisibleCrumbs;
@@ -642,11 +642,11 @@ function FilesWorkspaceInner({
           </span>
         )}
         <div className="files-session">{sftp ? `SFTP v${sftp.protocolVersion}` : connected ? 'Opening SFTP…' : 'Disconnected'}</div>
-        {compact && <Button onClick={onShowFull}>Open full Files view</Button>}
+        {compact && onShowFull && <Button onClick={onShowFull}>{editorHoisted ? 'Maximize Files' : 'Open full Files view'}</Button>}
       </header>
       {!connected && <Notice>Connect this host to browse files. {listing && 'The visible listing is stale and mutations are disabled.'}<div className="notice-action"><Button onClick={onShowOverview}>Open overview</Button></div></Notice>}
       {(stale || (!!listing && !ownsConnection)) && connected && <Notice>This listing belongs to an old connection and is read-only until refresh completes.</Notice>}
-      {error && <Notice>{error}</Notice>}
+      {displayedError && <Notice>{displayedError}</Notice>}
       {!showReadOnlyViewer && (
         <>
       <div className="files-toolbar" aria-label="File navigation">
@@ -790,7 +790,7 @@ function FilesWorkspaceInner({
           })}
         </nav>
       )}
-      <div className="files-actions" hidden={compact}>
+      <div className="files-actions" hidden={compact && !editorHoisted}>
         <Button disabled={!canMutate} onClick={() => void upload()}>Upload files…</Button>
         <Button disabled={!canMutate || !selectedEntries.some((entry) => entry.kind === 'file')} onClick={() => void download()}>Download selected…</Button>
         <Button disabled={!canMutate || !!editor || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) void viewReadOnly(entry); }}>View (Read-only)</Button>
@@ -805,7 +805,7 @@ function FilesWorkspaceInner({
         <label><input type="checkbox" checked={showHidden} onChange={(event) => setShowHidden(event.target.checked)} /> Show hidden</label>
         <label>Filter loaded entries <input value={filter} onChange={(event) => setFilter(event.target.value)} /></label>
         <span>{listing ? `${listing.entries.length}${listing.partial ? '+' : ''} loaded` : 'No listing'}</span>
-        {!compact && !editor && !showReadOnlyViewer && (hostTabs.length > 0 || hostPending.length > 0) && (
+        {!editorHoisted && !compact && !editor && !showReadOnlyViewer && (hostTabs.length > 0 || hostPending.length > 0) && (
           <Button onClick={() => updateViewerOpen(true)}>
             Open viewer ({hostTabs.length})
           </Button>
@@ -815,7 +815,7 @@ function FilesWorkspaceInner({
       )}
       </div>
       )}
-      {editor ? <RemoteTextEditor initial={editor} host={host} session={sftp} connected={connected} visible={visible} transfers={transfers} onDirtyChange={handleExternalDirtyChange} onDocumentChange={(nextDocument) => setEditor(nextDocument)} onClose={() => { setEditor(null); onTextEditorOpenChange?.(false); }} /> : showReadOnlyViewer ? (
+      {editor && !editorHoisted ? <RemoteTextEditor initial={editor} host={host} session={sftp} connected={connected} visible={visible} transfers={transfers} onDirtyChange={handleExternalDirtyChange} onDocumentChange={(nextDocument) => setEditor(nextDocument)} onClose={() => { setEditor(null); onTextEditorOpenChange?.(false); }} onModalGuardChange={onLegacyModalGuardChange} /> : showReadOnlyViewer ? (
         <ReadOnlyEditorPanel
           hostDisplayName={host.displayName}
           tabs={hostTabs}
@@ -957,7 +957,7 @@ function FilesWorkspaceInner({
               <td><button className="file-name" onClick={() => toggle(entry.path, !selected.has(entry.path))} onKeyDown={(event) => { if (event.key === 'Enter' && entry.kind === 'directory' && sftp) void loadDirectory(sftp, entry.path); }}>{entry.kind === 'directory' ? '📁' : entry.kind === 'symlink' ? '↗' : '▧'} {entry.displayName}</button></td>
               <td>{entry.kind}</td><td>{entry.sizeBytes ?? 'Unknown'}</td><td>{entry.modifiedAt ? new Date(entry.modifiedAt).toLocaleString() : 'Unknown'}</td><td>{entry.permissions ?? 'Unknown'}</td>
               <td className="files-row-actions">
-                {!compact && entry.kind === 'file' && (
+                {(editorHoisted || !compact) && entry.kind === 'file' && (
                   <>
                     <button
                       type="button"
@@ -982,7 +982,33 @@ function FilesWorkspaceInner({
         )}
         {listing?.partial && <Notice>Partial listing: the safety cap of {listing.entryCap} entries was reached. Sorting and filtering apply only to loaded entries.</Notice>}
       </div>}
-      <section className="transfer-queue" aria-label="Transfer queue" hidden={compact || !showTransfersQueue}><h2>Transfers</h2>{transfers.length === 0 ? <p>No transfers in this session.</p> : transfers.map((job) => <div className="transfer-row" key={job.id}><div><strong>{job.direction === 'upload' ? '↑' : '↓'} {job.sourceDisplay}</strong><span> → {job.destinationDisplay}</span></div><div><span className={`transfer-state transfer-state--${job.state}`}>{job.state}</span> <span>{formatProgress(job)}</span>{['queued','preparing','transferring'].includes(job.state) && <button onClick={() => { if (sftp) void filesApi.cancel(sftp, job.id); }}>Cancel</button>}{job.retryable && <button onClick={() => void retry(job)}>Prepare retry</button>}</div>{job.error && <span className="transfer-error">{job.error.message}</span>}</div>)}</section>
+      <section className="transfer-queue" aria-label="Transfer queue" hidden={(compact && !editorHoisted) || !showTransfersQueue}><h2>Transfers</h2>{transfers.length === 0 ? <p>No transfers in this session.</p> : transfers.map((job) => <div className="transfer-row" key={job.id}><div><strong>{job.direction === 'upload' ? '↑' : '↓'} {job.sourceDisplay}</strong><span> → {job.destinationDisplay}</span></div><div><span className={`transfer-state transfer-state--${job.state}`}>{job.state}</span> <span>{formatProgress(job)}</span>{['queued','preparing','transferring'].includes(job.state) && <button onClick={() => { if (sftp) void filesApi.cancel(sftp, job.id); }}>Cancel</button>}{job.retryable && <button onClick={() => void retry(job)}>Prepare retry</button>}</div>{job.error && <span className="transfer-error">{job.error.message}</span>}</div>)}</section>
+      {editor && editorHoisted && visible && (
+        <div
+          className="legacy-editor-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Legacy text editor for ${editor.path}`}
+        >
+          <div className="legacy-editor-modal">
+            <RemoteTextEditor
+              initial={editor}
+              host={host}
+              session={sftp}
+              connected={connected}
+              visible={visible}
+              transfers={transfers}
+              onDirtyChange={handleExternalDirtyChange}
+              onDocumentChange={(nextDocument) => setEditor(nextDocument)}
+              onClose={() => {
+                setEditor(null);
+                onTextEditorOpenChange?.(false);
+              }}
+              onModalGuardChange={onLegacyModalGuardChange}
+            />
+          </div>
+        </div>
+      )}
       {visible && dialog && <Modal title={dialog.type === 'mkdir' ? 'Create remote directory' : 'Rename remote entry'} onClose={() => setDialog(null)}><label className="field"><span>Name</span><input autoFocus value={dialog.value} onChange={(event) => setDialog({ ...dialog, value: event.target.value })} /></label><p className="dialog-description">The operation will be prepared as an immutable plan. Rename never overwrites an existing destination.</p><div className="modal-actions"><Button onClick={() => setDialog(null)}>Cancel</Button><Button disabled={!dialog.value} onClick={() => void prepareEntryDialog()}>Review plan</Button></div></Modal>}
       {visible && liveApproval && <Modal title="Approve file operation" onClose={() => { void discardPlans(); }}><p className="dialog-description">Host: <strong>{host.displayName}</strong>. This one-time approval expires at {new Date(liveApproval.plans[0]!.expiresAt).toLocaleTimeString()}.</p>{liveApproval.plans.map((plan) => <div className="file-plan" key={plan.id}><strong>{plan.kind} · {plan.risk}{plan.conflictPolicy ? ` · Conflict: ${plan.conflictPolicy}` : ''}</strong>{plan.items.map((item, index) => <div key={index}><code>{item.sourceDisplay}</code> → <code>{item.destinationDisplay}</code>{item.sizeBytes && ` · ${item.sizeBytes} bytes`}</div>)}</div>)}{liveApproval.plans.some((plan) => plan.kind === 'delete') && <Notice>Delete is permanent. Directories must be empty; symbolic links are removed without following their target.</Notice>}<div className="modal-actions"><Button onClick={() => { void discardPlans(); }}>Cancel</Button><Button variant={liveApproval.plans.some((plan) => plan.kind === 'delete') ? 'danger' : 'primary'} onClick={() => void executePlans()}>Approve and execute</Button></div></Modal>}
       {visible && properties && <Modal title="Remote properties" onClose={() => setProperties(null)}><dl className="properties"><dt>Name</dt><dd>{properties.displayName}</dd><dt>Type</dt><dd>{properties.kind}</dd><dt>Size</dt><dd>{properties.sizeBytes ?? 'Unknown'}</dd><dt>Modified</dt><dd>{properties.modifiedAt ?? 'Unknown'}</dd><dt>Permissions</dt><dd>{properties.permissions ?? 'Unknown'}</dd><dt>UID / GID</dt><dd>{properties.uid ?? 'Unknown'} / {properties.gid ?? 'Unknown'}</dd></dl><div className="modal-actions"><Button onClick={() => setProperties(null)}>Close</Button></div></Modal>}
