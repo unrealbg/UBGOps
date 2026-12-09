@@ -30,7 +30,9 @@ type Approval = {
   session: SftpSessionInfo;
   generation: number;
   plans: FileOperationPlan[];
+  operation?: 'delete' | 'rename';
   protectedTargets?: readonly FileMutationTarget[];
+  planTargets?: ReadonlyArray<{ plan: FileOperationPlan; target: FileMutationTarget }>;
   openDocumentWarnings?: readonly string[];
 };
 
@@ -178,16 +180,35 @@ function FilesWorkspaceInner({
   const approvalRef = useRef<Approval | null>(null);
   const loadedSessionRef = useRef<SftpSessionInfo | null>(null);
   const listingPathRef = useRef<string | null>(null);
+  const registryRef = useRef(registry);
+  const confirmedSaveRevisionRef = useRef(registry.confirmedSaveRevision);
+  const transfersRef = useRef<TransferJob[]>(transfers);
   const breadcrumbNavRef = useRef<HTMLElement | null>(null);
   const breadcrumbOverflowRef = useRef<HTMLDivElement | null>(null);
   const breadcrumbTriggerRef = useRef<HTMLButtonElement | null>(null);
   const breadcrumbMenuRef = useRef<HTMLDivElement | null>(null);
   const breadcrumbMenuFocusTargetRef = useRef<'first' | 'last'>('first');
-  const lastProcessedSaveSeqRef = useRef(0);
   const inFlightRefreshRef = useRef<{ sessionKey: string; path: string } | null>(null);
-  const queuedRefreshRef = useRef<{ session: SftpSessionInfo; sessionKey: string; path: string } | null>(null);
-  const pendingInvalidatedDirsRef = useRef<{ sessionKey: string; paths: Set<string> } | null>(null);
+  const queuedRefreshRef = useRef<{
+    session: SftpSessionInfo;
+    sessionKey: string;
+    path: string;
+    acknowledgeSeq: number;
+  } | null>(null);
+  const lastConfirmedRefreshSeqByDirRef = useRef<{
+    sessionKey: string;
+    byDir: Map<string, number>;
+  } | null>(null);
   const copyStatusTimerRef = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    registryRef.current = registry;
+    confirmedSaveRevisionRef.current = registry.confirmedSaveRevision;
+  }, [registry]);
+
+  useLayoutEffect(() => {
+    transfersRef.current = transfers;
+  }, [transfers]);
 
   useEffect(() => {
     mounted.current = true;
@@ -295,7 +316,7 @@ function FilesWorkspaceInner({
     loadedSessionRef.current = null;
     inFlightRefreshRef.current = null;
     queuedRefreshRef.current = null;
-    pendingInvalidatedDirsRef.current = null;
+    lastConfirmedRefreshSeqByDirRef.current = null;
   }, [connectionOwner]);
 
   function clearApproval() {
@@ -313,7 +334,9 @@ function FilesWorkspaceInner({
     generation: number,
     plans: FileOperationPlan[],
     meta?: {
+      operation?: 'delete' | 'rename';
       protectedTargets?: readonly FileMutationTarget[];
+      planTargets?: ReadonlyArray<{ plan: FileOperationPlan; target: FileMutationTarget }>;
       openDocumentWarnings?: readonly string[];
     },
   ) {
@@ -326,7 +349,9 @@ function FilesWorkspaceInner({
       session,
       generation,
       plans,
+      ...(meta?.operation ? { operation: meta.operation } : {}),
       ...(meta?.protectedTargets ? { protectedTargets: meta.protectedTargets } : {}),
+      ...(meta?.planTargets ? { planTargets: meta.planTargets } : {}),
       ...(meta?.openDocumentWarnings?.length ? { openDocumentWarnings: meta.openDocumentWarnings } : {}),
     };
     approvalRef.current = next;
@@ -334,17 +359,21 @@ function FilesWorkspaceInner({
     setApproval(next);
   }
 
-  const recordPendingInvalidation = useCallback((sessionKey: string, dirPath: string) => {
-    const existing = pendingInvalidatedDirsRef.current;
-    if (!existing || existing.sessionKey !== sessionKey) {
-      pendingInvalidatedDirsRef.current = { sessionKey, paths: new Set([dirPath]) };
-      return;
+  const recordDirRefreshWatermark = useCallback((sessionKey: string, dirPath: string, seq: number) => {
+    if (seq <= 0) return;
+    let bucket = lastConfirmedRefreshSeqByDirRef.current;
+    if (!bucket || bucket.sessionKey !== sessionKey) {
+      bucket = { sessionKey, byDir: new Map() };
+      lastConfirmedRefreshSeqByDirRef.current = bucket;
     }
-    if (!existing.paths.has(dirPath) && existing.paths.size >= 32) {
-      const oldest = existing.paths.values().next().value;
-      if (oldest !== undefined) existing.paths.delete(oldest);
+    const prev = bucket.byDir.get(dirPath) ?? 0;
+    if (prev < seq) {
+      if (!bucket.byDir.has(dirPath) && bucket.byDir.size >= 64) {
+        const oldest = bucket.byDir.keys().next().value;
+        if (oldest !== undefined) bucket.byDir.delete(oldest);
+      }
+      bucket.byDir.set(dirPath, seq);
     }
-    existing.paths.add(dirPath);
   }, []);
 
   const loadDirectory = useCallback(async (
@@ -353,16 +382,18 @@ function FilesWorkspaceInner({
     mode:
       | { type: 'push' }
       | { type: 'replace' }
-      | { type: 'history'; targetIndex?: number }
-      | { type: 'refresh-preserve' } = { type: 'push' },
+      | { type: 'history'; targetIndex?: number; preserveError?: boolean }
+      | { type: 'refresh-preserve'; acknowledgeSeq?: number } = { type: 'push' },
   ) => {
     const isPreserveRefresh = mode.type === 'refresh-preserve';
+    const preserveExistingError = isPreserveRefresh || (mode.type === 'history' && mode.preserveError === true);
     if (!isPreserveRefresh) {
       queuedRefreshRef.current = null;
     }
+    const preFetchRevision = confirmedSaveRevisionRef.current;
     const generation = ++requestGeneration.current;
     setLoading(true);
-    if (!isPreserveRefresh) {
+    if (!preserveExistingError) {
       setError(null);
       setBlockedByMonacoEditor(false);
     }
@@ -379,9 +410,11 @@ function FilesWorkspaceInner({
         return;
       }
       const sessionKey = `${session.hostId}:${session.hostSessionId}:${session.id}`;
-      if (pendingInvalidatedDirsRef.current?.sessionKey === sessionKey) {
-        pendingInvalidatedDirsRef.current.paths.delete(result.path);
-      }
+      const ackSeq = isPreserveRefresh
+        ? Math.max(mode.acknowledgeSeq ?? 0, preFetchRevision)
+        : preFetchRevision;
+      recordDirRefreshWatermark(sessionKey, result.path, ackSeq);
+      registryRef.current.acknowledgeDirectoryRefresh(session, result.path, ackSeq);
       setRefreshError(null);
       setListing({
         hostId: result.hostId,
@@ -430,7 +463,7 @@ function FilesWorkspaceInner({
     } catch (reason) {
       if (mounted.current && generation === requestGeneration.current) {
         const message = applicationError(reason).message;
-        if (isPreserveRefresh) {
+        if (preserveExistingError) {
           setRefreshError({ path: target, message });
         } else {
           setBlockedByMonacoEditor(false);
@@ -440,10 +473,10 @@ function FilesWorkspaceInner({
     } finally {
       if (mounted.current && generation === requestGeneration.current) setLoading(false);
     }
-  }, []);
+  }, [recordDirRefreshWatermark]);
 
   const triggerCoalescedRefresh = useCallback(
-    (initialSession: SftpSessionInfo, initialPath: string) => {
+    (initialSession: SftpSessionInfo, initialPath: string, initialAckSeq = 0) => {
       const initialKey = `${initialSession.hostId}:${initialSession.hostSessionId}:${initialSession.id}`;
       const activeRefresh = inFlightRefreshRef.current;
       if (
@@ -451,21 +484,27 @@ function FilesWorkspaceInner({
         activeRefresh.sessionKey === initialKey &&
         activeRefresh.path === initialPath
       ) {
+        const prevSeq = queuedRefreshRef.current?.acknowledgeSeq ?? 0;
         queuedRefreshRef.current = {
           session: initialSession,
           sessionKey: initialKey,
           path: initialPath,
+          acknowledgeSeq: Math.max(prevSeq, initialAckSeq),
         };
         return;
       }
       void (async () => {
         let nextSession: SftpSessionInfo | null = initialSession;
         let nextPath = initialPath;
+        let nextAckSeq = initialAckSeq;
         while (nextSession) {
           const sessionKey = `${nextSession.hostId}:${nextSession.hostSessionId}:${nextSession.id}`;
           inFlightRefreshRef.current = { sessionKey, path: nextPath };
           try {
-            await loadDirectory(nextSession, nextPath, { type: 'refresh-preserve' });
+            await loadDirectory(nextSession, nextPath, {
+              type: 'refresh-preserve',
+              acknowledgeSeq: nextAckSeq,
+            });
           } finally {
             if (
               inFlightRefreshRef.current?.sessionKey === sessionKey &&
@@ -489,14 +528,14 @@ function FilesWorkspaceInner({
           if (visibleNow.current && listingPathRef.current === queued.path) {
             nextSession = queued.session;
             nextPath = queued.path;
+            nextAckSeq = queued.acknowledgeSeq;
           } else {
-            recordPendingInvalidation(queued.sessionKey, queued.path);
             nextSession = null;
           }
         }
       })();
     },
-    [loadDirectory, recordPendingInvalidation],
+    [loadDirectory],
   );
 
   useEffect(() => {
@@ -504,7 +543,7 @@ function FilesWorkspaceInner({
       loadedSessionRef.current = null;
       inFlightRefreshRef.current = null;
       queuedRefreshRef.current = null;
-      pendingInvalidatedDirsRef.current = null;
+      lastConfirmedRefreshSeqByDirRef.current = null;
       requestGeneration.current += 1;
       approvalGeneration.current += 1;
       approvalRef.current = null;
@@ -545,78 +584,58 @@ function FilesWorkspaceInner({
   }, [loadDirectory, sftp, visible]);
 
   useEffect(() => {
-    const signal = registry.confirmedSaveSignal;
-    if (!signal || signal.seq === lastProcessedSaveSeqRef.current) return;
-    if (signal.hostId !== host.id) return;
-    lastProcessedSaveSeqRef.current = signal.seq;
-
-    if (!sftp || !connected || !ownsConnection) return;
-    if (
-      sftp.hostId !== signal.hostId ||
-      sftp.hostSessionId !== signal.hostSessionId ||
-      sftp.id !== signal.sftpSessionId
-    ) {
+    if (!visible || !sftp || !connected || !ownsConnection || !listing || !listingMatchesCurrentSftp) {
       return;
     }
-    const parentDir = signal.parentPath ?? parentRemotePath(signal.path);
-    if (!parentDir) return;
+    const invalidation = registryRef.current.getSessionConfirmedInvalidations(sftp);
+    const dirInvalidation = invalidation.directories.find(
+      (entry) => entry.parentPath === listing.path,
+    );
     const sessionKey = `${sftp.hostId}:${sftp.hostSessionId}:${sftp.id}`;
-    const canRefreshImmediately =
-      visible &&
-      listing !== null &&
-      listing.hostId === sftp.hostId &&
-      listing.hostSessionId === sftp.hostSessionId &&
-      listing.sftpSessionId === sftp.id &&
-      listing.path === parentDir;
-    if (canRefreshImmediately) {
-      let active = true;
-      void Promise.resolve().then(() => {
-        if (active && mounted.current) {
-          triggerCoalescedRefresh(sftp, parentDir);
-        }
-      });
-      return () => {
-        active = false;
-      };
+    const lastBucket = lastConfirmedRefreshSeqByDirRef.current;
+    const lastDirSeq =
+      lastBucket && lastBucket.sessionKey === sessionKey
+        ? (lastBucket.byDir.get(listing.path) ?? 0)
+        : 0;
+    const overflowSeq =
+      invalidation.overflowSeq !== null && lastDirSeq < invalidation.overflowSeq
+        ? invalidation.overflowSeq
+        : 0;
+    const requiredSeq = Math.max(dirInvalidation?.seq ?? 0, overflowSeq);
+    if (requiredSeq <= 0 || requiredSeq <= lastDirSeq) {
+      return;
     }
-    recordPendingInvalidation(sessionKey, parentDir);
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active && mounted.current) {
+        triggerCoalescedRefresh(sftp, listing.path, requiredSeq);
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, [
     connected,
-    host.id,
     listing,
+    listingMatchesCurrentSftp,
     ownsConnection,
-    recordPendingInvalidation,
-    registry.confirmedSaveSignal,
+    registry.confirmedSaveRevision,
     sftp,
     triggerCoalescedRefresh,
     visible,
   ]);
 
   useEffect(() => {
-    if (!visible || !sftp || !connected || !ownsConnection || !listing || !listingMatchesCurrentSftp) {
-      return;
-    }
-    const sessionKey = `${sftp.hostId}:${sftp.hostSessionId}:${sftp.id}`;
-    const pending = pendingInvalidatedDirsRef.current;
-    if (!pending || pending.sessionKey !== sessionKey || !pending.paths.has(listing.path)) {
-      return;
-    }
-    pending.paths.delete(listing.path);
-    let active = true;
-    void Promise.resolve().then(() => {
-      if (active && mounted.current) {
-        triggerCoalescedRefresh(sftp, listing.path);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [connected, listing, listingMatchesCurrentSftp, ownsConnection, sftp, triggerCoalescedRefresh, visible]);
-
-  useEffect(() => {
     if ((!visible && !legacyTransferActive) || !connected) return;
     let active = true;
-    const poll = () => { void filesApi.transfers(host.id).then((value) => { if (active) setTransfers(value); }).catch(() => undefined); };
+    const poll = () => {
+      void filesApi.transfers(host.id).then((value) => {
+        if (active) {
+          transfersRef.current = value;
+          setTransfers(value);
+        }
+      }).catch(() => undefined);
+    };
     poll();
     const timer = window.setInterval(poll, 500);
     return () => { active = false; window.clearInterval(timer); };
@@ -676,6 +695,7 @@ function FilesWorkspaceInner({
     setError(null);
     setBlockedByMonacoEditor(false);
     const next: FileOperationPlan[] = [];
+    const planTargets: Array<{ plan: FileOperationPlan; target: FileMutationTarget }> = [];
     beginPlanningFileOp();
     try {
       session = owner(); generation = approvalGeneration.current;
@@ -686,8 +706,8 @@ function FilesWorkspaceInner({
       const protection = evaluateFileMutationProtection({
         operation: 'delete',
         targets,
-        snapshot: registry.getSessionProtectionSnapshot(session),
-        transfers,
+        snapshot: registryRef.current.getSessionProtectionSnapshot(session),
+        transfers: transfersRef.current,
         session,
       });
       if (protection.blocked) {
@@ -695,14 +715,36 @@ function FilesWorkspaceInner({
         setError(protection.blockingReasons.join(' '));
         return;
       }
-      for (const entry of selectedEntries) {
+      for (let i = 0; i < selectedEntries.length; i += 1) {
+        const entry = selectedEntries[i]!;
         if (!isCurrent(session, generation)) break;
-        next.push(await filesApi.planDelete(session, entry.path));
+        const plan = await filesApi.planDelete(session, entry.path);
+        next.push(plan);
+        planTargets.push({ plan, target: targets[i]! });
+      }
+      if (!isCurrent(session, generation)) {
+        discardStale(session, next);
+        return;
       }
       if (next.length) {
+        const postPlanProtection = evaluateFileMutationProtection({
+          operation: 'delete',
+          targets,
+          snapshot: registryRef.current.getSessionProtectionSnapshot(session),
+          transfers: transfersRef.current,
+          session,
+        });
+        if (postPlanProtection.blocked) {
+          discardStale(session, next);
+          setBlockedByMonacoEditor(postPlanProtection.hasMonacoBlocker);
+          setError(postPlanProtection.blockingReasons.join(' '));
+          return;
+        }
         publishPlans(session, generation, next, {
+          operation: 'delete',
           protectedTargets: targets,
-          openDocumentWarnings: protection.warnings,
+          planTargets,
+          openDocumentWarnings: postPlanProtection.warnings,
         });
       }
     } catch (reason) {
@@ -718,6 +760,7 @@ function FilesWorkspaceInner({
     setBlockedByMonacoEditor(false);
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
+    let createdRenamePlan: FileOperationPlan | null = null;
     beginPlanningFileOp();
     try {
       session = owner(); generation = approvalGeneration.current; if (!dialog || !listing) return;
@@ -732,8 +775,8 @@ function FilesWorkspaceInner({
         const protection = evaluateFileMutationProtection({
           operation: 'rename',
           targets: renameTargets,
-          snapshot: registry.getSessionProtectionSnapshot(session),
-          transfers,
+          snapshot: registryRef.current.getSessionProtectionSnapshot(session),
+          transfers: transfersRef.current,
           session,
         });
         if (protection.blocked) {
@@ -743,10 +786,31 @@ function FilesWorkspaceInner({
           return;
         }
         const plan = await filesApi.planRename(session, dialog.entry.path, dialog.value);
+        createdRenamePlan = plan;
+        if (!isCurrent(session, generation)) {
+          discardStale(session, [plan]);
+          return;
+        }
+        const postPlanProtection = evaluateFileMutationProtection({
+          operation: 'rename',
+          targets: renameTargets,
+          snapshot: registryRef.current.getSessionProtectionSnapshot(session),
+          transfers: transfersRef.current,
+          session,
+        });
+        if (postPlanProtection.blocked) {
+          discardStale(session, [plan]);
+          if (isCurrent(session, generation)) setDialog(null);
+          setBlockedByMonacoEditor(postPlanProtection.hasMonacoBlocker);
+          setError(postPlanProtection.blockingReasons.join(' '));
+          return;
+        }
         if (isCurrent(session, generation)) setDialog(null);
         publishPlans(session, generation, [plan], {
+          operation: 'rename',
           protectedTargets: renameTargets,
-          openDocumentWarnings: protection.warnings,
+          planTargets: [{ plan, target: renameTargets[0]! }],
+          openDocumentWarnings: postPlanProtection.warnings,
         });
         return;
       }
@@ -754,6 +818,7 @@ function FilesWorkspaceInner({
       if (isCurrent(session, generation)) setDialog(null);
       publishPlans(session, generation, [plan]);
     } catch (reason) {
+      if (session && createdRenamePlan) discardStale(session, [createdRenamePlan]);
       if (session && isCurrent(session, generation)) {
         setBlockedByMonacoEditor(false);
         setError(applicationError(reason).message);
@@ -765,38 +830,140 @@ function FilesWorkspaceInner({
     if (!visibleNow.current) return;
     const pending = approvalRef.current; if (!pending) return;
     clearApproval(); setError(null); setBlockedByMonacoEditor(false);
+    const completedTargets: string[] = [];
+    const formatCompletedPrefix = () =>
+      completedTargets.length > 0
+        ? `Completed ${completedTargets.join(', ')}; `
+        : '';
     try {
-      const session = owner();
-      if (!isCurrent(pending.session, pending.generation) || !sameSftpSession(session, pending.session)) {
+      const initialSession = owner();
+      if (!isCurrent(pending.session, pending.generation) || !sameSftpSession(initialSession, pending.session)) {
         discardStale(pending.session, pending.plans);
         return;
       }
-      if (pending.protectedTargets?.length) {
-        const operation = pending.plans.some((plan) => plan.kind === 'delete') ? 'delete' : 'rename';
-        const revalidation = evaluateFileMutationProtection({
-          operation,
-          targets: pending.protectedTargets,
-          snapshot: registry.getSessionProtectionSnapshot(session),
-          transfers,
-          session,
-        });
-        if (revalidation.blocked) {
-          discardStale(pending.session, pending.plans);
-          setBlockedByMonacoEditor(revalidation.hasMonacoBlocker);
-          setError(revalidation.blockingReasons.join(' '));
+      const operation: 'delete' | 'rename' | null =
+        pending.operation ??
+        (pending.plans.some((plan) => plan.kind === 'delete')
+          ? 'delete'
+          : pending.plans.some((plan) => plan.kind === 'rename')
+            ? 'rename'
+            : null);
+
+      for (let index = 0; index < pending.plans.length; index += 1) {
+        const plan = pending.plans[index]!;
+        const remainingPlans = pending.plans.slice(index);
+        const liveSession = activeSession.current;
+        if (
+          !liveSession ||
+          !isCurrent(pending.session, pending.generation) ||
+          !sameSftpSession(liveSession, pending.session) ||
+          !ownsPlan(liveSession, plan)
+        ) {
+          discardStale(pending.session, remainingPlans);
+          if (completedTargets.length > 0 && listing && liveSession && isCurrent(liveSession, pending.generation)) {
+            await loadDirectory(liveSession, listing.path, { type: 'history', preserveError: true });
+          }
           return;
         }
+
+        const stepTarget = pending.planTargets?.[index]?.target ?? null;
+        const stepTargets = stepTarget
+          ? [stepTarget]
+          : (pending.protectedTargets ?? []);
+
+        if (operation && stepTargets.length > 0) {
+          const revalidation = evaluateFileMutationProtection({
+            operation,
+            targets: stepTargets,
+            snapshot: registryRef.current.getSessionProtectionSnapshot(liveSession),
+            transfers: transfersRef.current,
+            session: liveSession,
+          });
+          if (revalidation.blocked) {
+            discardStale(pending.session, remainingPlans);
+            setBlockedByMonacoEditor(revalidation.hasMonacoBlocker);
+            setError(
+              completedTargets.length > 0
+                ? `${formatCompletedPrefix()}stopped before "${canonicalDisplayPath(stepTargets[0]!.sourcePath)}" and discarded remaining unexecuted plan${remainingPlans.length === 1 ? '' : 's'}: ${revalidation.blockingReasons.join(' ')}`
+                : revalidation.blockingReasons.join(' '),
+            );
+            if (completedTargets.length > 0 && listing && isCurrent(liveSession, pending.generation)) {
+              await loadDirectory(liveSession, listing.path, { type: 'history', preserveError: true });
+            }
+            return;
+          }
+
+          const targetForReservation = stepTarget ?? stepTargets[0]!;
+          const reservation = registryRef.current.beginFileMutationExecution(liveSession, {
+            operation,
+            planId: plan.id,
+            sourcePath: targetForReservation.sourcePath,
+            destinationPath: targetForReservation.destinationPath,
+          });
+          if (!reservation.ok) {
+            discardStale(pending.session, remainingPlans);
+            setBlockedByMonacoEditor(false);
+            setError(`${formatCompletedPrefix()}${reservation.reason}`);
+            if (completedTargets.length > 0 && listing && isCurrent(liveSession, pending.generation)) {
+              await loadDirectory(liveSession, listing.path, { type: 'history', preserveError: true });
+            }
+            return;
+          }
+          try {
+            await filesApi.execute(liveSession, plan.id);
+            completedTargets.push(canonicalDisplayPath(targetForReservation.sourcePath));
+          } catch (reason) {
+            const appErr = applicationError(reason);
+            if (appErr.code === 'outcomeUnknown') {
+              registryRef.current.recordHostUnresolvedFileMutation(
+                liveSession,
+                plan.id,
+                targetForReservation.sourcePath,
+                targetForReservation.destinationPath,
+                appErr.message,
+              );
+            }
+            discardStale(pending.session, pending.plans.slice(index + 1));
+            if (isCurrent(pending.session, pending.generation)) {
+              setBlockedByMonacoEditor(false);
+              const suffix =
+                pending.plans.length - 1 > index
+                  ? ` Remaining unexecuted plan${pending.plans.length - 1 - index === 1 ? '' : 's'} discarded without automatic replay.`
+                  : '';
+              setError(`${formatCompletedPrefix()}${appErr.message}${suffix}`);
+            }
+            if (completedTargets.length > 0 && listing && isCurrent(liveSession, pending.generation)) {
+              await loadDirectory(liveSession, listing.path, { type: 'history', preserveError: true });
+            }
+            return;
+          } finally {
+            registryRef.current.endFileMutationExecution(reservation.reservationId);
+          }
+        } else {
+          try {
+            await filesApi.execute(liveSession, plan.id);
+            completedTargets.push(plan.id);
+          } catch (reason) {
+            discardStale(pending.session, pending.plans.slice(index + 1));
+            if (isCurrent(pending.session, pending.generation)) {
+              setBlockedByMonacoEditor(false);
+              setError(`${formatCompletedPrefix()}${applicationError(reason).message}`);
+            }
+            if (completedTargets.length > 0 && listing && isCurrent(liveSession, pending.generation)) {
+              await loadDirectory(liveSession, listing.path, { type: 'history', preserveError: true });
+            }
+            return;
+          }
+        }
       }
-      for (const plan of pending.plans) {
-        if (!isCurrent(session, pending.generation)) { discardStale(session, pending.plans); return; }
-        await filesApi.execute(session, plan.id);
+      if (listing && isCurrent(pending.session, pending.generation)) {
+        await loadDirectory(pending.session, listing.path, { type: 'history' });
       }
-      if (listing && isCurrent(session, pending.generation)) await loadDirectory(session, listing.path, { type: 'history' });
     } catch (reason) {
       discardStale(pending.session, pending.plans);
       if (isCurrent(pending.session, pending.generation)) {
         setBlockedByMonacoEditor(false);
-        setError(applicationError(reason).message);
+        setError(`${formatCompletedPrefix()}${applicationError(reason).message}`);
       }
     }
   }
@@ -1393,7 +1560,7 @@ function FilesWorkspaceInner({
             const isCurrent = index === visibleTailCrumbs.length - 1;
             return (
               <Fragment key={crumb.path}>
-                {(index > 0 || shouldCollapseCrumbs) && index > 0 && (
+                {index > 0 && (
                   <span className="files-breadcrumb-sep" aria-hidden="true">
                     <Icon name="chevronRight" size={12} />
                   </span>

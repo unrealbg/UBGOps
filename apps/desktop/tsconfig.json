@@ -14,7 +14,12 @@
     "skipLibCheck": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
-    "types": ["vite/client", "vitest/globals", "@testing-library/jest-dom"]
+    "types": ["vite/client", "vitest/globals", "@testing-library/jest-dom"],
+    "paths": {
+      "@ubgops/ui": ["../../packages/ui/src/index.tsx"],
+      "@ubgops/ui/styles.css": ["../../packages/ui/src/styles.css"],
+      "@ubgops/protocol": ["../../packages/protocol/src/index.ts"]
+    }
   },
   "include": ["src", "vite.config.ts", "../../packages/ui/src", "../../packages/protocol/src"]
 }

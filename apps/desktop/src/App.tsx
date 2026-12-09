@@ -134,6 +134,7 @@ function SshWorkspace({
   onUpdateLayout,
   onPersistDefaultPanels,
   onCommitFractions,
+  onEffectivePanelsChange,
   onModalGuardChange,
   onRegisterNewTerminal,
 }: {
@@ -155,6 +156,7 @@ function SshWorkspace({
   ) => void;
   onPersistDefaultPanels: (panels: WorkspaceVisibility) => void;
   onCommitFractions: (patch: { leftFraction?: number; editorFraction?: number }) => void;
+  onEffectivePanelsChange?: (hostId: string, panels: WorkspaceVisibility) => void;
   onModalGuardChange?: (
     hostId: string,
     guard: HostLocalGuardState,
@@ -286,6 +288,7 @@ function SshWorkspace({
   const handleEffectiveVisibilityChange = useCallback(
     (next: WorkspaceVisibility) => {
       setEffectivePanels(next);
+      onEffectivePanelsChange?.(host.id, next);
       if (next.files || next.terminal) {
         onUpdateLayout(host.id, (current) => {
           const nextFilesVisited = current.filesVisited || next.files;
@@ -304,7 +307,7 @@ function SshWorkspace({
         });
       }
     },
-    [host.id, onUpdateLayout],
+    [host.id, onEffectivePanelsChange, onUpdateLayout],
   );
 
   const visibleCount =
@@ -983,6 +986,26 @@ function AppShellContent({
           ),
         }
       : {},
+  );
+  const [effectivePanelsByHost, setEffectivePanelsByHost] = useState<
+    Record<string, WorkspaceVisibility>
+  >({});
+  const handleHostEffectivePanelsChange = useCallback(
+    (targetHostId: string, next: WorkspaceVisibility) => {
+      setEffectivePanelsByHost((current) => {
+        const prev = current[targetHostId];
+        if (
+          prev &&
+          prev.files === next.files &&
+          prev.editor === next.editor &&
+          prev.terminal === next.terminal
+        ) {
+          return current;
+        }
+        return { ...current, [targetHostId]: next };
+      });
+    },
+    [],
   );
   const [modalGuardByHost, setModalGuardByHost] = useState<
     Record<string, HostLocalGuardState>
@@ -1684,6 +1707,12 @@ function AppShellContent({
         delete next[host.id];
         return next;
       });
+      setEffectivePanelsByHost((current) => {
+        if (!(host.id in current)) return current;
+        const next = { ...current };
+        delete next[host.id];
+        return next;
+      });
       setModalGuardByHost((current) => {
         if (!(host.id in current)) return current;
         const next = { ...current };
@@ -1893,6 +1922,7 @@ function AppShellContent({
                 onUpdateLayout={updateHostLayout}
                 onPersistDefaultPanels={persistDefaultPanels}
                 onCommitFractions={commitGlobalFractions}
+                onEffectivePanelsChange={handleHostEffectivePanelsChange}
                 onModalGuardChange={handleModalGuardChange}
                 onRegisterNewTerminal={registerHostTerminalHandler}
               />
@@ -1963,6 +1993,9 @@ function AppShellContent({
         systemInfoOpen={systemInfoOpen}
         terminalMonitoringOpen={terminalMonitoringOpen}
         workspaceVisible={selectedHostLayout?.requestedPanels}
+        workspaceEffectiveVisible={
+          selectedHost ? effectivePanelsByHost[selectedHost.id] : undefined
+        }
         maximizedPane={selectedHostLayout?.maximizedPane ?? null}
         canNewTerminal={Boolean(selectedHost && isSelectedConnected && inIntegratedSection)}
         canToggleMonitoring={Boolean(

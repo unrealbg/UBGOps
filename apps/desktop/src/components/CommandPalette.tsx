@@ -29,6 +29,7 @@ export function CommandPalette({
   systemInfoOpen = false,
   terminalMonitoringOpen = false,
   workspaceVisible,
+  workspaceEffectiveVisible,
   maximizedPane = null,
   canNewTerminal = false,
   canToggleMonitoring = true,
@@ -60,6 +61,7 @@ export function CommandPalette({
   systemInfoOpen?: boolean;
   terminalMonitoringOpen?: boolean;
   workspaceVisible?: WorkspaceVisibility;
+  workspaceEffectiveVisible?: WorkspaceVisibility;
   maximizedPane?: WorkspacePaneId | null;
   canNewTerminal?: boolean;
   canToggleMonitoring?: boolean;
@@ -204,13 +206,24 @@ export function CommandPalette({
           const isLastVisible =
             maximizedPane === null && visibleCount <= 1 && workspaceVisible[pane];
           const isShown = isMaximized || (maximizedPane === null && workspaceVisible[pane]);
+          const isCollapsedNow =
+            maximizedPane === null &&
+            workspaceVisible[pane] &&
+            workspaceEffectiveVisible !== undefined &&
+            !workspaceEffectiveVisible[pane];
           return {
-            label: isShown ? `Hide ${paneLabel} panel` : `Show ${paneLabel} panel`,
+            label: isCollapsedNow
+              ? `Hide ${paneLabel} panel (collapsed)`
+              : isShown
+                ? `Hide ${paneLabel} panel`
+                : `Show ${paneLabel} panel`,
             detail: isMaximized
               ? `Currently maximized (${paneLabel})`
               : isLastVisible
                 ? 'Cannot hide the only visible panel'
-                : `Toggle ${paneLabel} panel in workspace`,
+                : isCollapsedNow
+                  ? `Requested, currently collapsed by narrow viewport — select to disable ${paneLabel}`
+                  : `Toggle ${paneLabel} panel in workspace`,
             disabled: isMaximized || isLastVisible,
           };
         };
@@ -383,6 +396,7 @@ export function CommandPalette({
     terminalFocus,
     terminalMonitoringOpen,
     unifiedConnected,
+    workspaceEffectiveVisible,
     workspaceVisible,
   ]);
 

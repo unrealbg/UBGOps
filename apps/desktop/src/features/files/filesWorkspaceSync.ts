@@ -197,6 +197,19 @@ export function evaluateFileMutationProtection({
   let hasMonacoBlocker = false;
 
   const verb = operation === 'delete' ? 'delete' : 'rename';
+  const retainedHostDocs = snapshot.retainedHostDocuments ?? [];
+  const retainedHostExternalEdits = snapshot.retainedHostExternalEdits ?? [];
+  const retainedHostUnresolvedMutations = snapshot.retainedHostUnresolvedMutations ?? [];
+  const retainedHostProtectionOverflow = snapshot.retainedHostProtectionOverflow === true;
+
+  if (retainedHostProtectionOverflow) {
+    hasMonacoBlocker = true;
+    addUnique(
+      blockingReasons,
+      `Cannot ${verb}: retained unresolved-mutation protection reached capacity on this host, so affected documents cannot be verified safely. Disconnect or resolve host state before retrying.`,
+    );
+  }
+
   const sessionActiveTransfers = transfers.filter(
     (job) =>
       ACTIVE_TRANSFER_STATES.has(job.state) &&
@@ -214,19 +227,22 @@ export function evaluateFileMutationProtection({
     snapshot.externalReservationPaths.length > 0 ||
     snapshot.unresolvedMutationFences.length > 0 ||
     snapshot.authorityFencePaths.length > 0 ||
+    retainedHostDocs.length > 0 ||
+    retainedHostExternalEdits.length > 0 ||
+    retainedHostUnresolvedMutations.length > 0 ||
     sessionActiveTransfers.length > 0;
 
   if (hasAnySessionProtection) {
     for (const target of targets) {
       if (!isSafeAbsoluteRemotePath(target.sourcePath)) {
-        hasMonacoBlocker = snapshot.documents.length > 0;
+        hasMonacoBlocker = snapshot.documents.length > 0 || retainedHostDocs.length > 0;
         addUnique(
           blockingReasons,
           `Cannot ${verb} "${canonicalDisplayPath(target.sourcePath)}": the affected open-document set cannot be verified safely for this path. Save or close active editor sessions before retrying.`,
         );
       }
       if (target.destinationPath !== undefined && !isSafeAbsoluteRemotePath(target.destinationPath)) {
-        hasMonacoBlocker = snapshot.documents.length > 0;
+        hasMonacoBlocker = snapshot.documents.length > 0 || retainedHostDocs.length > 0;
         addUnique(
           blockingReasons,
           `Cannot rename to "${canonicalDisplayPath(target.destinationPath)}": the destination path cannot be verified safely against open editor documents. Use a plain entry name or close active editor sessions before retrying.`,
@@ -234,7 +250,9 @@ export function evaluateFileMutationProtection({
       }
     }
 
-    const unsafeDoc = snapshot.documents.find((doc) => !isSafeAbsoluteRemotePath(doc.path));
+    const unsafeDoc = [...snapshot.documents, ...retainedHostDocs].find(
+      (doc) => !isSafeAbsoluteRemotePath(doc.path),
+    );
     if (unsafeDoc) {
       hasMonacoBlocker = true;
       addUnique(
@@ -243,7 +261,9 @@ export function evaluateFileMutationProtection({
       );
     }
 
-    const unsafeExt = snapshot.externalEdits.find((ext) => !isSafeAbsoluteRemotePath(ext.path));
+    const unsafeExt = [...snapshot.externalEdits, ...retainedHostExternalEdits].find(
+      (ext) => !isSafeAbsoluteRemotePath(ext.path),
+    );
     if (unsafeExt) {
       addUnique(
         blockingReasons,
@@ -251,9 +271,10 @@ export function evaluateFileMutationProtection({
       );
     }
 
-    const unsafeFence = snapshot.unresolvedMutationFences.find(
-      (fence) => !isSafeAbsoluteRemotePath(fence.path),
-    );
+    const unsafeFence = [
+      ...snapshot.unresolvedMutationFences,
+      ...retainedHostUnresolvedMutations,
+    ].find((fence) => !isSafeAbsoluteRemotePath(fence.path));
     if (unsafeFence) {
       hasMonacoBlocker = true;
       addUnique(
@@ -285,6 +306,71 @@ export function evaluateFileMutationProtection({
             : `File "${canonicalDisplayPath(doc.path)}" is open read-only in the Editor. Confirming will not close, reload, or retarget that tab.`,
         );
       }
+    }
+
+    for (const doc of retainedHostDocs) {
+      if (!matchesTargetOrDescendant(doc.path, target)) continue;
+      addUnique(affectedPaths, doc.path);
+      const isProtectedRetained =
+        doc.dirty ||
+        doc.editState === 'outcomeUnknown' ||
+        doc.lastSaveOutcome === 'outcomeUnknown' ||
+        doc.editState === 'conflictDetected' ||
+        Boolean(doc.conflictRecovery) ||
+        doc.savePlan !== null ||
+        doc.activeSaveOpId !== null ||
+        doc.activeTransferJobId !== null;
+      if (isProtectedRetained) {
+        hasMonacoBlocker = true;
+        const reason =
+          doc.editState === 'outcomeUnknown' || doc.lastSaveOutcome === 'outcomeUnknown'
+            ? 'an unconfirmed save outcome from an earlier session'
+            : doc.conflictRecovery || doc.editState === 'conflictDetected'
+              ? 'an unresolved revision conflict from an earlier session'
+              : doc.dirty
+                ? 'unsaved changes retained from an earlier session'
+                : 'an active or interrupted editor state from an earlier session';
+        addUnique(
+          blockingReasons,
+          `Cannot ${verb} "${canonicalDisplayPath(target.sourcePath)}": "${canonicalDisplayPath(doc.path)}" has ${reason} on this host. Discard, resolve, or close the Editor tab before retrying.`,
+        );
+      } else {
+        const isDescendant =
+          normalizeRemotePathForMatch(doc.path) !==
+          normalizeRemotePathForMatch(target.sourcePath);
+        addUnique(
+          warnings,
+          isDescendant
+            ? `Descendant file "${canonicalDisplayPath(doc.path)}" is open from an earlier session in the Editor. Confirming will not close, reload, or retarget that tab.`
+            : `File "${canonicalDisplayPath(doc.path)}" is open from an earlier session in the Editor. Confirming will not close, reload, or retarget that tab.`,
+        );
+      }
+    }
+
+    for (const ext of retainedHostExternalEdits) {
+      if (!matchesTargetOrDescendant(ext.path, target)) continue;
+      addUnique(affectedPaths, ext.path);
+      const detail = ext.outcomeUnknown
+        ? 'an unconfirmed quick-editor save outcome from an earlier session'
+        : ext.dirty
+          ? 'unsaved quick-editor changes retained from an earlier session'
+          : 'an earlier quick-editor session still open on this host';
+      addUnique(
+        blockingReasons,
+        `Cannot ${verb} "${canonicalDisplayPath(target.sourcePath)}": "${canonicalDisplayPath(ext.path)}" has ${detail}. Close or resolve it before retrying.`,
+      );
+    }
+
+    for (const retainedMutation of retainedHostUnresolvedMutations) {
+      if (!matchesTargetOrDescendant(retainedMutation.path, target)) continue;
+      addUnique(affectedPaths, retainedMutation.path);
+      if (retainedMutation.source === 'editorSave') {
+        hasMonacoBlocker = true;
+      }
+      addUnique(
+        blockingReasons,
+        `Cannot ${verb} "${canonicalDisplayPath(target.sourcePath)}": "${canonicalDisplayPath(retainedMutation.path)}" has a retained unresolved mutation from an earlier session on this host. Resolve or wait for settlement before retrying.`,
+      );
     }
 
     for (const pending of snapshot.pendingOpens) {
@@ -370,7 +456,10 @@ export function evaluateFileMutationProtection({
           job.destinationDisplay === destDisplay ||
           (isSafeAbsoluteRemotePath(job.destinationDisplay) &&
             target.destinationPath !== undefined &&
-            isPathSameOrDescendant(job.destinationDisplay, target.destinationPath)));
+            isPathSameOrDescendant(job.destinationDisplay, target.destinationPath)) ||
+          (isSafeAbsoluteRemotePath(job.sourceDisplay) &&
+            target.destinationPath !== undefined &&
+            isPathSameOrDescendant(job.sourceDisplay, target.destinationPath)));
       if (matchesSource || matchesDest) {
         addUnique(affectedPaths, target.sourcePath);
         addUnique(

@@ -178,6 +178,7 @@ export function WorkspaceSplitLayout({
     element: HTMLElement;
     startX: number;
     startLeft: number;
+    initialFraction: number;
     moved: boolean;
     lastFraction: number;
   } | null>(null);
@@ -187,38 +188,55 @@ export function WorkspaceSplitLayout({
     element: HTMLElement;
     startY: number;
     startTop: number;
+    initialFraction: number;
     moved: boolean;
     lastFraction: number;
   } | null>(null);
 
+  const onLeftFractionChangeRef = useRef(onLeftFractionChange);
+  const onEditorFractionChangeRef = useRef(onEditorFractionChange);
   const onLeftFractionCommitRef = useRef(onLeftFractionCommit);
   const onEditorFractionCommitRef = useRef(onEditorFractionCommit);
   const onHiddenPaneHadFocusRef = useRef(onHiddenPaneHadFocus);
   useLayoutEffect(() => {
+    onLeftFractionChangeRef.current = onLeftFractionChange;
+    onEditorFractionChangeRef.current = onEditorFractionChange;
     onLeftFractionCommitRef.current = onLeftFractionCommit;
     onEditorFractionCommitRef.current = onEditorFractionCommit;
     onHiddenPaneHadFocusRef.current = onHiddenPaneHadFocus;
-  }, [onEditorFractionCommit, onHiddenPaneHadFocus, onLeftFractionCommit]);
+  }, [
+    onEditorFractionChange,
+    onEditorFractionCommit,
+    onHiddenPaneHadFocus,
+    onLeftFractionChange,
+    onLeftFractionCommit,
+  ]);
 
-  const stopHorizontalDrag = useCallback(() => {
+  const finishHorizontalDrag = useCallback((commit: boolean) => {
     const current = horizontalDragRef.current;
     horizontalDragRef.current = null;
-    if (current?.element.hasPointerCapture?.(current.pointer)) {
+    if (!current) return;
+    if (current.element.hasPointerCapture?.(current.pointer)) {
       current.element.releasePointerCapture(current.pointer);
     }
-    if (current?.moved) {
+    if (commit && current.moved) {
       onLeftFractionCommitRef.current?.(current.lastFraction);
+    } else if (!commit && current.moved) {
+      onLeftFractionChangeRef.current(current.initialFraction);
     }
   }, []);
 
-  const stopVerticalDrag = useCallback(() => {
+  const finishVerticalDrag = useCallback((commit: boolean) => {
     const current = verticalDragRef.current;
     verticalDragRef.current = null;
-    if (current?.element.hasPointerCapture?.(current.pointer)) {
+    if (!current) return;
+    if (current.element.hasPointerCapture?.(current.pointer)) {
       current.element.releasePointerCapture(current.pointer);
     }
-    if (current?.moved) {
+    if (commit && current.moved) {
       onEditorFractionCommitRef.current?.(current.lastFraction);
+    } else if (!commit && current.moved) {
+      onEditorFractionChangeRef.current(current.initialFraction);
     }
   }, []);
 
@@ -273,8 +291,8 @@ export function WorkspaceSplitLayout({
   const showVerticalSplitter = showLeft && showRight;
   const showHorizontalSplitter = effective.editor && effective.terminal;
 
-  useEffect(() => stopHorizontalDrag, [showVerticalSplitter, stopHorizontalDrag]);
-  useEffect(() => stopVerticalDrag, [showHorizontalSplitter, stopVerticalDrag]);
+  useEffect(() => () => finishHorizontalDrag(false), [showVerticalSplitter, finishHorizontalDrag]);
+  useEffect(() => () => finishVerticalDrag(false), [showHorizontalSplitter, finishVerticalDrag]);
 
   useEffect(() => {
     if (!showLeft && blurFocusedDescendant(filesSlotRef.current)) {
@@ -422,6 +440,7 @@ export function WorkspaceSplitLayout({
               element: event.currentTarget,
               startX: event.clientX,
               startLeft: leftWidth,
+              initialFraction: leftFraction,
               moved: false,
               lastFraction: leftFraction,
             };
@@ -439,9 +458,9 @@ export function WorkspaceSplitLayout({
               }
             }
           }}
-          onPointerUp={stopHorizontalDrag}
-          onPointerCancel={stopHorizontalDrag}
-          onLostPointerCapture={stopHorizontalDrag}
+          onPointerUp={() => finishHorizontalDrag(true)}
+          onPointerCancel={() => finishHorizontalDrag(false)}
+          onLostPointerCapture={() => finishHorizontalDrag(false)}
         />
 
         <div
@@ -508,6 +527,7 @@ export function WorkspaceSplitLayout({
                 element: event.currentTarget,
                 startY: event.clientY,
                 startTop: editorHeight,
+                initialFraction: editorFraction,
                 moved: false,
                 lastFraction: editorFraction,
               };
@@ -523,9 +543,9 @@ export function WorkspaceSplitLayout({
                 }
               }
             }}
-            onPointerUp={stopVerticalDrag}
-            onPointerCancel={stopVerticalDrag}
-            onLostPointerCapture={stopVerticalDrag}
+            onPointerUp={() => finishVerticalDrag(true)}
+            onPointerCancel={() => finishVerticalDrag(false)}
+            onLostPointerCapture={() => finishVerticalDrag(false)}
           />
 
           <div
