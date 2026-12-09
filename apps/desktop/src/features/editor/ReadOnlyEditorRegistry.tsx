@@ -163,6 +163,7 @@ export interface ActiveFileMutationReservation {
   readonly sourcePath: string;
   readonly destinationPath?: string;
   phase: 'reserved' | 'dispatched';
+  capacityTokenId?: string | null;
 }
 
 export interface SessionExternalEditSnapshot {
@@ -191,6 +192,10 @@ export interface SessionProtectionSnapshot {
   readonly retainedHostReservedSlots?: number;
   readonly retainedHostCapacityLimit?: number;
   readonly globalRetainedHostCapacityFull?: boolean;
+  readonly globalHostCapacityFull?: boolean;
+  readonly globalOccupiedHostCapacityCount?: number;
+  readonly globalHostCapacityLimit?: number;
+  readonly globalHostCapacityInvariantViolated?: boolean;
 }
 
 export type ConflictAcquisitionFailureKind =
@@ -908,12 +913,76 @@ type ConfirmedSessionInvalidationBucket = {
   overflowSeq: number | null;
 };
 
+type ActiveCapacityReservation = {
+  readonly tokenId: string;
+  readonly hostId: string;
+  readonly source: 'monacoSave' | 'externalSave' | 'fileMutation';
+  readonly ownerOpKey: string;
+  readonly requiredSlots: number;
+  converted: boolean;
+};
+
 type HostRetainedUnresolvedBucket = {
   readonly hostId: string;
+  readonly activeReservations: Map<string, ActiveCapacityReservation>;
   readonly entries: Map<string, RetainedHostMutationProtection>;
   overflowed: boolean;
   overflowReason: string | null;
 };
+
+type MutationProtectionConflict =
+  | {
+      readonly kind: 'activeFileMutation';
+      readonly reservation: ActiveFileMutationReservation;
+    }
+  | {
+      readonly kind: 'liveUnresolvedFence';
+      readonly fence: UnresolvedMutationFence;
+    }
+  | {
+      readonly kind: 'retainedProtection';
+      readonly record: RetainedHostMutationProtection;
+    }
+  | {
+      readonly kind: 'hostOverflow';
+      readonly hostId: string;
+      readonly path: string;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: 'globalInvariantViolation';
+      readonly hostId: string;
+      readonly path: string;
+      readonly reason: string;
+    };
+
+function pathsConflictConservatively(pathA: string, pathB: string): boolean {
+  if (!isSafeAbsoluteRemotePath(pathA) || !isSafeAbsoluteRemotePath(pathB)) {
+    return true;
+  }
+  return isPathSameOrDescendant(pathA, pathB) || isPathSameOrDescendant(pathB, pathA);
+}
+
+function formatMutationProtectionReason(
+  conflict: MutationProtectionConflict,
+  verb: string,
+  targetPath: string,
+): string {
+  const displayTarget = canonicalDisplayPath(targetPath);
+  switch (conflict.kind) {
+    case 'activeFileMutation':
+      return `Another ${conflict.reservation.operation} operation is in progress on "${canonicalDisplayPath(conflict.reservation.sourcePath)}".`;
+    case 'liveUnresolvedFence':
+      return `Cannot ${verb} "${displayTarget}": "${canonicalDisplayPath(conflict.fence.path)}" has an unresolved save outcome fence on this host.`;
+    case 'retainedProtection':
+      return conflict.record.source === 'editorSave'
+        ? `Cannot ${verb} "${displayTarget}": "${canonicalDisplayPath(conflict.record.path)}" has a retained unresolved editor save from an earlier operation on this host.`
+        : `Cannot ${verb} "${displayTarget}": "${canonicalDisplayPath(conflict.record.path)}" has a retained unresolved file mutation from an earlier operation on this host.`;
+    case 'hostOverflow':
+    case 'globalInvariantViolation':
+      return conflict.reason;
+  }
+}
 
 export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const [documents, setDocuments] = useState<ReadOnlyDocumentTab[]>([]);
@@ -940,7 +1009,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const retainedHostUnresolvedByHostRef = useRef<Map<string, HostRetainedUnresolvedBucket>>(
     new Map(),
   );
-  const globalRetainedHostCapacitySaturatedRef = useRef<boolean>(false);
+  const globalHostCapacityInvariantViolatedRef = useRef<boolean>(false);
   const activeFileMutationReservationsRef = useRef<
     Map<string, ActiveFileMutationReservation>
   >(new Map());
@@ -1359,22 +1428,59 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     [updatePeakUnresolvedFences],
   );
 
+  const pruneEmptyHostBucketIfUnused = useCallback((hostId: string) => {
+    const hostMap = retainedHostUnresolvedByHostRef.current;
+    const bucket = hostMap.get(hostId);
+    if (
+      bucket &&
+      bucket.entries.size === 0 &&
+      bucket.activeReservations.size === 0 &&
+      !bucket.overflowed
+    ) {
+      hostMap.delete(hostId);
+    }
+    if (hostMap.size === 0) {
+      globalHostCapacityInvariantViolatedRef.current = false;
+    }
+  }, []);
+
+  const pruneAllEmptyHostBuckets = useCallback(() => {
+    const hostMap = retainedHostUnresolvedByHostRef.current;
+    for (const [candidateHostId, candidateBucket] of hostMap.entries()) {
+      if (
+        candidateBucket.entries.size === 0 &&
+        candidateBucket.activeReservations.size === 0 &&
+        !candidateBucket.overflowed
+      ) {
+        hostMap.delete(candidateHostId);
+      }
+    }
+    if (hostMap.size === 0) {
+      globalHostCapacityInvariantViolatedRef.current = false;
+    }
+  }, []);
+
+  const countOccupiedCapacityHosts = useCallback((): number => {
+    pruneAllEmptyHostBuckets();
+    return retainedHostUnresolvedByHostRef.current.size;
+  }, [pruneAllEmptyHostBuckets]);
+
+  const countRetainedHostBuckets = useCallback((): number => {
+    let count = 0;
+    for (const bucket of retainedHostUnresolvedByHostRef.current.values()) {
+      if (bucket.entries.size > 0 || bucket.overflowed) {
+        count += 1;
+      }
+    }
+    return count;
+  }, []);
+
   const getHostReservedMutationSlots = useCallback((hostId: string): number => {
     const bucket = retainedHostUnresolvedByHostRef.current.get(hostId);
-    let slots = bucket ? bucket.entries.size : 0;
-    for (const res of activeFileMutationReservationsRef.current.values()) {
-      if (res.hostId !== hostId) continue;
-      slots += res.destinationPath && res.destinationPath !== res.sourcePath ? 2 : 1;
-    }
-    for (const attempt of activeSaveAttemptByTabRef.current.values()) {
-      if (attempt.session.hostId === hostId) {
-        slots += 1;
-      }
-    }
-    for (const ext of externalEditsRef.current.values()) {
-      if (ext.hostId === hostId && (ext.phase === 'executing' || ext.phase === 'transferring')) {
-        slots += 1;
-      }
+    if (!bucket) return 0;
+    let slots = bucket.entries.size;
+    for (const res of bucket.activeReservations.values()) {
+      slots += res.requiredSlots;
     }
     return slots;
   }, []);
@@ -1390,6 +1496,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           readonly kind: 'hostOverflow' | 'hostCapacity' | 'globalCapacity';
           readonly reason: string;
         } => {
+      const occupiedHosts = countOccupiedCapacityHosts();
       const hostMap = retainedHostUnresolvedByHostRef.current;
       const bucket = hostMap.get(hostId);
       if (bucket?.overflowed) {
@@ -1402,27 +1509,20 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         };
       }
       if (!bucket) {
-        if (globalRetainedHostCapacitySaturatedRef.current) {
+        if (globalHostCapacityInvariantViolatedRef.current) {
           return {
             ok: false,
             kind: 'globalCapacity',
             reason:
-              'Global retained unresolved-mutation host capacity is saturated across other hosts. Resolve or purge another host before dispatching mutations on this host.',
+              'Global retained unresolved-mutation host capacity invariant was exceeded by an unadmitted operation. Purge affected hosts before dispatching mutations on this host.',
           };
         }
-        if (hostMap.size >= MAX_TRACKED_RETAINED_MUTATION_HOSTS) {
-          for (const [candidateHostId, candidateBucket] of hostMap.entries()) {
-            if (candidateBucket.entries.size === 0 && !candidateBucket.overflowed) {
-              hostMap.delete(candidateHostId);
-            }
-          }
-          if (hostMap.size >= MAX_TRACKED_RETAINED_MUTATION_HOSTS) {
-            return {
-              ok: false,
-              kind: 'globalCapacity',
-              reason: `Global retained unresolved-mutation host capacity (${MAX_TRACKED_RETAINED_MUTATION_HOSTS} hosts) is full across other hosts. Resolve or purge another host before dispatching mutations on this host.`,
-            };
-          }
+        if (occupiedHosts >= MAX_TRACKED_RETAINED_MUTATION_HOSTS) {
+          return {
+            ok: false,
+            kind: 'globalCapacity',
+            reason: `Global unresolved-mutation host capacity (${MAX_TRACKED_RETAINED_MUTATION_HOSTS} hosts) is full across active and retained hosts. Settle or purge another host before dispatching mutations on this host.`,
+          };
         }
       }
       const reserved = getHostReservedMutationSlots(hostId);
@@ -1435,7 +1535,61 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
       return { ok: true };
     },
-    [getHostReservedMutationSlots],
+    [countOccupiedCapacityHosts, getHostReservedMutationSlots],
+  );
+
+  const acquireMutationCapacity = useCallback(
+    (
+      hostId: string,
+      requiredSlots: number,
+      source: ActiveCapacityReservation['source'],
+      ownerOpKey: string,
+    ):
+      | { readonly ok: true; readonly tokenId: string }
+      | {
+          readonly ok: false;
+          readonly kind: 'hostOverflow' | 'hostCapacity' | 'globalCapacity';
+          readonly reason: string;
+        } => {
+      const check = canAdmitHostMutationCapacity(hostId, requiredSlots);
+      if (!check.ok) {
+        return check;
+      }
+      const hostMap = retainedHostUnresolvedByHostRef.current;
+      let bucket = hostMap.get(hostId);
+      if (!bucket) {
+        bucket = {
+          hostId,
+          activeReservations: new Map(),
+          entries: new Map(),
+          overflowed: false,
+          overflowReason: null,
+        };
+        hostMap.set(hostId, bucket);
+      }
+      const tokenId = nextRequestId();
+      bucket.activeReservations.set(tokenId, {
+        tokenId,
+        hostId,
+        source,
+        ownerOpKey,
+        requiredSlots,
+        converted: false,
+      });
+      return { ok: true, tokenId };
+    },
+    [canAdmitHostMutationCapacity],
+  );
+
+  const releaseMutationCapacity = useCallback(
+    (hostId: string, tokenId: string | null | undefined) => {
+      if (!tokenId) return;
+      const bucket = retainedHostUnresolvedByHostRef.current.get(hostId);
+      if (!bucket) return;
+      bucket.activeReservations.delete(tokenId);
+      pruneEmptyHostBucketIfUnused(hostId);
+    },
+    [pruneEmptyHostBucketIfUnused],
   );
 
   const recordRetainedHostUnresolvedMutation = useCallback(
@@ -1453,20 +1607,15 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (!bucket) {
+        pruneAllEmptyHostBuckets();
         if (hostMap.size >= MAX_TRACKED_RETAINED_MUTATION_HOSTS) {
-          for (const [candidateHostId, candidateBucket] of hostMap.entries()) {
-            if (candidateBucket.entries.size === 0 && !candidateBucket.overflowed) {
-              hostMap.delete(candidateHostId);
-            }
-          }
-        }
-        if (hostMap.size >= MAX_TRACKED_RETAINED_MUTATION_HOSTS) {
-          // Never evict another host's retained protection; fail closed for untracked hosts.
-          globalRetainedHostCapacitySaturatedRef.current = true;
+          // Never evict another host's retained protection; record diagnostic invariant violation.
+          globalHostCapacityInvariantViolatedRef.current = true;
           return;
         }
         bucket = {
           hostId: entry.hostId,
+          activeReservations: new Map(),
           entries: new Map(),
           overflowed: false,
           overflowReason: null,
@@ -1481,7 +1630,46 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
       bucket.entries.set(entry.key, { ...entry, createdAtMs: Date.now() });
     },
-    [],
+    [pruneAllEmptyHostBuckets],
+  );
+
+  const convertReservedCapacityToRetained = useCallback(
+    (
+      hostId: string,
+      tokenId: string | null | undefined,
+      entriesToRetain: readonly Omit<RetainedHostMutationProtection, 'createdAtMs'>[],
+    ) => {
+      const bucket = retainedHostUnresolvedByHostRef.current.get(hostId);
+      const token = tokenId && bucket ? bucket.activeReservations.get(tokenId) : undefined;
+      if (bucket && token) {
+        const now = Date.now();
+        for (const entry of entriesToRetain) {
+          if (bucket.entries.has(entry.key)) {
+            const existing = bucket.entries.get(entry.key)!;
+            bucket.entries.delete(entry.key);
+            bucket.entries.set(entry.key, {
+              ...entry,
+              terminalOutcomeUnknown:
+                existing.terminalOutcomeUnknown || entry.terminalOutcomeUnknown,
+              createdAtMs: existing.createdAtMs,
+            });
+          } else if (bucket.entries.size >= MAX_RETAINED_HOST_UNRESOLVED_MUTATIONS) {
+            bucket.overflowed = true;
+            bucket.overflowReason = `Retained unresolved-mutation protection exceeded capacity (${MAX_RETAINED_HOST_UNRESOLVED_MUTATIONS}) on this host; further mutations fail closed until host state is purged.`;
+          } else {
+            bucket.entries.set(entry.key, { ...entry, createdAtMs: now });
+          }
+        }
+        token.converted = true;
+        bucket.activeReservations.delete(tokenId!);
+        pruneEmptyHostBucketIfUnused(hostId);
+        return;
+      }
+      for (const entry of entriesToRetain) {
+        recordRetainedHostUnresolvedMutation(entry);
+      }
+    },
+    [pruneEmptyHostBucketIfUnused, recordRetainedHostUnresolvedMutation],
   );
 
   const recordUnresolvedMutationFence = useCallback(
@@ -1494,6 +1682,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       options?: {
         expectedDestinationDisplay?: string | null;
         terminalOutcomeUnknown?: boolean;
+        capacityTokenId?: string | null;
       },
     ) => {
       const key = mutationDestinationKey(session.hostId, session.hostSessionId, session.id, path);
@@ -1514,7 +1703,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         reason,
         createdAtMs: Date.now(),
       });
-      recordRetainedHostUnresolvedMutation({
+      const retainedEntry: Omit<RetainedHostMutationProtection, 'createdAtMs'> = {
         key: `${key}:${saveOpId}`,
         hostId: session.hostId,
         hostSessionId: session.hostSessionId,
@@ -1526,11 +1715,21 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         source: 'editorSave',
         terminalOutcomeUnknown,
         reason,
-      });
+      };
+      if (options?.capacityTokenId !== undefined) {
+        convertReservedCapacityToRetained(session.hostId, options.capacityTokenId, [retainedEntry]);
+      } else {
+        recordRetainedHostUnresolvedMutation(retainedEntry);
+      }
       updatePeakUnresolvedFences();
       syncMutationFenceState();
     },
-    [recordRetainedHostUnresolvedMutation, syncMutationFenceState, updatePeakUnresolvedFences],
+    [
+      convertReservedCapacityToRetained,
+      recordRetainedHostUnresolvedMutation,
+      syncMutationFenceState,
+      updatePeakUnresolvedFences,
+    ],
   );
 
   const removeFenceIfExactGeneration = useCallback((key: string, authorityGeneration: number) => {
@@ -1682,7 +1881,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       confirmedDirMap.clear();
       confirmedSessionOverflowSeqRef.current = 0;
       retainedHostMap.clear();
-      globalRetainedHostCapacitySaturatedRef.current = false;
+      globalHostCapacityInvariantViolatedRef.current = false;
       fileMutationMap.clear();
       settledFileMutations.clear();
       documentsRef.current = [];
@@ -1884,95 +2083,80 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     missingJobPolls: 0,
     lastPollSeq: pollSeqRef.current,
     outcomeUnknown: false,
+    capacityTokenId: null,
   });
 
-  const findConflictingFileMutation = useCallback(
+  const findActiveFileMutationConflict = useCallback(
     (owner: SessionOwnerTuple, path: string): ActiveFileMutationReservation | null => {
-      const targetTuple = {
-        hostId: owner.hostId,
-        hostSessionId: owner.hostSessionId,
-        sftpSessionId: owner.id,
-      };
       for (const res of activeFileMutationReservationsRef.current.values()) {
-        if (!sameSessionTuple(res, targetTuple)) continue;
-        if (!isSafeAbsoluteRemotePath(path) || !isSafeAbsoluteRemotePath(res.sourcePath)) {
+        if (res.hostId !== owner.hostId) continue;
+        if (pathsConflictConservatively(path, res.sourcePath)) {
           return res;
         }
-        if (
-          isPathSameOrDescendant(path, res.sourcePath) ||
-          isPathSameOrDescendant(res.sourcePath, path)
-        ) {
+        if (res.destinationPath !== undefined && pathsConflictConservatively(path, res.destinationPath)) {
           return res;
-        }
-        if (res.destinationPath !== undefined) {
-          if (
-            !isSafeAbsoluteRemotePath(res.destinationPath) ||
-            isPathSameOrDescendant(path, res.destinationPath) ||
-            isPathSameOrDescendant(res.destinationPath, path)
-          ) {
-            return res;
-          }
         }
       }
-      const bucket = retainedHostUnresolvedByHostRef.current.get(owner.hostId);
+      return null;
+    },
+    [],
+  );
+
+  const findApplicableRetainedProtection = useCallback(
+    (hostId: string, path: string): MutationProtectionConflict | null => {
+      const bucket = retainedHostUnresolvedByHostRef.current.get(hostId);
       if (bucket?.overflowed) {
         return {
-          reservationId: `overflow:${owner.hostId}`,
-          operation: 'delete',
-          hostId: owner.hostId,
-          hostSessionId: owner.hostSessionId,
-          sftpSessionId: owner.id,
-          planId: 'host-overflow',
-          sourcePath: path,
-          phase: 'dispatched',
+          kind: 'hostOverflow',
+          hostId,
+          path,
+          reason:
+            bucket.overflowReason ??
+            `Retained unresolved-mutation protection reached capacity (${MAX_RETAINED_HOST_UNRESOLVED_MUTATIONS}) on this host; further mutations fail closed until host state is purged.`,
         };
       }
       if (bucket) {
         for (const rec of bucket.entries.values()) {
-          if (rec.source !== 'fileMutation') continue;
-          if (!isSafeAbsoluteRemotePath(path) || !isSafeAbsoluteRemotePath(rec.path)) {
-            return {
-              reservationId: rec.reservationId ?? rec.key,
-              operation: 'delete',
-              hostId: rec.hostId,
-              hostSessionId: rec.hostSessionId,
-              sftpSessionId: rec.sftpSessionId,
-              planId: rec.planId ?? rec.key,
-              sourcePath: rec.path,
-              phase: 'dispatched',
-            };
-          }
-          if (
-            isPathSameOrDescendant(path, rec.path) ||
-            isPathSameOrDescendant(rec.path, path)
-          ) {
-            return {
-              reservationId: rec.reservationId ?? rec.key,
-              operation: 'delete',
-              hostId: rec.hostId,
-              hostSessionId: rec.hostSessionId,
-              sftpSessionId: rec.sftpSessionId,
-              planId: rec.planId ?? rec.key,
-              sourcePath: rec.path,
-              phase: 'dispatched',
-            };
+          if (pathsConflictConservatively(path, rec.path)) {
+            return { kind: 'retainedProtection', record: rec };
           }
         }
-      } else if (globalRetainedHostCapacitySaturatedRef.current) {
+      } else if (globalHostCapacityInvariantViolatedRef.current) {
         return {
-          reservationId: `global-overflow:${owner.hostId}`,
-          operation: 'delete',
-          hostId: owner.hostId,
-          hostSessionId: owner.hostSessionId,
-          sftpSessionId: owner.id,
-          planId: 'global-capacity',
-          sourcePath: path,
-          phase: 'dispatched',
+          kind: 'globalInvariantViolation',
+          hostId,
+          path,
+          reason:
+            'Global retained unresolved-mutation host capacity invariant was exceeded across other hosts. Purge affected hosts before dispatching mutations on this host.',
         };
       }
       return null;
     },
     [],
+  );
+
+  const findConflictingMutationProtection = useCallback(
+    (owner: SessionOwnerTuple, path: string): MutationProtectionConflict | null => {
+      const activeConflict = findActiveFileMutationConflict(owner, path);
+      if (activeConflict) {
+        return { kind: 'activeFileMutation', reservation: activeConflict };
+      }
+      for (const fence of unresolvedMutationFencesRef.current.values()) {
+        if (
+          fence.hostId === owner.hostId &&
+          isSessionLive({
+            hostId: fence.hostId,
+            hostSessionId: fence.hostSessionId,
+            id: fence.sftpSessionId,
+          }) &&
+          pathsConflictConservatively(path, fence.path)
+        ) {
+          return { kind: 'liveUnresolvedFence', fence };
+        }
+      }
+      return findApplicableRetainedProtection(owner.hostId, path);
+    },
+    [findActiveFileMutationConflict, findApplicableRetainedProtection, isSessionLive],
   );
 
   const recordConfirmedSaveInvalidation = useCallback(
@@ -2113,25 +2297,27 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       terminalOutcomeUnknown: boolean,
     ) => {
       const saveOpId = ++nextSaveOpIdRef.current;
-      recordRetainedHostUnresolvedMutation({
-        key: `${mutRes.hostId}:${mutRes.hostSessionId}:${mutRes.sftpSessionId}:file:${mutRes.planId}:${mutRes.sourcePath}`,
-        hostId: mutRes.hostId,
-        hostSessionId: mutRes.hostSessionId,
-        sftpSessionId: mutRes.sftpSessionId,
-        path: mutRes.sourcePath,
-        saveOpId,
-        jobId: null,
-        planId: mutRes.planId,
-        reservationId: mutRes.reservationId,
-        expectedDestinationDisplay: mutRes.destinationPath
-          ? canonicalDisplayPath(mutRes.destinationPath)
-          : null,
-        source: 'fileMutation',
-        terminalOutcomeUnknown,
-        reason,
-      });
+      const entriesToRetain: Omit<RetainedHostMutationProtection, 'createdAtMs'>[] = [
+        {
+          key: `${mutRes.hostId}:${mutRes.hostSessionId}:${mutRes.sftpSessionId}:file:${mutRes.planId}:${mutRes.sourcePath}`,
+          hostId: mutRes.hostId,
+          hostSessionId: mutRes.hostSessionId,
+          sftpSessionId: mutRes.sftpSessionId,
+          path: mutRes.sourcePath,
+          saveOpId,
+          jobId: null,
+          planId: mutRes.planId,
+          reservationId: mutRes.reservationId,
+          expectedDestinationDisplay: mutRes.destinationPath
+            ? canonicalDisplayPath(mutRes.destinationPath)
+            : null,
+          source: 'fileMutation',
+          terminalOutcomeUnknown,
+          reason,
+        },
+      ];
       if (mutRes.destinationPath && mutRes.destinationPath !== mutRes.sourcePath) {
-        recordRetainedHostUnresolvedMutation({
+        entriesToRetain.push({
           key: `${mutRes.hostId}:${mutRes.hostSessionId}:${mutRes.sftpSessionId}:filedest:${mutRes.planId}:${mutRes.destinationPath}`,
           hostId: mutRes.hostId,
           hostSessionId: mutRes.hostSessionId,
@@ -2147,11 +2333,14 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           reason,
         });
       }
+      const tokenId = mutRes.capacityTokenId ?? null;
+      mutRes.capacityTokenId = null;
+      convertReservedCapacityToRetained(mutRes.hostId, tokenId, entriesToRetain);
       if (mountedRef.current) {
         setProtectedWorkVersion((version) => version + 1);
       }
     },
-    [recordRetainedHostUnresolvedMutation],
+    [convertReservedCapacityToRetained],
   );
 
   const beginFileMutationExecution = useCallback(
@@ -2176,24 +2365,23 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           reason: 'Cannot execute file operation because the SFTP session is no longer active.',
         };
       }
-      const conflictSrc = findConflictingFileMutation(owner, input.sourcePath);
+      const conflictSrc = findConflictingMutationProtection(owner, input.sourcePath);
       if (conflictSrc) {
         return {
           ok: false,
-          reason:
-            conflictSrc.planId === 'host-overflow'
-              ? `Cannot ${input.operation}: retained unresolved-mutation protection reached capacity on this host.`
-              : conflictSrc.planId === 'global-capacity'
-                ? `Cannot ${input.operation}: global retained unresolved-mutation host capacity is saturated across other hosts.`
-                : `Another ${conflictSrc.operation} operation is already in progress or unresolved on "${canonicalDisplayPath(conflictSrc.sourcePath)}".`,
+          reason: formatMutationProtectionReason(conflictSrc, input.operation, input.sourcePath),
         };
       }
       if (input.destinationPath !== undefined) {
-        const conflictDest = findConflictingFileMutation(owner, input.destinationPath);
+        const conflictDest = findConflictingMutationProtection(owner, input.destinationPath);
         if (conflictDest) {
           return {
             ok: false,
-            reason: `Another ${conflictDest.operation} operation overlaps destination "${canonicalDisplayPath(input.destinationPath)}".`,
+            reason: formatMutationProtectionReason(
+              conflictDest,
+              input.operation,
+              input.destinationPath,
+            ),
           };
         }
       }
@@ -2205,13 +2393,18 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           reason: 'Too many concurrent file operations are active. Wait for pending operations to finish.',
         };
       }
+      const reservationId = nextRequestId();
       const requiredSlots =
         input.destinationPath !== undefined && input.destinationPath !== input.sourcePath ? 2 : 1;
-      const capacityCheck = canAdmitHostMutationCapacity(owner.hostId, requiredSlots);
+      const capacityCheck = acquireMutationCapacity(
+        owner.hostId,
+        requiredSlots,
+        'fileMutation',
+        `file:${reservationId}`,
+      );
       if (!capacityCheck.ok) {
         return { ok: false, reason: capacityCheck.reason };
       }
-      const reservationId = nextRequestId();
       activeFileMutationReservationsRef.current.set(reservationId, {
         reservationId,
         operation: input.operation,
@@ -2222,10 +2415,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         sourcePath: input.sourcePath,
         ...(input.destinationPath !== undefined ? { destinationPath: input.destinationPath } : {}),
         phase: input.initialPhase ?? 'reserved',
+        capacityTokenId: capacityCheck.tokenId,
       });
       return { ok: true, reservationId };
     },
-    [canAdmitHostMutationCapacity, findConflictingFileMutation, isSessionLive],
+    [acquireMutationCapacity, findConflictingMutationProtection, isSessionLive],
   );
 
   const markFileMutationDispatched = useCallback(
@@ -2258,10 +2452,14 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           `Files view unmounted while ${active.operation} was in flight.`,
           false,
         );
+      } else if (active.capacityTokenId) {
+        const tokenId = active.capacityTokenId;
+        active.capacityTokenId = null;
+        releaseMutationCapacity(active.hostId, tokenId);
       }
       activeFileMutationReservationsRef.current.delete(reservationId);
     },
-    [retainDispatchedFileMutation],
+    [releaseMutationCapacity, retainDispatchedFileMutation],
   );
 
   const settleFileMutationExecution = useCallback(
@@ -2295,7 +2493,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
 
       if (resolution.outcome === 'confirmed' || resolution.outcome === 'knownNonExecution') {
         if (active) {
+          const tokenId = active.capacityTokenId ?? null;
+          active.capacityTokenId = null;
           activeFileMutationReservationsRef.current.delete(reservationId);
+          releaseMutationCapacity(owner.hostId, tokenId);
         }
         const bucket = retainedHostUnresolvedByHostRef.current.get(owner.hostId);
         if (bucket) {
@@ -2314,9 +2515,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               changed = true;
             }
           }
-          if (bucket.entries.size === 0 && !bucket.overflowed) {
-            retainedHostUnresolvedByHostRef.current.delete(owner.hostId);
-          }
+          pruneEmptyHostBucketIfUnused(owner.hostId);
           if (changed && mountedRef.current) {
             setProtectedWorkVersion((version) => version + 1);
           }
@@ -2342,11 +2541,20 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             sourcePath,
             ...(destinationPath !== undefined ? { destinationPath } : {}),
             phase: 'dispatched',
+            capacityTokenId: active?.capacityTokenId ?? null,
           },
           reason,
           true,
         );
+        if (active) {
+          active.capacityTokenId = null;
+        }
       } else {
+        if (active?.capacityTokenId) {
+          const tokenId = active.capacityTokenId;
+          active.capacityTokenId = null;
+          releaseMutationCapacity(owner.hostId, tokenId);
+        }
         const bucket = retainedHostUnresolvedByHostRef.current.get(owner.hostId);
         if (bucket) {
           let changed = false;
@@ -2373,7 +2581,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         activeFileMutationReservationsRef.current.delete(reservationId);
       }
     },
-    [retainDispatchedFileMutation],
+    [pruneEmptyHostBucketIfUnused, releaseMutationCapacity, retainDispatchedFileMutation],
   );
 
   const endFileMutationExecution = useCallback(
@@ -2386,10 +2594,14 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           `File ${active.operation} ended without confirmed settlement.`,
           true,
         );
+      } else if (active.capacityTokenId) {
+        const tokenId = active.capacityTokenId;
+        active.capacityTokenId = null;
+        releaseMutationCapacity(active.hostId, tokenId);
       }
       activeFileMutationReservationsRef.current.delete(reservationId);
     },
-    [retainDispatchedFileMutation],
+    [releaseMutationCapacity, retainDispatchedFileMutation],
   );
 
   const recordHostUnresolvedFileMutation = useCallback(
@@ -2443,10 +2655,22 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const hasUnresolvedMutationFence = useCallback(
     (owner: SessionOwnerTuple, path: string): boolean => {
       if (!isSessionLive(owner)) return false;
-      const key = mutationDestinationKey(owner.hostId, owner.hostSessionId, owner.id, path);
-      return unresolvedMutationFencesRef.current.has(key);
+      for (const fence of unresolvedMutationFencesRef.current.values()) {
+        if (
+          fence.hostId === owner.hostId &&
+          isSessionLive({
+            hostId: fence.hostId,
+            hostSessionId: fence.hostSessionId,
+            id: fence.sftpSessionId,
+          }) &&
+          pathsConflictConservatively(path, fence.path)
+        ) {
+          return true;
+        }
+      }
+      return findApplicableRetainedProtection(owner.hostId, path) !== null;
     },
-    [isSessionLive],
+    [findApplicableRetainedProtection, isSessionLive],
   );
 
   const commitExternalEdit = useCallback(
@@ -2463,7 +2687,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       if (
         closeAdmissionFrozenRef.current ||
         !isSessionLive(owner) ||
-        findConflictingFileMutation(owner, reserved.path) !== null ||
+        findConflictingMutationProtection(owner, reserved.path) !== null ||
         hasActiveEditAuthority(owner, reserved.path) ||
         isFenceBudgetExhausted()
       ) {
@@ -2481,7 +2705,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
       return true;
     },
-    [findConflictingFileMutation, hasActiveEditAuthority, isFenceBudgetExhausted, isSessionLive],
+    [findConflictingMutationProtection, hasActiveEditAuthority, isFenceBudgetExhausted, isSessionLive],
   );
 
   const reserveExternalEdit = useCallback(
@@ -2489,7 +2713,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       if (
         closeAdmissionFrozenRef.current ||
         !isSessionLive(owner) ||
-        findConflictingFileMutation(owner, path) !== null ||
+        findConflictingMutationProtection(owner, path) !== null ||
         hasActiveEditAuthority(owner, path) ||
         isFenceBudgetExhausted()
       ) {
@@ -2507,12 +2731,17 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
       return reservationId;
     },
-    [findConflictingFileMutation, hasActiveEditAuthority, isFenceBudgetExhausted, isSessionLive],
+    [findConflictingMutationProtection, hasActiveEditAuthority, isFenceBudgetExhausted, isSessionLive],
   );
 
   const releaseExternalEdit = useCallback((id: string) => {
     const removedReservation = externalReservationsRef.current.delete(id);
     const prevExt = externalEditsRef.current.get(id);
+    if (prevExt?.capacityTokenId) {
+      const tokenId = prevExt.capacityTokenId;
+      prevExt.capacityTokenId = null;
+      releaseMutationCapacity(prevExt.hostId, tokenId);
+    }
     externalEditsRef.current.delete(id);
     const removedDirty = externalDirtyIdsRef.current.delete(id);
     if (prevExt?.phase === 'transferring') {
@@ -2521,7 +2750,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     if ((removedReservation || prevExt || removedDirty) && mountedRef.current) {
       setProtectedWorkVersion((version) => version + 1);
     }
-  }, [syncExternalTransferCount]);
+  }, [releaseMutationCapacity, syncExternalTransferCount]);
 
   const abandonExternalEdit = useCallback(
     (
@@ -2582,7 +2811,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       if (
         closeAdmissionFrozenRef.current ||
         !isSessionLive(owner) ||
-        findConflictingFileMutation(owner, path) !== null ||
+        findConflictingMutationProtection(owner, path) !== null ||
         hasActiveEditAuthority(owner, path) ||
         isFenceBudgetExhausted()
       ) {
@@ -2597,7 +2826,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
       return true;
     },
-    [findConflictingFileMutation, hasActiveEditAuthority, isFenceBudgetExhausted, isSessionLive],
+    [findConflictingMutationProtection, hasActiveEditAuthority, isFenceBudgetExhausted, isSessionLive],
   );
 
   const settleExternalSave = useCallback(
@@ -2619,6 +2848,8 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       const jobId = options?.jobId ?? ext.activeJobId;
       const expectedDestinationDisplay =
         options?.expectedDestinationDisplay ?? ext.expectedDestinationDisplay;
+      const tokenId = ext.capacityTokenId ?? null;
+      ext.capacityTokenId = null;
       if (jobId) {
         settledJobHistoryRef.current.record(jobId, outcome);
       }
@@ -2654,6 +2885,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             {
               expectedDestinationDisplay: expectedDestinationDisplay ?? null,
               terminalOutcomeUnknown: terminalUnknown,
+              capacityTokenId: tokenId,
             },
           );
         } else {
@@ -2663,21 +2895,25 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             owner.id,
             ext.path,
           );
-          recordRetainedHostUnresolvedMutation({
-            key: `${fenceKey}:${saveOpId}`,
-            hostId: owner.hostId,
-            hostSessionId: owner.hostSessionId,
-            sftpSessionId: owner.id,
-            path: ext.path,
-            saveOpId,
-            jobId: jobId ?? null,
-            expectedDestinationDisplay:
-              expectedDestinationDisplay ?? (jobId ? canonicalDisplayPath(ext.path) : null),
-            source: 'editorSave',
-            terminalOutcomeUnknown: terminalUnknown,
-            reason: unknownReason,
-          });
+          convertReservedCapacityToRetained(owner.hostId, tokenId, [
+            {
+              key: `${fenceKey}:${saveOpId}`,
+              hostId: owner.hostId,
+              hostSessionId: owner.hostSessionId,
+              sftpSessionId: owner.id,
+              path: ext.path,
+              saveOpId,
+              jobId: jobId ?? null,
+              expectedDestinationDisplay:
+                expectedDestinationDisplay ?? (jobId ? canonicalDisplayPath(ext.path) : null),
+              source: 'editorSave',
+              terminalOutcomeUnknown: terminalUnknown,
+              reason: unknownReason,
+            },
+          ]);
         }
+      } else {
+        releaseMutationCapacity(owner.hostId, tokenId);
       }
       if (wasTransferring) {
         syncExternalTransferCount();
@@ -2687,10 +2923,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
     },
     [
+      convertReservedCapacityToRetained,
       isSessionLive,
       recordConfirmedSaveInvalidation,
-      recordRetainedHostUnresolvedMutation,
       recordUnresolvedMutationFence,
+      releaseMutationCapacity,
       syncExternalTransferCount,
     ],
   );
@@ -2717,11 +2954,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return { ok: false, reason: 'The SFTP session is no longer active.' };
       }
       if (kind !== 'cancellingPlan') {
-        const conflictingMutation = findConflictingFileMutation(owner, ext.path);
-        if (conflictingMutation) {
+        const conflictingProtection = findConflictingMutationProtection(owner, ext.path);
+        if (conflictingProtection) {
           return {
             ok: false,
-            reason: `Cannot start ${kind} for "${canonicalDisplayPath(ext.path)}": a ${conflictingMutation.operation} operation is in progress or unresolved on "${canonicalDisplayPath(conflictingMutation.sourcePath)}".`,
+            reason: formatMutationProtectionReason(conflictingProtection, kind, ext.path),
           };
         }
       }
@@ -2743,16 +2980,25 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       if (kind === 'executing' && ext.phase !== 'awaitingApproval' && ext.phase !== 'idle') {
         return { ok: false, reason: 'Save approval state is no longer current.' };
       }
-      if (kind === 'executing') {
-        const capacityCheck = canAdmitHostMutationCapacity(owner.hostId, 1);
-        if (!capacityCheck.ok) {
-          return { ok: false, reason: capacityCheck.reason };
-        }
-      }
       const saveOpId =
         kind === 'executing'
           ? ++nextSaveOpIdRef.current
           : ext.activeSaveOpId ?? ++nextSaveOpIdRef.current;
+      if (kind === 'executing') {
+        const capacityCheck = acquireMutationCapacity(
+          owner.hostId,
+          1,
+          'externalSave',
+          `ext:${externalDocumentId}:${saveOpId}`,
+        );
+        if (!capacityCheck.ok) {
+          return { ok: false, reason: capacityCheck.reason };
+        }
+        if (ext.capacityTokenId) {
+          releaseMutationCapacity(owner.hostId, ext.capacityTokenId);
+        }
+        ext.capacityTokenId = capacityCheck.tokenId;
+      }
       ext.phase = kind;
       ext.activeSaveOpId = saveOpId;
       if (meta?.planId !== undefined) {
@@ -2770,7 +3016,13 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
       return { ok: true, saveOpId };
     },
-    [canAdmitHostMutationCapacity, findConflictingFileMutation, hasUnresolvedMutationFence, isSessionLive],
+    [
+      acquireMutationCapacity,
+      findConflictingMutationProtection,
+      hasUnresolvedMutationFence,
+      isSessionLive,
+      releaseMutationCapacity,
+    ],
   );
 
   const setExternalApprovalPending = useCallback(
@@ -2803,6 +3055,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       if (!ext) return;
       if (expectedPhase && ext.phase !== expectedPhase) return;
       const wasTransferring = ext.phase === 'transferring';
+      const tokenId = ext.capacityTokenId ?? null;
+      ext.capacityTokenId = null;
+      if (tokenId) {
+        releaseMutationCapacity(ext.hostId, tokenId);
+      }
       ext.phase = 'idle';
       ext.activeSaveOpId = null;
       ext.activePlanId = null;
@@ -2815,7 +3072,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         setProtectedWorkVersion((version) => version + 1);
       }
     },
-    [syncExternalTransferCount],
+    [releaseMutationCapacity, syncExternalTransferCount],
   );
 
   const bindExternalTransferJob = useCallback(
@@ -2892,7 +3149,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         isSessionLive(newOwner) &&
         sameSessionOwnerTuple(oldOwner, newOwner) &&
         newDocument.path === oldDocument.path &&
-        findConflictingFileMutation(newOwner, newDocument.path) === null &&
+        findConflictingMutationProtection(newOwner, newDocument.path) === null &&
         !hasUnresolvedMutationFence(newOwner, newDocument.path);
 
       if (!validTarget) {
@@ -2929,7 +3186,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     },
     [
       fenceOrDiscardAbandonedAuthority,
-      findConflictingFileMutation,
+      findConflictingMutationProtection,
       hasUnresolvedMutationFence,
       isSessionLive,
       syncExternalTransferCount,
@@ -2957,6 +3214,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           reason:
             'The remote text editor closed before an in-flight save could settle.',
         });
+      } else if (ext?.capacityTokenId) {
+        const tokenId = ext.capacityTokenId;
+        ext.capacityTokenId = null;
+        releaseMutationCapacity(ext.hostId, tokenId);
       }
       const ambiguousAuthority = Boolean(
         wasInFlight ||
@@ -2979,7 +3240,13 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         setProtectedWorkVersion((version) => version + 1);
       }
     },
-    [fenceOrDiscardAbandonedAuthority, hasUnresolvedMutationFence, settleExternalSave, syncExternalTransferCount],
+    [
+      fenceOrDiscardAbandonedAuthority,
+      hasUnresolvedMutationFence,
+      releaseMutationCapacity,
+      settleExternalSave,
+      syncExternalTransferCount,
+    ],
   );
 
   const unregisterExternalEdit = useCallback(
@@ -2995,6 +3262,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           reason:
             'The remote text editor closed before an in-flight save could settle.',
         });
+      } else if (ext?.capacityTokenId) {
+        const tokenId = ext.capacityTokenId;
+        ext.capacityTokenId = null;
+        releaseMutationCapacity(ext.hostId, tokenId);
       }
       externalEditsRef.current.delete(externalDocumentId);
       const removedDirty = externalDirtyIdsRef.current.delete(externalDocumentId);
@@ -3005,7 +3276,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         setProtectedWorkVersion((version) => version + 1);
       }
     },
-    [settleExternalSave, syncExternalTransferCount],
+    [releaseMutationCapacity, settleExternalSave, syncExternalTransferCount],
   );
 
   const setExternalEditDirty = useCallback((externalDocumentId: string, dirty: boolean) => {
@@ -3339,10 +3610,25 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       const retainedHostProtectionOverflow = retainedBucket?.overflowed === true;
       const retainedHostProtectionOverflowReason = retainedBucket?.overflowReason ?? null;
       const retainedHostReservedSlots = getHostReservedMutationSlots(owner.hostId);
+      const hostHasOccupiedBucket = Boolean(
+        retainedBucket &&
+          (retainedBucket.entries.size > 0 ||
+            retainedBucket.activeReservations.size > 0 ||
+            retainedBucket.overflowed),
+      );
+      const hostHasRetainedBucket = Boolean(
+        retainedBucket && (retainedBucket.entries.size > 0 || retainedBucket.overflowed),
+      );
+      const occupiedHostCount = countOccupiedCapacityHosts();
+      const retainedHostBucketCount = countRetainedHostBuckets();
+      const globalHostCapacityFull =
+        !hostHasOccupiedBucket &&
+        (globalHostCapacityInvariantViolatedRef.current ||
+          occupiedHostCount >= MAX_TRACKED_RETAINED_MUTATION_HOSTS);
       const globalRetainedHostCapacityFull =
-        !retainedBucket &&
-        (globalRetainedHostCapacitySaturatedRef.current ||
-          retainedHostUnresolvedByHostRef.current.size >= MAX_TRACKED_RETAINED_MUTATION_HOSTS);
+        !hostHasRetainedBucket &&
+        (globalHostCapacityInvariantViolatedRef.current ||
+          retainedHostBucketCount >= MAX_TRACKED_RETAINED_MUTATION_HOSTS);
       return {
         documents: sessionDocs,
         pendingOpens: sessionPendingOpens,
@@ -3359,9 +3645,13 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         retainedHostReservedSlots,
         retainedHostCapacityLimit: MAX_RETAINED_HOST_UNRESOLVED_MUTATIONS,
         globalRetainedHostCapacityFull,
+        globalHostCapacityFull,
+        globalOccupiedHostCapacityCount: occupiedHostCount,
+        globalHostCapacityLimit: MAX_TRACKED_RETAINED_MUTATION_HOSTS,
+        globalHostCapacityInvariantViolated: globalHostCapacityInvariantViolatedRef.current,
       };
     },
-    [getHostReservedMutationSlots],
+    [countOccupiedCapacityHosts, countRetainedHostBuckets, getHostReservedMutationSlots],
   );
 
   const getHostProtectedWork = useCallback(
@@ -3642,7 +3932,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       const activeAttempt = activeSaveAttemptByTabRef.current.get(target.id);
       if (activeAttempt) {
         activeAttempt.phase = 'settled';
+        const tokenId = activeAttempt.capacityTokenId ?? null;
+        activeAttempt.capacityTokenId = null;
         activeSaveAttemptByTabRef.current.delete(target.id);
+        releaseMutationCapacity(activeAttempt.session.hostId, tokenId);
       }
       const auth = effectiveTabAuthority(target);
       if (auth) {
@@ -3682,7 +3975,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         bumpHistoryRevision();
       }
     },
-    [bumpHistoryRevision, bumpTabGen, fenceOrDiscardAbandonedAuthority],
+    [bumpHistoryRevision, bumpTabGen, fenceOrDiscardAbandonedAuthority, releaseMutationCapacity],
   );
 
   const closeDocument = useCallback(
@@ -3833,6 +4126,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       for (const [tabId, attempt] of activeSaveAttemptByTabRef.current.entries()) {
         if (attempt.session.hostId === hostId) {
           attempt.phase = 'settled';
+          attempt.capacityTokenId = null;
           retireHostSessionKeys(hostId, attempt.session.hostSessionId, attempt.session.id);
           activeSaveAttemptByTabRef.current.delete(tabId);
         }
@@ -3892,7 +4186,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       if (prunedMutationFences) syncMutationFenceState();
       retainedHostUnresolvedByHostRef.current.delete(hostId);
       if (retainedHostUnresolvedByHostRef.current.size === 0) {
-        globalRetainedHostCapacitySaturatedRef.current = false;
+        globalHostCapacityInvariantViolatedRef.current = false;
       }
       for (const [sessionKey, bucket] of confirmedDirInvalidationsBySessionRef.current.entries()) {
         if (bucket.owner.hostId === hostId || sessionKey.startsWith(`${hostId}:`)) {
@@ -4139,6 +4433,8 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
 
       const tabBefore = documentsRef.current.find((doc) => doc.id === attempt.tabId);
+      const tokenId = attempt.capacityTokenId ?? null;
+      attempt.capacityTokenId = null;
       attempt.phase = 'settled';
       attempt.outcome = outcome;
       activeSaveAttemptByTabRef.current.delete(attempt.tabId);
@@ -4147,10 +4443,12 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
 
       if (!tabBefore || tabBefore.activeSaveOpId !== attempt.saveOpId) {
+        releaseMutationCapacity(attempt.session.hostId, tokenId);
         return;
       }
 
       if (outcome === 'confirmed') {
+        releaseMutationCapacity(attempt.session.hostId, tokenId);
         const savedAt = new Date().toISOString();
         const refreshGen = bumpTabGen(attempt.tabId);
         const settledRecord: LastSettledSaveRecord = {
@@ -4312,6 +4610,9 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         });
       }
       if (outcome === 'outcomeUnknown') {
+        const terminalUnknown =
+          details?.terminalOutcomeUnknown ??
+          (attempt.jobId === null || details?.errorCode === 'outcomeUnknown');
         if (isSessionLive(attempt.session)) {
           // Independent destination mutation fence survives even if the tab is later closed (DEF-04).
           recordUnresolvedMutationFence(
@@ -4322,7 +4623,8 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             message,
             {
               expectedDestinationDisplay: attempt.expectedDestinationDisplay,
-              terminalOutcomeUnknown: details?.terminalOutcomeUnknown ?? false,
+              terminalOutcomeUnknown: terminalUnknown,
+              capacityTokenId: tokenId,
             },
           );
         } else {
@@ -4332,22 +4634,26 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             attempt.session.id,
             attempt.path,
           );
-          recordRetainedHostUnresolvedMutation({
-            key: `${fenceKey}:${attempt.saveOpId}`,
-            hostId: attempt.session.hostId,
-            hostSessionId: attempt.session.hostSessionId,
-            sftpSessionId: attempt.session.id,
-            path: attempt.path,
-            saveOpId: attempt.saveOpId,
-            jobId: attempt.jobId,
-            expectedDestinationDisplay:
-              attempt.expectedDestinationDisplay ??
-              (attempt.jobId ? canonicalDisplayPath(attempt.path) : null),
-            source: 'editorSave',
-            terminalOutcomeUnknown: details?.terminalOutcomeUnknown ?? false,
-            reason: message,
-          });
+          convertReservedCapacityToRetained(attempt.session.hostId, tokenId, [
+            {
+              key: `${fenceKey}:${attempt.saveOpId}`,
+              hostId: attempt.session.hostId,
+              hostSessionId: attempt.session.hostSessionId,
+              sftpSessionId: attempt.session.id,
+              path: attempt.path,
+              saveOpId: attempt.saveOpId,
+              jobId: attempt.jobId,
+              expectedDestinationDisplay:
+                attempt.expectedDestinationDisplay ??
+                (attempt.jobId ? canonicalDisplayPath(attempt.path) : null),
+              source: 'editorSave',
+              terminalOutcomeUnknown: terminalUnknown,
+              reason: message,
+            },
+          ]);
         }
+      } else {
+        releaseMutationCapacity(attempt.session.hostId, tokenId);
       }
       const retainedAuth =
         liveNow && details?.retainedAuthorityOverride ? details.retainedAuthorityOverride : null;
@@ -4373,11 +4679,12 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     },
     [
       bumpTabGen,
+      convertReservedCapacityToRetained,
       isSessionLive,
       recordConfirmedSaveInvalidation,
-      recordRetainedHostUnresolvedMutation,
       recordTabHistoryVersion,
       recordUnresolvedMutationFence,
+      releaseMutationCapacity,
       runPostSaveRefresh,
       updateTab,
     ],
@@ -4469,9 +4776,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             removedOrUpdatedRetainedUnresolved = true;
           }
         }
-        if (bucket.entries.size === 0 && !bucket.overflowed) {
-          retainedHostUnresolvedByHostRef.current.delete(bucketHostId);
-        }
+        pruneEmptyHostBucketIfUnused(bucketHostId);
       }
       if (removedOrUpdatedMutationFence || removedOrUpdatedRetainedUnresolved) {
         if (removedOrUpdatedMutationFence) {
@@ -4545,7 +4850,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [settleExternalSave, settleTransferJobRecord, syncMutationFenceState],
+    [pruneEmptyHostBucketIfUnused, settleExternalSave, settleTransferJobRecord, syncMutationFenceState],
   );
 
   // Root-owned bounded transfer polling loop bound to active save attempts (Monaco & Goal 02C).
@@ -4954,21 +5259,25 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         ) {
           attempt.phase = 'settled';
           attempt.outcome = 'outcomeUnknown';
+          const tokenId = attempt.capacityTokenId ?? null;
+          attempt.capacityTokenId = null;
           activeSaveAttemptByTabRef.current.delete(tabId);
-          recordRetainedHostUnresolvedMutation({
-            key: `${mutationDestinationKey(attempt.session.hostId, attempt.session.hostSessionId, attempt.session.id, attempt.path)}:${attempt.saveOpId}`,
-            hostId: attempt.session.hostId,
-            hostSessionId: attempt.session.hostSessionId,
-            sftpSessionId: attempt.session.id,
-            path: attempt.path,
-            saveOpId: attempt.saveOpId,
-            jobId: attempt.jobId,
-            expectedDestinationDisplay: attempt.expectedDestinationDisplay,
-            source: 'editorSave',
-            terminalOutcomeUnknown: attempt.jobId === null,
-            reason:
-              'Connection or SFTP session changed while remote save was in flight. Verify remote content before mutating this path.',
-          });
+          convertReservedCapacityToRetained(attempt.session.hostId, tokenId, [
+            {
+              key: `${mutationDestinationKey(attempt.session.hostId, attempt.session.hostSessionId, attempt.session.id, attempt.path)}:${attempt.saveOpId}`,
+              hostId: attempt.session.hostId,
+              hostSessionId: attempt.session.hostSessionId,
+              sftpSessionId: attempt.session.id,
+              path: attempt.path,
+              saveOpId: attempt.saveOpId,
+              jobId: attempt.jobId,
+              expectedDestinationDisplay: attempt.expectedDestinationDisplay,
+              source: 'editorSave',
+              terminalOutcomeUnknown: attempt.jobId === null,
+              reason:
+                'Connection or SFTP session changed while remote save was in flight. Verify remote content before mutating this path.',
+            },
+          ]);
           if (attempt.jobId) {
             settledJobHistoryRef.current.record(attempt.jobId, 'outcomeUnknown');
           }
@@ -4995,6 +5304,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               `Connection or SFTP session changed while ${mutRes.operation} was in flight. Verify remote state before mutating this path.`,
               false,
             );
+          } else if (mutRes.capacityTokenId) {
+            const tokenId = mutRes.capacityTokenId;
+            mutRes.capacityTokenId = null;
+            releaseMutationCapacity(mutRes.hostId, tokenId);
           }
           activeFileMutationReservationsRef.current.delete(resId);
         }
@@ -5036,22 +5349,29 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         if (!stillLive) {
           const wasExecutingOrTransferring =
             ext.phase === 'executing' || ext.phase === 'transferring';
+          const tokenId = ext.capacityTokenId ?? null;
+          ext.capacityTokenId = null;
           if (wasExecutingOrTransferring) {
+            const wasAlreadyUnknown = ext.outcomeUnknown;
             ext.outcomeUnknown = true;
-            recordRetainedHostUnresolvedMutation({
-              key: `${mutationDestinationKey(ext.hostId, ext.hostSessionId, ext.sftpSessionId, ext.path)}:${ext.activeSaveOpId ?? ext.id}`,
-              hostId: ext.hostId,
-              hostSessionId: ext.hostSessionId,
-              sftpSessionId: ext.sftpSessionId,
-              path: ext.path,
-              saveOpId: ext.activeSaveOpId ?? 0,
-              jobId: ext.activeJobId,
-              expectedDestinationDisplay: ext.expectedDestinationDisplay,
-              source: 'editorSave',
-              terminalOutcomeUnknown: ext.outcomeUnknown || ext.activeJobId === null,
-              reason:
-                'Connection or SFTP session changed while quick-editor save was in flight.',
-            });
+            convertReservedCapacityToRetained(ext.hostId, tokenId, [
+              {
+                key: `${mutationDestinationKey(ext.hostId, ext.hostSessionId, ext.sftpSessionId, ext.path)}:${ext.activeSaveOpId ?? ext.id}`,
+                hostId: ext.hostId,
+                hostSessionId: ext.hostSessionId,
+                sftpSessionId: ext.sftpSessionId,
+                path: ext.path,
+                saveOpId: ext.activeSaveOpId ?? 0,
+                jobId: ext.activeJobId,
+                expectedDestinationDisplay: ext.expectedDestinationDisplay,
+                source: 'editorSave',
+                terminalOutcomeUnknown: wasAlreadyUnknown || ext.activeJobId === null,
+                reason:
+                  'Connection or SFTP session changed while quick-editor save was in flight.',
+              },
+            ]);
+          } else if (tokenId) {
+            releaseMutationCapacity(ext.hostId, tokenId);
           }
           if (ext.activeJobId && wasExecutingOrTransferring) {
             settledJobHistoryRef.current.record(ext.activeJobId, 'outcomeUnknown');
@@ -5153,7 +5473,8 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       bumpHistoryRevision,
       bumpTabGen,
       commitDocuments,
-      recordRetainedHostUnresolvedMutation,
+      convertReservedCapacityToRetained,
+      releaseMutationCapacity,
       retainDispatchedFileMutation,
       retireHostSessionKeys,
       syncExternalTransferCount,
@@ -5204,7 +5525,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return null;
       }
 
-      const conflictingFileMutation = findConflictingFileMutation(session, path);
+      const conflictingFileMutation = findActiveFileMutationConflict(session, path);
       if (conflictingFileMutation) {
         if (mountedRef.current) {
           setErrorsByHost((current) => ({
@@ -5280,7 +5601,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           !mountedRef.current ||
           entry.cancelled ||
           editOpenStartedDuringAwait ||
-          findConflictingFileMutation(session, path) !== null ||
+          findActiveFileMutationConflict(session, path) !== null ||
           !sessionMatchesLive ||
           !sameSessionTuple(result, {
             hostId: session.hostId,
@@ -5372,7 +5693,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       clearHostError,
       commitActiveByHost,
       commitDocuments,
-      findConflictingFileMutation,
+      findActiveFileMutationConflict,
       isSessionLive,
       recordTabHistoryVersion,
       syncPendingState,
@@ -5420,9 +5741,13 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         }
         return null;
       }
-      const conflictingMutationBeforePromo = findConflictingFileMutation(session, target.path);
+      const conflictingMutationBeforePromo = findConflictingMutationProtection(session, target.path);
       if (conflictingMutationBeforePromo) {
-        const message = `Cannot edit "${canonicalDisplayPath(target.path)}": a ${conflictingMutationBeforePromo.operation} operation is in progress on "${canonicalDisplayPath(conflictingMutationBeforePromo.sourcePath)}".`;
+        const message = formatMutationProtectionReason(
+          conflictingMutationBeforePromo,
+          'edit',
+          target.path,
+        );
         updateTab(documentId, (doc) => ({ ...doc, editError: message }));
         if (mountedRef.current) {
           setErrorsByHost((current) => ({ ...current, [session.hostId]: message }));
@@ -5476,11 +5801,12 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               ) &&
               item.path === target.path,
           );
+        const conflictingAfterPromo = findConflictingMutationProtection(session, target.path);
         if (
           !mountedRef.current ||
           pendingEdit.cancelled ||
           hasExternalConflict ||
-          findConflictingFileMutation(session, target.path) !== null ||
+          conflictingAfterPromo !== null ||
           opGenByTabRef.current.get(documentId) !== promoGen ||
           !currentTab ||
           currentTab.disconnected ||
@@ -5496,6 +5822,24 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             result.path,
             'staleCleanupRequired',
           );
+          if (mountedRef.current && currentTab && conflictingAfterPromo !== null) {
+            const conflictMsg = formatMutationProtectionReason(
+              conflictingAfterPromo,
+              'edit',
+              target.path,
+            );
+            updateTab(documentId, (doc) =>
+              doc.editState === 'openingForEdit'
+                ? {
+                    ...doc,
+                    editable: false,
+                    editState: doc.disconnected ? 'disconnected' : 'readOnly',
+                    editError: conflictMsg,
+                  }
+                : doc,
+            );
+            setErrorsByHost((current) => ({ ...current, [session.hostId]: conflictMsg }));
+          }
           return null;
         }
 
@@ -5579,7 +5923,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       bumpTabGen,
       commitDocuments,
       fenceOrDiscardAbandonedAuthority,
-      findConflictingFileMutation,
+      findConflictingMutationProtection,
       hasActiveEditAuthority,
       isFenceBudgetExhausted,
       isSessionLive,
@@ -5637,12 +5981,16 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         }
         return null;
       }
-      const conflictingMutationBeforeOpen = findConflictingFileMutation(session, path);
+      const conflictingMutationBeforeOpen = findConflictingMutationProtection(session, path);
       if (conflictingMutationBeforeOpen) {
         if (mountedRef.current) {
           setErrorsByHost((current) => ({
             ...current,
-            [session.hostId]: `Cannot edit "${canonicalDisplayPath(path)}": a ${conflictingMutationBeforeOpen.operation} operation is in progress on "${canonicalDisplayPath(conflictingMutationBeforeOpen.sourcePath)}".`,
+            [session.hostId]: formatMutationProtectionReason(
+              conflictingMutationBeforeOpen,
+              'edit',
+              path,
+            ),
           }));
         }
         return null;
@@ -5742,7 +6090,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           result.path !== path ||
           documentsRef.current.length >= MAX_READONLY_DOCUMENTS ||
           otherEditConflict ||
-          findConflictingFileMutation(session, path) !== null
+          findConflictingMutationProtection(session, path) !== null
         ) {
           fenceOrDiscardAbandonedAuthority(
             { hostId: result.hostId, hostSessionId: result.hostSessionId, id: result.sftpSessionId },
@@ -5837,7 +6185,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       commitActiveByHost,
       commitDocuments,
       fenceOrDiscardAbandonedAuthority,
-      findConflictingFileMutation,
+      findConflictingMutationProtection,
       hasActiveEditAuthority,
       isFenceBudgetExhausted,
       isSessionLive,
@@ -6032,11 +6380,15 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         }));
         return null;
       }
-      const conflictingMutationBeforeSavePrep = findConflictingFileMutation(session, target.path);
+      const conflictingMutationBeforeSavePrep = findConflictingMutationProtection(session, target.path);
       if (conflictingMutationBeforeSavePrep) {
         updateTab(documentId, (doc) => ({
           ...doc,
-          editError: `Cannot prepare save for "${canonicalDisplayPath(target.path)}": a ${conflictingMutationBeforeSavePrep.operation} operation is in progress on "${canonicalDisplayPath(conflictingMutationBeforeSavePrep.sourcePath)}".`,
+          editError: formatMutationProtectionReason(
+            conflictingMutationBeforeSavePrep,
+            'prepare save for',
+            target.path,
+          ),
         }));
         return null;
       }
@@ -6073,7 +6425,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           current.editDocumentId !== editDocumentId ||
           current.editState !== 'savePreparation' ||
           !isSessionLive(owner) ||
-          findConflictingFileMutation(owner, current.path) !== null ||
+          findConflictingMutationProtection(owner, current.path) !== null ||
           current.bufferGeneration !== snapshotGeneration ||
           current.baselineText !== baselineText ||
           current.draftText !== snapshotText
@@ -6169,7 +6521,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return null;
       }
     },
-    [bumpTabGen, findConflictingFileMutation, isSessionLive, recordTabHistoryVersion, updateTab],
+    [bumpTabGen, findConflictingMutationProtection, isSessionLive, recordTabHistoryVersion, updateTab],
   );
 
   const cancelSavePreparation = useCallback(
@@ -6304,7 +6656,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return null;
       }
 
-      const conflictingMutationBeforeExecute = findConflictingFileMutation(session, target.path);
+      const conflictingMutationBeforeExecute = findConflictingMutationProtection(session, target.path);
       if (conflictingMutationBeforeExecute) {
         bestEffortDiscardPlan(pending.session, pending.plan.id);
         updateTab(documentId, (doc) => ({
@@ -6315,12 +6667,22 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             : doc.dirty
               ? 'editableModified'
               : 'editableClean',
-          editError: `Cannot execute save for "${canonicalDisplayPath(target.path)}": a ${conflictingMutationBeforeExecute.operation} operation is in progress on "${canonicalDisplayPath(conflictingMutationBeforeExecute.sourcePath)}".`,
+          editError: formatMutationProtectionReason(
+            conflictingMutationBeforeExecute,
+            'save',
+            target.path,
+          ),
         }));
         return null;
       }
 
-      const capacityBeforeExecute = canAdmitHostMutationCapacity(session.hostId, 1);
+      const saveOpId = ++nextSaveOpIdRef.current;
+      const capacityBeforeExecute = acquireMutationCapacity(
+        session.hostId,
+        1,
+        'monacoSave',
+        `monaco:${saveOpId}`,
+      );
       if (!capacityBeforeExecute.ok) {
         bestEffortDiscardPlan(pending.session, pending.plan.id);
         updateTab(documentId, (doc) => ({
@@ -6351,7 +6713,6 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             }
           : null);
 
-      const saveOpId = ++nextSaveOpIdRef.current;
       const attempt: SaveAttemptRecord = {
         saveOpId,
         tabId: documentId,
@@ -6368,6 +6729,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         consecutivePollErrors: 0,
         missingJobPolls: 0,
         lastPollSeq: pollSeqRef.current,
+        capacityTokenId: capacityBeforeExecute.tokenId,
       };
       activeSaveAttemptByTabRef.current.set(documentId, attempt);
       bumpTabGen(documentId);
@@ -6457,9 +6819,9 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
     },
     [
+      acquireMutationCapacity,
       bumpTabGen,
-      canAdmitHostMutationCapacity,
-      findConflictingFileMutation,
+      findConflictingMutationProtection,
       isSessionLive,
       settleSaveAttempt,
       settleTransferJobRecord,
@@ -6518,7 +6880,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         }));
         return null;
       }
-      const conflictingMutationBeforeReload = findConflictingFileMutation(session, target.path);
+      const conflictingMutationBeforeReload = findActiveFileMutationConflict(session, target.path);
       if (conflictingMutationBeforeReload) {
         updateTab(documentId, (doc) => ({
           ...doc,
@@ -6560,7 +6922,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         owner.id,
         target.path,
       );
-      const destinationMutationFenced = unresolvedMutationFencesRef.current.has(reloadDestKey);
+      const destinationMutationFenced =
+        unresolvedMutationFencesRef.current.has(reloadDestKey) ||
+        hasUnresolvedMutationFence(owner, target.path) ||
+        findApplicableRetainedProtection(owner.hostId, target.path) !== null;
       const isEditableReload =
         !destinationMutationFenced &&
         (target.editable ||
@@ -6686,7 +7051,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
 
       const afterDiscardTab = documentsRef.current.find((doc) => doc.id === documentId);
-      const conflictingMutationAfterDiscard = findConflictingFileMutation(owner, target.path);
+      const conflictingMutationAfterDiscard = findActiveFileMutationConflict(owner, target.path);
       if (
         !mountedRef.current ||
         reloadOp.superseded ||
@@ -6711,7 +7076,12 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return null;
       }
 
-      if (isEditableReload) {
+      const fencedAfterDiscard =
+        unresolvedMutationFencesRef.current.has(reloadDestKey) ||
+        hasUnresolvedMutationFence(owner, target.path) ||
+        findApplicableRetainedProtection(owner.hostId, target.path) !== null;
+
+      if (isEditableReload && !fencedAfterDiscard) {
         try {
           const fresh = await filesApi.openText(owner, target.path);
           releaseReloadRecord();
@@ -6721,7 +7091,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             id: fresh.sftpSessionId,
           };
           const currentAfterAwait = documentsRef.current.find((doc) => doc.id === documentId);
-          const conflictingMutationAfterOpen = findConflictingFileMutation(owner, target.path);
+          const conflictingMutationAfterOpen = findConflictingMutationProtection(owner, target.path);
           if (
             !mountedRef.current ||
             reloadOp.superseded ||
@@ -6745,7 +7115,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
                 ...doc,
                 reloadPending: false,
                 editState: fallbackRestoreState(doc),
-                editError: `Cannot reload "${canonicalDisplayPath(target.path)}": a ${conflictingMutationAfterOpen.operation} operation started on "${canonicalDisplayPath(conflictingMutationAfterOpen.sourcePath)}".`,
+                editError: formatMutationProtectionReason(
+                  conflictingMutationAfterOpen,
+                  'reload',
+                  target.path,
+                ),
               }));
             }
             return null;
@@ -6848,7 +7222,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         ) {
           return null;
         }
-        const stillFenced = unresolvedMutationFencesRef.current.has(reloadDestKey);
+        const stillFenced =
+          unresolvedMutationFencesRef.current.has(reloadDestKey) ||
+          hasUnresolvedMutationFence(owner, target.path) ||
+          findApplicableRetainedProtection(owner.hostId, target.path) !== null;
         const nextDocs = documentsRef.current.map((doc): ReadOnlyDocumentTab => {
           if (doc.id !== documentId) return doc;
           return {
@@ -6910,7 +7287,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return committedRo;
       } catch (reason) {
         releaseReloadRecord();
-        const stillFenced = unresolvedMutationFencesRef.current.has(reloadDestKey);
+        const stillFenced =
+          unresolvedMutationFencesRef.current.has(reloadDestKey) ||
+          hasUnresolvedMutationFence(owner, target.path) ||
+          findApplicableRetainedProtection(owner.hostId, target.path) !== null;
         updateTab(documentId, (doc) =>
           opGenByTabRef.current.get(documentId) === reloadGen
             ? {
@@ -6933,7 +7313,10 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       bumpTabGen,
       commitDocuments,
       fenceOrDiscardAbandonedAuthority,
-      findConflictingFileMutation,
+      findActiveFileMutationConflict,
+      findApplicableRetainedProtection,
+      findConflictingMutationProtection,
+      hasUnresolvedMutationFence,
       isFenceBudgetExhausted,
       isSessionLive,
       recordAuthorityFence,
@@ -7316,7 +7699,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         restoringDocumentsRef.current.delete(documentId);
       }
     },
-    [hasUnresolvedMutationFence, isSessionLive, recordTabHistoryVersion, updateTab],
+    [findConflictingMutationProtection, hasUnresolvedMutationFence, isSessionLive, recordTabHistoryVersion, updateTab],
   );
 
   const findBlockingUnreleasedAuthority = useCallback(
@@ -7651,7 +8034,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return null;
       }
 
-      const conflictingMutationBeforeRecovery = findConflictingFileMutation(owner, target.path);
+      const conflictingMutationBeforeRecovery = findConflictingMutationProtection(owner, target.path);
       if (conflictingMutationBeforeRecovery) {
         const conflictState: ConflictRecoveryState = {
           recoveryId,
@@ -7672,7 +8055,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           mergeResult: null,
           resolutionDraft: INITIAL_CONFLICT_RESOLUTION_DRAFT,
           failureKind: 'mutationFenceBlocked',
-          failureMessage: `Conflict recovery is blocked while a ${conflictingMutationBeforeRecovery.operation} operation is in progress or unresolved on "${canonicalDisplayPath(conflictingMutationBeforeRecovery.sourcePath)}".`,
+          failureMessage: formatMutationProtectionReason(
+            conflictingMutationBeforeRecovery,
+            'start conflict recovery for',
+            target.path,
+          ),
           startedAt,
         };
         updateTab(documentId, (doc) => ({
@@ -8014,7 +8401,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           owner,
           target.path,
         );
-        const postDiscardMutationConflict = findConflictingFileMutation(owner, target.path);
+        const postDiscardMutationConflict = findConflictingMutationProtection(owner, target.path);
         if (
           !mountedRef.current ||
           closeAdmissionFrozenRef.current ||
@@ -8039,7 +8426,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               clearCancelledRecovery();
             } else if (opGenByTabRef.current.get(documentId) === recoveryGen) {
               if (postDiscardMutationConflict !== null) {
-                const blockedMsg = `Conflict recovery was blocked because a ${postDiscardMutationConflict.operation} operation started on "${canonicalDisplayPath(postDiscardMutationConflict.sourcePath)}".`;
+                const blockedMsg = formatMutationProtectionReason(
+                  postDiscardMutationConflict,
+                  'continue conflict recovery for',
+                  target.path,
+                );
                 updateTab(documentId, (doc) => ({
                   ...doc,
                   conflictRecovery: {
@@ -8098,7 +8489,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             owner,
             target.path,
           );
-          const postOpenMutationConflict = findConflictingFileMutation(owner, target.path);
+          const postOpenMutationConflict = findConflictingMutationProtection(owner, target.path);
           const identityValid =
             mountedRef.current &&
             !closeAdmissionFrozenRef.current &&
@@ -8150,7 +8541,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
                     'Fresh remote content cannot be loaded safely within local buffer bounds.')
                   : failureKind === 'mutationFenceBlocked'
                     ? postOpenMutationConflict !== null
-                      ? `Conflict recovery was blocked because a ${postOpenMutationConflict.operation} operation started on "${canonicalDisplayPath(postOpenMutationConflict.sourcePath)}".`
+                      ? formatMutationProtectionReason(
+                          postOpenMutationConflict,
+                          'complete conflict recovery for',
+                          target.path,
+                        )
                       : 'Conflict recovery was blocked because an unresolved mutation fence became active.'
                     : failureKind === 'authorityCleanupFailed'
                       ? 'Conflict recovery was blocked because another authority cleanup is still unresolved for this remote file.'
@@ -8291,7 +8686,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       bumpTabGen,
       fenceOrDiscardAbandonedAuthority,
       findBlockingUnreleasedAuthority,
-      findConflictingFileMutation,
+      findConflictingMutationProtection,
       hasOtherLiveAuthorityForDestination,
       hasPendingRecoveryForDestination,
       hasUnresolvedMutationFence,
@@ -8352,13 +8747,21 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         }
 
         const owner = tabSession(target);
+        const applyConflictProtection = findConflictingMutationProtection(owner, target.path);
         if (
           target.editState === 'outcomeUnknown' ||
           target.lastSaveOutcome === 'outcomeUnknown' ||
-          hasUnresolvedMutationFence(owner, target.path)
+          hasUnresolvedMutationFence(owner, target.path) ||
+          applyConflictProtection !== null
         ) {
           return fail(
-            'Cannot apply conflict recovery while an unresolved save outcomeUnknown fence is active.',
+            applyConflictProtection
+              ? formatMutationProtectionReason(
+                  applyConflictProtection,
+                  'apply conflict recovery for',
+                  target.path,
+                )
+              : 'Cannot apply conflict recovery while an unresolved save outcomeUnknown fence is active.',
           );
         }
         if (
@@ -8623,7 +9026,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         applyingRecoveryRef.current.delete(documentId);
       }
     },
-    [hasUnresolvedMutationFence, isSessionLive, recordTabHistoryVersion, updateTab],
+    [findConflictingMutationProtection, hasUnresolvedMutationFence, isSessionLive, recordTabHistoryVersion, updateTab],
   );
 
   const api = useMemo<RegistryApi>(

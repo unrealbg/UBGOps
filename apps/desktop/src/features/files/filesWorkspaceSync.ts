@@ -173,6 +173,26 @@ function matchesTargetOrDescendant(
   return false;
 }
 
+function matchesTargetOrAncestorOrDescendant(
+  candidatePath: string,
+  target: FileMutationTarget,
+): boolean {
+  if (
+    isPathSameOrDescendant(candidatePath, target.sourcePath) ||
+    isPathSameOrDescendant(target.sourcePath, candidatePath)
+  ) {
+    return true;
+  }
+  if (
+    target.destinationPath &&
+    (isPathSameOrDescendant(candidatePath, target.destinationPath) ||
+      isPathSameOrDescendant(target.destinationPath, candidatePath))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Evaluates Files rename/delete admission against all live session editor,
  * legacy editor, fence, and transfer state before planning or executing a
@@ -201,7 +221,9 @@ export function evaluateFileMutationProtection({
   const retainedHostExternalEdits = snapshot.retainedHostExternalEdits ?? [];
   const retainedHostUnresolvedMutations = snapshot.retainedHostUnresolvedMutations ?? [];
   const retainedHostProtectionOverflow = snapshot.retainedHostProtectionOverflow === true;
-  const globalRetainedHostCapacityFull = snapshot.globalRetainedHostCapacityFull === true;
+  const globalHostCapacityFull =
+    snapshot.globalHostCapacityFull === true ||
+    snapshot.globalRetainedHostCapacityFull === true;
 
   if (retainedHostProtectionOverflow) {
     hasMonacoBlocker = true;
@@ -210,7 +232,7 @@ export function evaluateFileMutationProtection({
       snapshot.retainedHostProtectionOverflowReason ??
         `Cannot ${verb}: retained unresolved-mutation protection reached capacity on this host, so affected documents cannot be verified safely. Disconnect or resolve host state before retrying.`,
     );
-  } else if (globalRetainedHostCapacityFull) {
+  } else if (globalHostCapacityFull) {
     hasMonacoBlocker = true;
     addUnique(
       blockingReasons,
@@ -392,7 +414,7 @@ export function evaluateFileMutationProtection({
     }
 
     for (const retainedMutation of retainedHostUnresolvedMutations) {
-      if (!matchesTargetOrDescendant(retainedMutation.path, target)) continue;
+      if (!matchesTargetOrAncestorOrDescendant(retainedMutation.path, target)) continue;
       addUnique(affectedPaths, retainedMutation.path);
       if (retainedMutation.source === 'editorSave') {
         hasMonacoBlocker = true;
@@ -449,7 +471,7 @@ export function evaluateFileMutationProtection({
     }
 
     for (const fence of snapshot.unresolvedMutationFences) {
-      if (!matchesTargetOrDescendant(fence.path, target)) continue;
+      if (!matchesTargetOrAncestorOrDescendant(fence.path, target)) continue;
       addUnique(affectedPaths, fence.path);
       hasMonacoBlocker = true;
       addUnique(

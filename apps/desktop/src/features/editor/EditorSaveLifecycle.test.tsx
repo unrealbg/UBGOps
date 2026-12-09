@@ -464,7 +464,10 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
       .mockResolvedValueOnce(makeRemoteTextDoc('ed-1', '/etc/app.conf', 'a\n', session))
       .mockResolvedValueOnce(makeRemoteTextDoc('ed-2', '/etc/app.conf', 'remote-b\n', session))
       .mockResolvedValueOnce(makeRemoteTextDoc('ed-3', '/etc/app.conf', 'remote-c\n', session))
-      .mockResolvedValueOnce(makeRemoteTextDoc('ed-4', '/etc/app.conf', 'remote-d\n', session2));
+      .mockResolvedValueOnce(makeRemoteTextDoc('ed-4', '/etc/app-ipc.conf', 'remote-d\n', session2));
+    vi.mocked(filesApi.openReadOnly).mockResolvedValueOnce(
+      makeReadOnlyDoc('ro-unk-rec', '/etc/app.conf', 'remote-ro\n', session2),
+    );
 
     const { result } = renderHook(() => useReadOnlyEditor(), { wrapper });
     await act(async () => {
@@ -556,26 +559,42 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
       draftText: 'job-unk-edit\n',
     });
 
-    // Raw IPC error / connection loss during execute -> STRICT outcomeUnknown!
-    // Reconnecting to a new SFTP session retires the prior session's terminal outcomeUnknown fence.
+    // Reconnecting to a new SFTP session retains the prior terminal outcomeUnknown protection
+    // on /etc/app.conf (read-only reload stays non-editable; writable open is blocked).
     act(() => {
       result.current.syncHostConnection('host-1', true, session2.hostSessionId, session2.id, 2);
     });
+    const openTextCallsBefore = vi.mocked(filesApi.openText).mock.calls.length;
     await act(async () => {
-      await result.current.reloadDocument(tabId, session2, { allowDirtyDiscard: true });
+      const reloadedReadOnly = await result.current.reloadDocument(tabId, session2, { allowDirtyDiscard: true });
+      expect(reloadedReadOnly?.editable).toBe(false);
+      expect(reloadedReadOnly?.editState).toBe('outcomeUnknown');
+      expect(await result.current.openEditableDocument(session2, '/etc/app.conf')).toBeNull();
+    });
+    expect(vi.mocked(filesApi.openText).mock.calls.length).toBe(openTextCallsBefore);
+    await act(async () => {
+      expect(result.current.closeDocument(tabId, { confirmDiscard: true })).toBe(true);
+    });
+
+    // Raw IPC error / connection loss during execute on a separate clean path -> STRICT outcomeUnknown!
+    let ipcTabId = '';
+    await act(async () => {
+      const ipcTab = await result.current.openEditableDocument(session2, '/etc/app-ipc.conf');
+      expect(ipcTab).not.toBeNull();
+      ipcTabId = ipcTab!.id;
     });
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
-      makePlan('plan-ipc', '/etc/app.conf', session2),
+      makePlan('plan-ipc', '/etc/app-ipc.conf', session2),
     );
     vi.mocked(filesApi.execute).mockRejectedValueOnce(new Error('IPC channel closed'));
     await act(async () => {
-      result.current.updateEditableBuffer(tabId, 'ambiguous-edit\n');
+      result.current.updateEditableBuffer(ipcTabId, 'ambiguous-edit\n');
     });
     await act(async () => {
-      await result.current.prepareSave(tabId, session2);
+      await result.current.prepareSave(ipcTabId, session2);
     });
     await act(async () => {
-      await result.current.executeSave(tabId, session2);
+      await result.current.executeSave(ipcTabId, session2);
     });
     expect(result.current.documents[0]).toMatchObject({
       editState: 'outcomeUnknown',
@@ -586,12 +605,12 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
     // Normal close refused during outcomeUnknown; explicit discard confirmation allowed
     let closedNormal = true;
     await act(async () => {
-      closedNormal = result.current.closeDocument(tabId);
+      closedNormal = result.current.closeDocument(ipcTabId);
     });
     expect(closedNormal).toBe(false);
     expect(result.current.documents).toHaveLength(1);
     await act(async () => {
-      expect(result.current.closeDocument(tabId, { confirmDiscard: true })).toBe(true);
+      expect(result.current.closeDocument(ipcTabId, { confirmDiscard: true })).toBe(true);
     });
     expect(result.current.documents).toHaveLength(0);
   });

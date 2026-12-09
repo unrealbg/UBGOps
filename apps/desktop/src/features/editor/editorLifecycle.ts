@@ -75,6 +75,7 @@ export interface SaveAttemptRecord {
   consecutivePollErrors: number;
   missingJobPolls: number;
   lastPollSeq: number;
+  capacityTokenId?: string | null;
 }
 
 export interface ExternalEditRecord {
@@ -94,6 +95,7 @@ export interface ExternalEditRecord {
   missingJobPolls: number;
   lastPollSeq: number;
   outcomeUnknown: boolean;
+  capacityTokenId?: string | null;
 }
 
 export interface PostSaveRefreshRecord {

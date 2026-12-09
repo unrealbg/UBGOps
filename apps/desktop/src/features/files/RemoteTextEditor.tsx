@@ -422,7 +422,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
       editorRegistry?.settleExternalSave(activeDoc.id, saveOpId, 'outcomeUnknown', {
         jobId: null,
         expectedDestinationDisplay: null,
-        terminalOutcomeUnknown: false,
+        terminalOutcomeUnknown: true,
         reason: msg,
       });
       if (mounted.current && !retired.current) {
@@ -439,7 +439,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     const oldDocument = documentRef.current;
     if (editorRegistry?.hasUnresolvedMutationFence(current.session, oldDocument.path)) {
       setRevisionStale(true);
-      setError('Cannot reopen writable authority while a prior save outcome is unresolved on this file. Reconnect to clear write locks.');
+      setError('Cannot reopen writable authority while a prior mutation outcome is unresolved on this path.');
       return;
     }
     const opStart = editorRegistry?.beginExternalOperation(oldDocument.id, 'reloading');

@@ -1134,7 +1134,11 @@ function FilesWorkspaceInner({
     const precheckSession = owner();
     const reservationId = registry.reserveExternalEdit(precheckSession, entry.path);
     if (!reservationId) {
-      setError('This file already has an active editable Monaco session. Close or save it before opening the modal editor.');
+      setError(
+        registry.hasUnresolvedMutationFence(precheckSession, entry.path)
+          ? `Cannot edit "${canonicalDisplayPath(entry.path)}": an unresolved remote mutation protection is still active on this host.`
+          : 'This file already has an active editable Monaco session. Close or save it before opening the modal editor.',
+      );
       return;
     }
     openingEditorGuard.current = true;
