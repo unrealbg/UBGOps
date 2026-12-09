@@ -30,8 +30,10 @@ export function CommandPalette({
   terminalMonitoringOpen = false,
   workspaceVisible,
   maximizedPane = null,
+  canNewTerminal = false,
   onSelectHost,
   onSelectSection,
+  onShowAllHosts,
   onAddHost,
   onToggleSidebar,
   onToggleTerminalFocus,
@@ -42,6 +44,7 @@ export function CommandPalette({
   onShowThreePane,
   onToggleMaximizePane,
   onRestoreSplit,
+  onNewTerminal,
 }: {
   open: boolean;
   onClose: () => void;
@@ -57,8 +60,10 @@ export function CommandPalette({
   terminalMonitoringOpen?: boolean;
   workspaceVisible?: WorkspaceVisibility;
   maximizedPane?: WorkspacePaneId | null;
+  canNewTerminal?: boolean;
   onSelectHost: (id: string | null) => void;
   onSelectSection: (section: WorkspaceSection) => void;
+  onShowAllHosts?: () => void;
   onAddHost: () => void;
   onToggleSidebar: () => void;
   onToggleTerminalFocus: () => void;
@@ -69,6 +74,7 @@ export function CommandPalette({
   onShowThreePane?: () => void;
   onToggleMaximizePane?: (pane: WorkspacePaneId) => void;
   onRestoreSplit?: () => void;
+  onNewTerminal?: () => void;
 }) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -141,6 +147,10 @@ export function CommandPalette({
       icon: 'overview',
       keywords: 'all hosts workspace inventory list',
       run: () => {
+        if (onShowAllHosts) {
+          onShowAllHosts();
+          return;
+        }
         onSelectHost(null);
         onSelectSection('overview');
       },
@@ -254,6 +264,18 @@ export function CommandPalette({
           },
         );
       }
+      if (onNewTerminal) {
+        items.push({
+          id: 'action:new-terminal',
+          category: 'Workspace Layout',
+          label: 'New terminal',
+          detail: canNewTerminal ? 'Open a new SSH terminal session' : 'Connect this host first',
+          icon: 'plus',
+          keywords: 'new terminal shell pty open',
+          disabled: !canNewTerminal,
+          run: onNewTerminal,
+        });
+      }
       items.push({
         id: 'action:workspace-focus',
         category: 'Workspace Layout',
@@ -307,13 +329,16 @@ export function CommandPalette({
     return items;
   }, [
     activeSection,
+    canNewTerminal,
     editorFocus,
     hosts,
     maximizedPane,
     onAddHost,
+    onNewTerminal,
     onRestoreSplit,
     onSelectHost,
     onSelectSection,
+    onShowAllHosts,
     onShowThreePane,
     onToggleMaximizePane,
     onToggleSidebar,

@@ -143,7 +143,13 @@ function FilesWorkspaceInner({
   const [transfers, setTransfers] = useState<TransferJob[]>([]);
   const [editor, setEditor] = useState<RemoteTextDocument | null>(null);
   const [openingEditor, setOpeningEditor] = useState(false);
+  const [legacyTransferActive, setLegacyTransferActive] = useState(false);
+  const [legacyEditorGuardActive, setLegacyEditorGuardActive] = useState(false);
+  const [planningFileOpCount, setPlanningFileOpCount] = useState(0);
   const openingEditorGuard = useRef(false);
+  const planningFileOpCountRef = useRef(0);
+  const legacyEditorGuardRef = useRef(false);
+  const dialogRef = useRef<EntryDialog>(null);
   const mounted = useRef(true);
   const visibleNow = useRef(visible);
   useLayoutEffect(() => { visibleNow.current = visible; }, [visible]);
@@ -174,6 +180,68 @@ function FilesWorkspaceInner({
   const stale = coordinator.sftpStale || !listingMatchesCurrentSftp;
   const canMutate = connected && ownsConnection && !stale && !loading;
   const liveApproval = connected && ownsConnection && approval && sftp && sameSftpSession(approval.session, sftp) ? approval : null;
+  const filesGuardActive = Boolean(
+    liveApproval || dialog || planningFileOpCount > 0 || legacyEditorGuardActive,
+  );
+
+  useLayoutEffect(() => {
+    dialogRef.current = dialog;
+  }, [dialog]);
+
+  useLayoutEffect(() => {
+    onLegacyModalGuardChange?.(filesGuardActive);
+  }, [filesGuardActive, onLegacyModalGuardChange]);
+
+  useEffect(
+    () => () => {
+      onLegacyModalGuardChange?.(false);
+    },
+    [onLegacyModalGuardChange],
+  );
+
+  const reportFilesGuardNow = useCallback(
+    (forcedActive?: boolean) => {
+      const active =
+        forcedActive ||
+        Boolean(
+          approvalRef.current ||
+            dialogRef.current ||
+            planningFileOpCountRef.current > 0 ||
+            legacyEditorGuardRef.current,
+        );
+      onLegacyModalGuardChange?.(active);
+    },
+    [onLegacyModalGuardChange],
+  );
+
+  const beginPlanningFileOp = useCallback(() => {
+    planningFileOpCountRef.current += 1;
+    setPlanningFileOpCount((count) => count + 1);
+    onLegacyModalGuardChange?.(true);
+  }, [onLegacyModalGuardChange]);
+
+  const endPlanningFileOp = useCallback(() => {
+    planningFileOpCountRef.current = Math.max(0, planningFileOpCountRef.current - 1);
+    setPlanningFileOpCount((count) => Math.max(0, count - 1));
+  }, []);
+
+  const openEntryDialog = useCallback(
+    (next: Exclude<EntryDialog, null>) => {
+      dialogRef.current = next;
+      onLegacyModalGuardChange?.(true);
+      setDialog(next);
+    },
+    [onLegacyModalGuardChange],
+  );
+
+  const handleLegacyEditorGuardChange = useCallback(
+    (active: boolean) => {
+      legacyEditorGuardRef.current = active;
+      setLegacyEditorGuardActive(active);
+      reportFilesGuardNow(active);
+    },
+    [reportFilesGuardNow],
+  );
 
   useLayoutEffect(() => {
     activeSession.current = sftp;
@@ -210,6 +278,7 @@ function FilesWorkspaceInner({
     if (approvalRef.current) discardStale(approvalRef.current.session, approvalRef.current.plans);
     const next = { session, generation, plans };
     approvalRef.current = next;
+    onLegacyModalGuardChange?.(true);
     setApproval(next);
   }
 
@@ -319,13 +388,13 @@ function FilesWorkspaceInner({
   }, [loadDirectory, sftp, visible]);
 
   useEffect(() => {
-    if (!visible || !connected) return;
+    if ((!visible && !legacyTransferActive) || !connected) return;
     let active = true;
     const poll = () => { void filesApi.transfers(host.id).then((value) => { if (active) setTransfers(value); }).catch(() => undefined); };
     poll();
     const timer = window.setInterval(poll, 500);
     return () => { active = false; window.clearInterval(timer); };
-  }, [host.id, visible, connected]);
+  }, [host.id, visible, legacyTransferActive, connected]);
 
   const entries = useMemo(() => {
     const query = filter.toLocaleLowerCase();
@@ -352,17 +421,20 @@ function FilesWorkspaceInner({
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
     setError(null);
+    beginPlanningFileOp();
     try {
       session = owner(); generation = approvalGeneration.current; const target = listing?.path; if (!target) return;
       const grant = await filesApi.chooseUploadFiles(session); if (!grant) return;
       if (!isCurrent(session, generation)) { void filesApi.discardGrant(session, grant.id).catch(() => undefined); return; }
       publishPlans(session, generation, [await filesApi.planUpload(session, grant.id, target, conflictPolicy)]);
     } catch (reason) { if (session && isCurrent(session, generation)) setError(applicationError(reason).message); }
+    finally { endPlanningFileOp(); }
   }
   async function download() {
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
     setError(null);
+    beginPlanningFileOp();
     try {
       session = owner(); generation = approvalGeneration.current;
       const paths = selectedEntries.filter((entry) => entry.kind === 'file').map((entry) => entry.path); if (!paths.length) return;
@@ -370,12 +442,14 @@ function FilesWorkspaceInner({
       if (!isCurrent(session, generation)) { void filesApi.discardGrant(session, grant.id).catch(() => undefined); return; }
       publishPlans(session, generation, [await filesApi.planDownload(session, grant.id, paths, conflictPolicy)]);
     } catch (reason) { if (session && isCurrent(session, generation)) setError(applicationError(reason).message); }
+    finally { endPlanningFileOp(); }
   }
   async function prepareDelete() {
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
     setError(null);
     const next: FileOperationPlan[] = [];
+    beginPlanningFileOp();
     try {
       session = owner(); generation = approvalGeneration.current;
       for (const entry of selectedEntries) {
@@ -386,12 +460,13 @@ function FilesWorkspaceInner({
     } catch (reason) {
       if (session) discardStale(session, next);
       if (session && isCurrent(session, generation)) setError(applicationError(reason).message);
-    }
+    } finally { endPlanningFileOp(); }
   }
   async function prepareEntryDialog() {
     setError(null);
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
+    beginPlanningFileOp();
     try {
       session = owner(); generation = approvalGeneration.current; if (!dialog || !listing) return;
       const plan = dialog.type === 'mkdir'
@@ -400,6 +475,7 @@ function FilesWorkspaceInner({
       if (isCurrent(session, generation)) setDialog(null);
       publishPlans(session, generation, [plan]);
     } catch (reason) { if (session && isCurrent(session, generation)) setError(applicationError(reason).message); }
+    finally { endPlanningFileOp(); }
   }
   async function executePlans() {
     if (!visibleNow.current) return;
@@ -523,10 +599,12 @@ function FilesWorkspaceInner({
   async function retry(job: TransferJob) {
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
+    beginPlanningFileOp();
     try {
       session = owner(); generation = approvalGeneration.current;
       publishPlans(session, generation, [await filesApi.planRetry(session, job.id)]);
     } catch (reason) { if (session && isCurrent(session, generation)) setError(applicationError(reason).message); }
+    finally { endPlanningFileOp(); }
   }
   const currentPath = listing?.path ?? null;
   const parentPath = currentPath ? parentRemotePath(currentPath) : null;
@@ -641,12 +719,42 @@ function FilesWorkspaceInner({
             {currentPath}
           </span>
         )}
-        <div className="files-session">{sftp ? `SFTP v${sftp.protocolVersion}` : connected ? 'Opening SFTP…' : 'Disconnected'}</div>
+        <div className="files-session">{sftp ? `SFTP v${sftp.protocolVersion}` : connected ? (coordinator.opening ? 'Opening SFTP…' : 'SFTP unavailable') : 'Disconnected'}</div>
         {compact && onShowFull && <Button onClick={onShowFull}>{editorHoisted ? 'Maximize Files' : 'Open full Files view'}</Button>}
       </header>
       {!connected && <Notice>Connect this host to browse files. {listing && 'The visible listing is stale and mutations are disabled.'}<div className="notice-action"><Button onClick={onShowOverview}>Open overview</Button></div></Notice>}
-      {(stale || (!!listing && !ownsConnection)) && connected && <Notice>This listing belongs to an old connection and is read-only until refresh completes.</Notice>}
-      {displayedError && <Notice>{displayedError}</Notice>}
+      {(stale || (!!listing && !ownsConnection)) && connected && (
+        <Notice>
+          {!sftp && !coordinator.opening && !displayedError
+            ? 'SFTP channel is unavailable or retired on this connection. Retry SFTP to reacquire.'
+            : 'This listing belongs to an old connection and is read-only until refresh completes.'}
+          {!sftp && !coordinator.opening && !displayedError && (
+            <div className="notice-action">
+              <Button onClick={coordinator.retryOpen}>Retry SFTP</Button>
+            </div>
+          )}
+        </Notice>
+      )}
+      {displayedError && (
+        <Notice>
+          {displayedError}
+          <div className="notice-action">
+            {connected && coordinator.sftpError && !sftp && (
+              <Button disabled={coordinator.opening} onClick={coordinator.retryOpen}>
+                Retry SFTP
+              </Button>
+            )}
+            <Button
+              onClick={() => {
+                setError(null);
+                coordinator.clearError();
+              }}
+            >
+              Dismiss
+            </Button>
+          </div>
+        </Notice>
+      )}
       {!showReadOnlyViewer && (
         <>
       <div className="files-toolbar" aria-label="File navigation">
@@ -796,8 +904,8 @@ function FilesWorkspaceInner({
         <Button disabled={!canMutate || !!editor || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) void viewReadOnly(entry); }}>View (Read-only)</Button>
         <Button disabled={!canMutate || !!editor || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) void openInMonaco(entry); }}>Edit in Monaco</Button>
         <Button disabled={!canMutate || !!editor || openingEditor || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) void openEditor(entry); }}>Edit</Button>
-        <Button disabled={!canMutate} onClick={() => setDialog({ type: 'mkdir', value: '' })}>New directory</Button>
-        <Button disabled={!canMutate || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) setDialog({ type: 'rename', entry, value: entry.name }); }}>Rename</Button>
+        <Button disabled={!canMutate} onClick={() => openEntryDialog({ type: 'mkdir', value: '' })}>New directory</Button>
+        <Button disabled={!canMutate || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) openEntryDialog({ type: 'rename', entry, value: entry.name }); }}>Rename</Button>
         <Button variant="danger" disabled={!canMutate || selectedEntries.length === 0} onClick={() => void prepareDelete()}>Delete</Button>
         <label>Conflict <select value={conflictPolicy} onChange={(event) => setConflictPolicy(event.target.value as ConflictPolicy)}><option value="skip">Skip</option><option value="keepBoth">Keep both</option><option value="replace">Replace</option></select></label>
       </div>
@@ -815,7 +923,7 @@ function FilesWorkspaceInner({
       )}
       </div>
       )}
-      {editor && !editorHoisted ? <RemoteTextEditor initial={editor} host={host} session={sftp} connected={connected} visible={visible} transfers={transfers} onDirtyChange={handleExternalDirtyChange} onDocumentChange={(nextDocument) => setEditor(nextDocument)} onClose={() => { setEditor(null); onTextEditorOpenChange?.(false); }} onModalGuardChange={onLegacyModalGuardChange} /> : showReadOnlyViewer ? (
+      {editor && !editorHoisted ? <RemoteTextEditor initial={editor} host={host} session={sftp} connected={connected} visible={visible} transfers={transfers} onDirtyChange={handleExternalDirtyChange} onTransferActiveChange={setLegacyTransferActive} onDocumentChange={(nextDocument) => setEditor(nextDocument)} onClose={() => { setEditor(null); onTextEditorOpenChange?.(false); }} onModalGuardChange={handleLegacyEditorGuardChange} /> : showReadOnlyViewer ? (
         <ReadOnlyEditorPanel
           hostDisplayName={host.displayName}
           tabs={hostTabs}
@@ -983,12 +1091,15 @@ function FilesWorkspaceInner({
         {listing?.partial && <Notice>Partial listing: the safety cap of {listing.entryCap} entries was reached. Sorting and filtering apply only to loaded entries.</Notice>}
       </div>}
       <section className="transfer-queue" aria-label="Transfer queue" hidden={(compact && !editorHoisted) || !showTransfersQueue}><h2>Transfers</h2>{transfers.length === 0 ? <p>No transfers in this session.</p> : transfers.map((job) => <div className="transfer-row" key={job.id}><div><strong>{job.direction === 'upload' ? '↑' : '↓'} {job.sourceDisplay}</strong><span> → {job.destinationDisplay}</span></div><div><span className={`transfer-state transfer-state--${job.state}`}>{job.state}</span> <span>{formatProgress(job)}</span>{['queued','preparing','transferring'].includes(job.state) && <button onClick={() => { if (sftp) void filesApi.cancel(sftp, job.id); }}>Cancel</button>}{job.retryable && <button onClick={() => void retry(job)}>Prepare retry</button>}</div>{job.error && <span className="transfer-error">{job.error.message}</span>}</div>)}</section>
-      {editor && editorHoisted && visible && (
+      {editor && editorHoisted && (
         <div
           className="legacy-editor-backdrop"
           role="dialog"
           aria-modal="true"
           aria-label={`Legacy text editor for ${editor.path}`}
+          hidden={!visible}
+          aria-hidden={!visible || undefined}
+          inert={!visible || undefined}
         >
           <div className="legacy-editor-modal">
             <RemoteTextEditor
@@ -999,17 +1110,18 @@ function FilesWorkspaceInner({
               visible={visible}
               transfers={transfers}
               onDirtyChange={handleExternalDirtyChange}
+              onTransferActiveChange={setLegacyTransferActive}
               onDocumentChange={(nextDocument) => setEditor(nextDocument)}
               onClose={() => {
                 setEditor(null);
                 onTextEditorOpenChange?.(false);
               }}
-              onModalGuardChange={onLegacyModalGuardChange}
+              onModalGuardChange={handleLegacyEditorGuardChange}
             />
           </div>
         </div>
       )}
-      {visible && dialog && <Modal title={dialog.type === 'mkdir' ? 'Create remote directory' : 'Rename remote entry'} onClose={() => setDialog(null)}><label className="field"><span>Name</span><input autoFocus value={dialog.value} onChange={(event) => setDialog({ ...dialog, value: event.target.value })} /></label><p className="dialog-description">The operation will be prepared as an immutable plan. Rename never overwrites an existing destination.</p><div className="modal-actions"><Button onClick={() => setDialog(null)}>Cancel</Button><Button disabled={!dialog.value} onClick={() => void prepareEntryDialog()}>Review plan</Button></div></Modal>}
+      {visible && dialog && <Modal title={dialog.type === 'mkdir' ? 'Create remote directory' : 'Rename remote entry'} onClose={() => setDialog(null)}><label className="field"><span>Name</span><input autoFocus value={dialog.value} onChange={(event) => setDialog({ ...dialog, value: event.target.value })} /></label><p className="dialog-description">The operation will be prepared as an immutable plan. Rename never overwrites an existing destination.</p>{!connected && <Notice tone="warning">Host disconnected. Reconnect before planning this operation.</Notice>}<div className="modal-actions"><Button onClick={() => setDialog(null)}>Cancel</Button><Button disabled={!dialog.value || !canMutate} onClick={() => void prepareEntryDialog()}>Review plan</Button></div></Modal>}
       {visible && liveApproval && <Modal title="Approve file operation" onClose={() => { void discardPlans(); }}><p className="dialog-description">Host: <strong>{host.displayName}</strong>. This one-time approval expires at {new Date(liveApproval.plans[0]!.expiresAt).toLocaleTimeString()}.</p>{liveApproval.plans.map((plan) => <div className="file-plan" key={plan.id}><strong>{plan.kind} · {plan.risk}{plan.conflictPolicy ? ` · Conflict: ${plan.conflictPolicy}` : ''}</strong>{plan.items.map((item, index) => <div key={index}><code>{item.sourceDisplay}</code> → <code>{item.destinationDisplay}</code>{item.sizeBytes && ` · ${item.sizeBytes} bytes`}</div>)}</div>)}{liveApproval.plans.some((plan) => plan.kind === 'delete') && <Notice>Delete is permanent. Directories must be empty; symbolic links are removed without following their target.</Notice>}<div className="modal-actions"><Button onClick={() => { void discardPlans(); }}>Cancel</Button><Button variant={liveApproval.plans.some((plan) => plan.kind === 'delete') ? 'danger' : 'primary'} onClick={() => void executePlans()}>Approve and execute</Button></div></Modal>}
       {visible && properties && <Modal title="Remote properties" onClose={() => setProperties(null)}><dl className="properties"><dt>Name</dt><dd>{properties.displayName}</dd><dt>Type</dt><dd>{properties.kind}</dd><dt>Size</dt><dd>{properties.sizeBytes ?? 'Unknown'}</dd><dt>Modified</dt><dd>{properties.modifiedAt ?? 'Unknown'}</dd><dt>Permissions</dt><dd>{properties.permissions ?? 'Unknown'}</dd><dt>UID / GID</dt><dd>{properties.uid ?? 'Unknown'} / {properties.gid ?? 'Unknown'}</dd></dl><div className="modal-actions"><Button onClick={() => setProperties(null)}>Close</Button></div></Modal>}
     </section>

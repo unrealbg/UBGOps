@@ -90,6 +90,10 @@ export function useHostSftpSession({
     promise: Promise<SftpSessionInfo>;
   } | null>(null);
   const hadSessionRef = useRef(false);
+  const shouldEnsureOpenRef = useRef(shouldEnsureOpen);
+  const registryRef = useRef(registry);
+  const syncRegistryRef = useRef(syncRegistry);
+  const prevEffectOwnerKeyRef = useRef<string | null>(null);
   const backendRef = useRef({
     data: connection,
     isError: connectionIsError,
@@ -98,13 +102,16 @@ export function useHostSftpSession({
   });
 
   useLayoutEffect(() => {
+    shouldEnsureOpenRef.current = shouldEnsureOpen;
+    registryRef.current = registry;
+    syncRegistryRef.current = syncRegistry;
     backendRef.current = {
       data: connection,
       isError: connectionIsError,
       connected,
       hostSessionId,
     };
-  }, [connection, connectionIsError, connected, hostSessionId]);
+  }, [connection, connectionIsError, connected, hostSessionId, registry, shouldEnsureOpen, syncRegistry]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -124,6 +131,9 @@ export function useHostSftpSession({
   // Open / reuse SFTP on explicit demand without leaking across generations or closing on hide.
   useEffect(() => {
     if (!enabled) return;
+
+    const ownerKeyChanged = prevEffectOwnerKeyRef.current !== ownerKey;
+    prevEffectOwnerKeyRef.current = ownerKey;
 
     if (!connected) {
       generationRef.current += 1;
@@ -145,12 +155,19 @@ export function useHostSftpSession({
     }
 
     if (!shouldEnsureOpen) {
-      // Hiding Files while Editor has no open demand must NOT close an active SFTP session.
-      // Clear transient open error/loading flags only.
+      // Hiding Files while Editor has no open demand must NOT close an active SFTP session
+      // or cancel an already-dispatched same-generation open. Clear stale error on ownerKey change.
       let active = true;
       void Promise.resolve().then(() => {
         if (!active || !mountedRef.current) return;
         setOpening(false);
+        if (ownerKeyChanged) {
+          setSftp(null);
+          setSftpError(null);
+          if (hadSessionRef.current) {
+            setSftpStale(true);
+          }
+        }
       });
       return () => {
         active = false;
@@ -159,112 +176,128 @@ export function useHostSftpSession({
 
     const existing = activeSessionRef.current;
     if (existing && existing.hostId === hostId && existing.hostSessionId === hostSessionId) {
-      return;
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (!active || !mountedRef.current) return;
+        setOpening(false);
+        setSftpError(null);
+      });
+      return () => {
+        active = false;
+      };
     }
 
     const requestGeneration = generationRef.current;
     const requestOwnerKey = ownerKey;
+    const requestHostId = hostId;
+    const requestHostSessionId = hostSessionId;
 
+    let pendingOpen = openingRef.current;
     if (
-      !openingRef.current ||
-      openingRef.current.ownerKey !== requestOwnerKey ||
-      openingRef.current.generation !== requestGeneration
+      !pendingOpen ||
+      pendingOpen.ownerKey !== requestOwnerKey ||
+      pendingOpen.generation !== requestGeneration
     ) {
-      openingRef.current = {
+      const createdOpen = {
         ownerKey: requestOwnerKey,
         generation: requestGeneration,
-        promise: Promise.resolve().then(() => filesApi.open(hostId)),
+        promise: Promise.resolve().then(() => filesApi.open(requestHostId)),
       };
+      openingRef.current = createdOpen;
+      pendingOpen = createdOpen;
+
+      void createdOpen.promise
+        .then((session) => {
+          const latest = backendRef.current;
+          if (
+            !mountedRef.current ||
+            ownerKeyRef.current !== requestOwnerKey ||
+            generationRef.current !== requestGeneration
+          ) {
+            return;
+          }
+          if (
+            session.hostId !== requestHostId ||
+            session.hostSessionId !== requestHostSessionId
+          ) {
+            throw new Error('The SFTP session does not match the current connection.');
+          }
+          if (
+            !latest.isError &&
+            isChannelRetiredByBackend(session, latest.data, latest.connected, latest.hostSessionId)
+          ) {
+            if (
+              openingRef.current?.ownerKey === requestOwnerKey &&
+              openingRef.current.promise === createdOpen.promise
+            ) {
+              openingRef.current = null;
+            }
+            setOpening(false);
+            setSftp(null);
+            if (hadSessionRef.current) {
+              setSftpStale(true);
+            }
+            return;
+          }
+
+          if (
+            openingRef.current?.ownerKey === requestOwnerKey &&
+            openingRef.current.promise === createdOpen.promise
+          ) {
+            openingRef.current = null;
+          }
+          activeSessionRef.current = session;
+          hadSessionRef.current = true;
+          setHadSession(true);
+          setSftp(session);
+          setSftpStale(false);
+          setSftpError(null);
+          setOpening(false);
+          if (syncRegistryRef.current && registryRef.current) {
+            registryRef.current.syncHostConnection({
+              hostId: session.hostId,
+              connected: true,
+              hostSessionId: session.hostSessionId,
+              sftpSessionId: session.id,
+              sftpChannelState: 'active',
+              observationRevision: session.observationRevision,
+              authoritative: true,
+            });
+          }
+        })
+        .catch((reason) => {
+          // Retire this failed attempt even after hide, without evicting a newer owner or Promise.
+          if (
+            openingRef.current?.ownerKey === requestOwnerKey &&
+            openingRef.current.promise === createdOpen.promise
+          ) {
+            openingRef.current = null;
+          }
+          if (
+            !mountedRef.current ||
+            ownerKeyRef.current !== requestOwnerKey ||
+            generationRef.current !== requestGeneration
+          ) {
+            return;
+          }
+          setOpening(false);
+          if (shouldEnsureOpenRef.current) {
+            setSftpError(applicationError(reason).message);
+          }
+        });
     }
 
-    const pendingOpen = openingRef.current;
     let active = true;
 
     void Promise.resolve().then(() => {
       if (!active || !mountedRef.current) return;
+      if (openingRef.current?.promise !== pendingOpen.promise) return;
       setOpening(true);
       setSftpError(null);
       if (hadSessionRef.current) {
         setSftpStale(true);
       }
     });
-
-    void pendingOpen.promise
-      .then((session) => {
-        const latest = backendRef.current;
-        if (
-          !active ||
-          !mountedRef.current ||
-          ownerKeyRef.current !== requestOwnerKey ||
-          generationRef.current !== requestGeneration
-        ) {
-          return;
-        }
-        if (session.hostId !== hostId || session.hostSessionId !== hostSessionId) {
-          throw new Error('The SFTP session does not match the current connection.');
-        }
-        if (
-          !latest.isError &&
-          isChannelRetiredByBackend(session, latest.data, latest.connected, latest.hostSessionId)
-        ) {
-          if (
-            openingRef.current?.ownerKey === requestOwnerKey &&
-            openingRef.current.promise === pendingOpen.promise
-          ) {
-            openingRef.current = null;
-          }
-          setOpening(false);
-          setSftp(null);
-          if (hadSessionRef.current) {
-            setSftpStale(true);
-          }
-          return;
-        }
-
-        if (
-          openingRef.current?.ownerKey === requestOwnerKey &&
-          openingRef.current.promise === pendingOpen.promise
-        ) {
-          openingRef.current = null;
-        }
-        activeSessionRef.current = session;
-        hadSessionRef.current = true;
-        setHadSession(true);
-        setSftp(session);
-        setSftpStale(false);
-        setSftpError(null);
-        setOpening(false);
-        if (syncRegistry && registry) {
-          registry.syncHostConnection({
-            hostId: session.hostId,
-            connected: true,
-            hostSessionId: session.hostSessionId,
-            sftpSessionId: session.id,
-            sftpChannelState: 'active',
-            observationRevision: session.observationRevision,
-            authoritative: true,
-          });
-        }
-      })
-      .catch((reason) => {
-        // Retire this failed attempt even after hide, without evicting a newer owner or Promise.
-        if (
-          openingRef.current?.ownerKey === requestOwnerKey &&
-          openingRef.current.promise === pendingOpen.promise
-        ) {
-          openingRef.current = null;
-        }
-        if (
-          !active ||
-          !mountedRef.current ||
-          ownerKeyRef.current !== requestOwnerKey ||
-          generationRef.current !== requestGeneration
-        ) {
-          return;
-        }
-        setOpening(false);
-        setSftpError(applicationError(reason).message);
-      });
 
     return () => {
       active = false;
@@ -275,10 +308,8 @@ export function useHostSftpSession({
     hostId,
     hostSessionId,
     ownerKey,
-    registry,
     retryNonce,
     shouldEnsureOpen,
-    syncRegistry,
   ]);
 
   // Synchronize backend observation revisions & retire stale handles cleanly.
@@ -299,9 +330,11 @@ export function useHostSftpSession({
       sftp !== null && isChannelRetiredByBackend(sftp, connection, connected, hostSessionId);
 
     if (retiredByBackend) {
-      generationRef.current += 1;
-      activeSessionRef.current = null;
-      openingRef.current = null;
+      if (ownsCurrent) {
+        generationRef.current += 1;
+        activeSessionRef.current = null;
+        openingRef.current = null;
+      }
       if (syncRegistry && registry) {
         registry.syncHostConnection({
           hostId,
@@ -317,7 +350,9 @@ export function useHostSftpSession({
       void Promise.resolve().then(() => {
         if (!active || !mountedRef.current) return;
         setSftp(null);
-        setOpening(false);
+        if (ownsCurrent) {
+          setOpening(false);
+        }
         if (hadSessionRef.current) {
           setSftpStale(true);
         }
@@ -367,6 +402,7 @@ export function useHostSftpSession({
 
   const retryOpen = useCallback(() => {
     if (!connected) return;
+    generationRef.current += 1;
     activeSessionRef.current = null;
     openingRef.current = null;
     setSftpError(null);

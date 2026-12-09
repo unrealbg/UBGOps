@@ -58,7 +58,7 @@ export function TerminalPane({
   const lastSize = useRef<TerminalSize | null>(null);
   const resizeTimer = useRef<number | null>(null);
   const contextActionTaken = useRef(false);
-  const prevFocusRequestNonceRef = useRef(focusRequestNonce);
+  const lastHandledFocusNonceRef = useRef(0);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; canCopy: boolean } | null>(null);
 
   useEffect(() => {
@@ -275,11 +275,14 @@ export function TerminalPane({
   }, [onError, onSession, session.id]);
 
   useEffect(() => {
-    if (focusRequestNonce === prevFocusRequestNonceRef.current) return;
-    prevFocusRequestNonceRef.current = focusRequestNonce;
-    if (active && visible) {
-      terminalRef.current?.focus();
+    if (focusRequestNonce <= 0 || focusRequestNonce === lastHandledFocusNonceRef.current) {
+      return;
     }
+    lastHandledFocusNonceRef.current = focusRequestNonce;
+    if (stopped.current || !active || !visible) {
+      return;
+    }
+    terminalRef.current?.focus();
   }, [active, focusRequestNonce, visible]);
 
   useEffect(() => {

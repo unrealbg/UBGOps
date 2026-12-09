@@ -5089,6 +5089,10 @@ dialog.modal:has(.save-review-diff-shell) {
   background: rgba(2, 6, 15, 0.72);
 }
 
+.legacy-editor-backdrop[hidden] {
+  display: none;
+}
+
 .legacy-editor-modal {
   width: min(760px, 100%);
   max-height: 90dvh;

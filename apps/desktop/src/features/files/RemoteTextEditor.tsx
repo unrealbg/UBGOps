@@ -13,7 +13,7 @@ function documentOwner(document: RemoteTextDocument) {
   return { hostId: document.hostId, hostSessionId: document.hostSessionId, id: document.sftpSessionId };
 }
 
-export function RemoteTextEditor({ initial, host, session, connected, visible, transfers, onClose, onDirtyChange, onDocumentChange, onModalGuardChange }:
+export function RemoteTextEditor({ initial, host, session, connected, visible, transfers, onClose, onDirtyChange, onDocumentChange, onModalGuardChange, onTransferActiveChange }:
   {
     initial: RemoteTextDocument;
     host: Host;
@@ -25,6 +25,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     onDirtyChange?: (dirty: boolean) => void;
     onDocumentChange?: (document: RemoteTextDocument) => void;
     onModalGuardChange?: (active: boolean) => void;
+    onTransferActiveChange?: (active: boolean) => void;
   }) {
   const editorRegistry = useOptionalReadOnlyEditor();
   const closeFrozen = editorRegistry?.closeAdmissionFrozen ?? false;
@@ -87,7 +88,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
   const modalGuardActive = Boolean(
     approval || confirm || executing || planning || canceling || reloading,
   );
-  useEffect(() => {
+  useLayoutEffect(() => {
     onModalGuardChange?.(modalGuardActive);
   }, [modalGuardActive, onModalGuardChange]);
   useEffect(
@@ -95,6 +96,16 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
       onModalGuardChange?.(false);
     },
     [onModalGuardChange],
+  );
+  const transferActive = Boolean(jobId || executing);
+  useLayoutEffect(() => {
+    onTransferActiveChange?.(transferActive);
+  }, [onTransferActiveChange, transferActive]);
+  useEffect(
+    () => () => {
+      onTransferActiveChange?.(false);
+    },
+    [onTransferActiveChange],
   );
   const authorityLive = connected && owns(session, document);
   const destinationFenced = Boolean(
@@ -268,6 +279,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
       return;
     }
     planningGuard.current = true;
+    onModalGuardChange?.(true);
     setPlanning(true);
     const requestGeneration = ++generation.current;
     const requestText = textRef.current;
@@ -432,6 +444,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     setRevisionStale(true);
     setError(null);
     setCancelNotice(false);
+    onModalGuardChange?.(true);
     setReloading(true);
     try {
       if (pending && !discardedPlans.current.has(pending.plan.id)) {
@@ -488,7 +501,12 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
 
   function close() {
     if (isFrozenNow()) return;
-    if (dirty) { confirmationRef.current = 'close'; setConfirm('close'); return; }
+    if (dirty) {
+      confirmationRef.current = 'close';
+      onModalGuardChange?.(true);
+      setConfirm('close');
+      return;
+    }
     retire();
     onClose();
   }
@@ -522,7 +540,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
       }} /></label>
     <div className="modal-actions">
       <Button disabled={!canPlan} onClick={() => void reviewSave()}>Save / review</Button>
-      <Button disabled={closeFrozen || !connected || !session || !!jobId || executing || canceling || reloading} onClick={() => { if (dirty) { confirmationRef.current = 'reload'; setConfirm('reload'); } else void reload(); }}>Reload remote</Button>
+      <Button disabled={closeFrozen || !connected || !session || !!jobId || executing || canceling || reloading} onClick={() => { if (dirty) { confirmationRef.current = 'reload'; onModalGuardChange?.(true); setConfirm('reload'); } else void reload(); }}>Reload remote</Button>
       <Button disabled={closeFrozen || !!jobId || executing || reloading} onClick={close}>Close</Button>
     </div>
     {approval && authorityLive && <Modal title="Approve remote text save" onClose={() => { void cancelApproval(); }}>
@@ -533,8 +551,11 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     </Modal>}
     {confirm && <Modal title={confirm === 'close' ? 'Discard unsaved changes?' : 'Reload remote text?'} onClose={() => { confirmationRef.current = null; setConfirm(null); }}>
       <p>Unsaved local text will be lost.</p>
+      {confirm === 'reload' && !authorityLive && (
+        <Notice tone="warning">Host disconnected or SFTP authority expired. Reconnect before reloading from remote; your local text is preserved.</Notice>
+      )}
       <div className="modal-actions"><Button onClick={() => { confirmationRef.current = null; setConfirm(null); }}>Keep editing</Button>
-        <Button variant="danger" onClick={() => { const action = confirm; confirmationRef.current = null; setConfirm(null); if (action === 'close') { retire(); onClose(); } else void reload(); }}>Discard changes</Button></div>
+        <Button variant="danger" disabled={confirm === 'reload' && !authorityLive} onClick={() => { const action = confirm; confirmationRef.current = null; setConfirm(null); if (action === 'close') { retire(); onClose(); } else void reload(); }}>Discard changes</Button></div>
     </Modal>}
   </section>;
 }
