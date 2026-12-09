@@ -597,6 +597,7 @@
 
 .breadcrumb-host {
   min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -605,6 +606,7 @@
 
 .breadcrumb-current,
 .breadcrumbs > span:last-child {
+  flex-shrink: 0;
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
@@ -2537,10 +2539,11 @@ input[type='checkbox'] {
   position: relative;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 3px;
   min-width: 0;
   max-width: 100%;
+  overflow: visible;
   padding: 5px 8px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
@@ -2550,6 +2553,8 @@ input[type='checkbox'] {
 .files-breadcrumb {
   display: inline-flex;
   align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 148px;
   min-height: 24px;
   padding: 2px 7px;
@@ -2563,8 +2568,12 @@ input[type='checkbox'] {
   text-overflow: ellipsis;
 }
 
-.files-breadcrumb--root {
+.files-breadcrumb--root,
+.files-breadcrumb--more {
   flex-shrink: 0;
+}
+
+.files-breadcrumb--root {
   font-weight: 700;
   color: var(--accent);
 }
@@ -4963,6 +4972,26 @@ dialog.modal:has(.save-review-diff-shell) {
 .workspace-pane-badge--unknown {
   background: rgba(248, 113, 113, 0.24);
   color: #fecaca;
+}
+
+.workspace-hidden-editor-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.08);
+  color: var(--text);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.files-copy-path-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .workspace-split-shell {

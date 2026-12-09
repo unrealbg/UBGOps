@@ -23,12 +23,20 @@ import type { ProtectedWorkSnapshot } from './features/editor/editorLifecycle';
 import { ReadOnlyEditorProvider, useReadOnlyEditor } from './features/editor/ReadOnlyEditorRegistry';
 import { ReadOnlyEditorPanel, type QuickOpenRemoteFile } from './features/editor/ReadOnlyEditorPanel';
 import {
-  DEFAULT_EDITOR_FRACTION,
-  DEFAULT_LEFT_FRACTION,
   WorkspaceSplitLayout,
   type WorkspacePaneId,
   type WorkspaceVisibility,
 } from './features/workspace/WorkspaceSplitLayout';
+import {
+  clampEditorFraction,
+  clampLeftFraction,
+  loadWorkspaceLayoutPreferences,
+  sameWorkspaceLayoutPreferences,
+  sanitizeWorkspaceLayoutPreferences,
+  saveWorkspaceLayoutPreferences,
+  type PersistedWorkspaceLayoutPreferences,
+} from './features/workspace/workspaceLayoutPersistence';
+import { summarizeHostHiddenEditorState } from './features/workspace/hiddenEditorState';
 import { useHostSftpSession } from './features/workspace/useHostSftpSession';
 import {
   admitHostSwitchTransition,
@@ -69,22 +77,31 @@ interface WorkspaceHostLayoutState {
   readonly terminalVisited: boolean;
 }
 
-function createDefaultHostLayout(initialPanels: WorkspaceVisibility): WorkspaceHostLayoutState {
+function createDefaultHostLayout(
+  initialPanels: WorkspaceVisibility,
+  prefs: Pick<PersistedWorkspaceLayoutPreferences, 'leftFraction' | 'editorFraction'>,
+): WorkspaceHostLayoutState {
   return {
     requestedPanels: initialPanels,
     maximizedPane: null,
-    leftFraction: DEFAULT_LEFT_FRACTION,
-    editorFraction: DEFAULT_EDITOR_FRACTION,
+    leftFraction: prefs.leftFraction,
+    editorFraction: prefs.editorFraction,
     filesVisited: initialPanels.files,
     terminalVisited: initialPanels.terminal,
   };
 }
 
-function sectionPresetPanels(section: WorkspaceSection): WorkspaceVisibility {
+function sectionPresetPanels(
+  section: WorkspaceSection,
+  defaultPanels: WorkspaceVisibility = { files: false, editor: false, terminal: true },
+): WorkspaceVisibility {
   if (section === 'files') {
     return { files: true, editor: false, terminal: false };
   }
-  return { files: false, editor: false, terminal: true };
+  if (section === 'terminal') {
+    return { files: false, editor: false, terminal: true };
+  }
+  return defaultPanels;
 }
 
 const SECTION_LABELS: Record<WorkspaceSection, string> = {
@@ -115,6 +132,8 @@ function SshWorkspace({
   onToggleChromeFocus,
   onShowOverview,
   onUpdateLayout,
+  onPersistDefaultPanels,
+  onCommitFractions,
   onModalGuardChange,
   onRegisterNewTerminal,
 }: {
@@ -134,6 +153,8 @@ function SshWorkspace({
     hostId: string,
     updater: (current: WorkspaceHostLayoutState) => WorkspaceHostLayoutState,
   ) => void;
+  onPersistDefaultPanels: (panels: WorkspaceVisibility) => void;
+  onCommitFractions: (patch: { leftFraction?: number; editorFraction?: number }) => void;
   onModalGuardChange?: (
     hostId: string,
     guard: HostLocalGuardState,
@@ -159,10 +180,18 @@ function SshWorkspace({
   const documentsRef = useRef(editorRegistry.documents);
   const editorConfirmOpenRef = useRef(false);
   const filesGuardActiveRef = useRef(false);
+  const hostVisibleRef = useRef(hostVisible);
+  const filesToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const editorToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const terminalToggleBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useLayoutEffect(() => {
     documentsRef.current = editorRegistry.documents;
   }, [editorRegistry.documents]);
+
+  useLayoutEffect(() => {
+    hostVisibleRef.current = hostVisible;
+  }, [hostVisible]);
 
   const hostTabs = editorRegistry.documents.filter((doc) => doc.hostId === host.id);
   const hostPending = editorRegistry.pendingOpens.filter((item) => item.hostId === host.id);
@@ -170,19 +199,11 @@ function SshWorkspace({
   const activeHostTab =
     hostTabs.find((doc) => doc.id === editorRegistry.activeByHost[host.id]) ?? hostTabs[0] ?? null;
 
-  const hasDirtyTab = hostTabs.some((tab) => tab.dirty);
-  const hasSavingTab = hostTabs.some(
-    (tab) =>
-      tab.editState === 'saving' ||
-      tab.editState === 'savePreparation' ||
-      tab.editState === 'cancellingSave' ||
-      tab.activeSaveOpId !== null ||
-      tab.refreshPending,
+  const hiddenEditorSummary = summarizeHostHiddenEditorState(
+    host.id,
+    editorRegistry.documents,
+    editorRegistry.unresolvedMutationFences,
   );
-  const hasOutcomeUnknownTab = hostTabs.some(
-    (tab) => tab.editState === 'outcomeUnknown' || tab.lastSaveOutcome === 'outcomeUnknown',
-  );
-  const hasConflictTab = hostTabs.some((tab) => tab.editState === 'conflictDetected');
 
   const guardEval = evaluateHostTransitionGuard(host.id, editorRegistry.documents, {
     editorConfirmOpen,
@@ -310,6 +331,17 @@ function SshWorkspace({
     [host.id],
   );
 
+  const handleHiddenPaneHadFocus = useCallback((pane: WorkspacePaneId) => {
+    if (!hostVisibleRef.current) return;
+    if (pane === 'files') {
+      filesToggleBtnRef.current?.focus();
+    } else if (pane === 'editor') {
+      editorToggleBtnRef.current?.focus();
+    } else {
+      terminalToggleBtnRef.current?.focus();
+    }
+  }, []);
+
   const togglePanel = (pane: WorkspacePaneId) => {
     if (layoutState.maximizedPane !== null) {
       if (layoutState.maximizedPane === pane) return;
@@ -326,6 +358,7 @@ function SshWorkspace({
         filesVisited: current.filesVisited || nextPanels.files,
         terminalVisited: current.terminalVisited || nextPanels.terminal,
       }));
+      onPersistDefaultPanels(nextPanels);
       return;
     }
 
@@ -342,6 +375,7 @@ function SshWorkspace({
       filesVisited: current.filesVisited || nextPanels.files,
       terminalVisited: current.terminalVisited || nextPanels.terminal,
     }));
+    onPersistDefaultPanels(nextPanels);
   };
 
   const selectThreePane = () => {
@@ -354,6 +388,7 @@ function SshWorkspace({
       filesVisited: true,
       terminalVisited: true,
     }));
+    onPersistDefaultPanels(nextPanels);
   };
 
   const maximizePane = (pane: WorkspacePaneId) => {
@@ -422,8 +457,18 @@ function SshWorkspace({
     };
   }, [host.id, onRegisterNewTerminal, openNewTerminal]);
 
-  const revealEditor = useCallback(() => {
-    setLayoutGuardNotice(null);
+  const revealEditor = useCallback((): boolean => {
+    const nextPanels: WorkspaceVisibility = {
+      ...layoutState.requestedPanels,
+      editor: true,
+    };
+    const nextMaximized: WorkspacePaneId | null =
+      layoutState.maximizedPane !== null && layoutState.maximizedPane !== 'editor'
+        ? null
+        : layoutState.maximizedPane;
+    if (!guardTransition(nextPanels, nextMaximized)) {
+      return false;
+    }
     onUpdateLayout(host.id, (current) => ({
       ...current,
       requestedPanels: { ...current.requestedPanels, editor: true },
@@ -432,10 +477,29 @@ function SshWorkspace({
           ? null
           : current.maximizedPane,
     }));
-  }, [host.id, onUpdateLayout]);
+    return true;
+  }, [
+    guardTransition,
+    host.id,
+    layoutState.maximizedPane,
+    layoutState.requestedPanels,
+    onUpdateLayout,
+  ]);
+
+  const revealEditorAttention = useCallback(() => {
+    if (!revealEditor()) return;
+    if (hiddenEditorSummary.attentionTabId) {
+      editorRegistry.selectDocument(host.id, hiddenEditorSummary.attentionTabId);
+    }
+  }, [editorRegistry, hiddenEditorSummary.attentionTabId, host.id, revealEditor]);
 
   const revealFiles = () => {
-    if (!guardTransition({ ...layoutState.requestedPanels, files: true }, null)) return;
+    const nextPanels: WorkspaceVisibility = { ...layoutState.requestedPanels, files: true };
+    const nextMaximized: WorkspacePaneId | null =
+      layoutState.maximizedPane !== null && layoutState.maximizedPane !== 'files'
+        ? null
+        : layoutState.maximizedPane;
+    if (!guardTransition(nextPanels, nextMaximized)) return;
     onUpdateLayout(host.id, (current) => ({
       ...current,
       requestedPanels: { ...current.requestedPanels, files: true },
@@ -453,13 +517,7 @@ function SshWorkspace({
     effectivePanels.editor &&
     effectivePanels.terminal;
 
-  const editorBadgeTone = hasOutcomeUnknownTab
-    ? 'unknown'
-    : hasConflictTab || hasDirtyTab
-      ? 'dirty'
-      : hasSavingTab
-        ? 'saving'
-        : 'clean';
+  const editorBadgeTone = hiddenEditorSummary.badgeTone;
 
   return (
     <div
@@ -486,8 +544,10 @@ function SshWorkspace({
         )}
         <div className="workspace-bar-controls">
           <div className="workspace-pane-toggles" role="group" aria-label="Workspace panels">
-            <Button
-              variant={effectivePanels.files ? 'primary' : 'secondary'}
+            <button
+              ref={filesToggleBtnRef}
+              type="button"
+              className={`button button--${effectivePanels.files ? 'primary' : 'secondary'} `}
               aria-label="Files panel"
               aria-pressed={effectivePanels.files}
               disabled={isLastVisible('files') || (legacyModalGuard && effectivePanels.files)}
@@ -501,9 +561,11 @@ function SshWorkspace({
               onClick={() => togglePanel('files')}
             >
               Files
-            </Button>
-            <Button
-              variant={effectivePanels.editor ? 'primary' : 'secondary'}
+            </button>
+            <button
+              ref={editorToggleBtnRef}
+              type="button"
+              className={`button button--${effectivePanels.editor ? 'primary' : 'secondary'} `}
               aria-label="Editor panel"
               aria-pressed={effectivePanels.editor}
               disabled={isLastVisible('editor') || (editorModalGuard && effectivePanels.editor)}
@@ -517,27 +579,36 @@ function SshWorkspace({
               onClick={() => togglePanel('editor')}
             >
               Editor
-              {(hostTabs.length > 0 || hostPending.length > 0) && (
+              {(hiddenEditorSummary.openTabCount > 0 ||
+                hostPending.length > 0 ||
+                hiddenEditorSummary.unresolvedFenceCount > 0) && (
                 <span
                   className={`workspace-pane-badge workspace-pane-badge--${editorBadgeTone}`}
                   data-testid="editor-tab-indicator"
-                  data-dirty={hasDirtyTab ? 'true' : 'false'}
-                  data-unknown={hasOutcomeUnknownTab ? 'true' : 'false'}
-                  data-saving={hasSavingTab ? 'true' : 'false'}
+                  data-dirty={hiddenEditorSummary.dirtyCount > 0 ? 'true' : 'false'}
+                  data-conflict={hiddenEditorSummary.conflictCount > 0 ? 'true' : 'false'}
+                  data-unknown={hiddenEditorSummary.outcomeUnknownCount > 0 ? 'true' : 'false'}
+                  data-fenced={hiddenEditorSummary.unresolvedFenceCount > 0 ? 'true' : 'false'}
+                  data-saving={hiddenEditorSummary.savingCount > 0 ? 'true' : 'false'}
+                  data-hidden-attention={
+                    !effectivePanels.editor && hiddenEditorSummary.requiresAttention
+                      ? 'true'
+                      : 'false'
+                  }
                   title={
-                    hasOutcomeUnknownTab
-                      ? `${hostTabs.length} open (unconfirmed save outcome)`
-                      : hasDirtyTab
-                        ? `${hostTabs.length} open (unsaved changes)`
-                        : `${hostTabs.length} open`
+                    hiddenEditorSummary.summaryText
+                      ? `${hiddenEditorSummary.openTabCount} open (${hiddenEditorSummary.summaryText})`
+                      : `${hiddenEditorSummary.openTabCount} open`
                   }
                 >
-                  {hostTabs.length}
+                  {hiddenEditorSummary.openTabCount}
                 </span>
               )}
-            </Button>
-            <Button
-              variant={effectivePanels.terminal ? 'primary' : 'secondary'}
+            </button>
+            <button
+              ref={terminalToggleBtnRef}
+              type="button"
+              className={`button button--${effectivePanels.terminal ? 'primary' : 'secondary'} `}
               aria-label="Terminal panel"
               aria-pressed={effectivePanels.terminal}
               disabled={isLastVisible('terminal')}
@@ -551,7 +622,7 @@ function SshWorkspace({
               onClick={() => togglePanel('terminal')}
             >
               Terminal
-            </Button>
+            </button>
             <Button
               variant="ghost"
               aria-pressed={threePaneActive}
@@ -635,6 +706,20 @@ function SshWorkspace({
           </Notice>
         )}
 
+      {hostVisible && !effectivePanels.editor && hiddenEditorSummary.requiresAttention && (
+        <div
+          className="workspace-hidden-editor-banner"
+          role="status"
+          data-testid="hidden-editor-attention-banner"
+        >
+          <span>
+            Hidden Editor on <strong>{host.displayName}</strong>:{' '}
+            {hiddenEditorSummary.summaryText}
+          </span>
+          <Button onClick={revealEditorAttention}>Show Editor</Button>
+        </div>
+      )}
+
       {monitoringSlot}
 
       <WorkspaceSplitLayout
@@ -653,7 +738,10 @@ function SshWorkspace({
         onEditorFractionChange={(fraction) =>
           onUpdateLayout(host.id, (current) => ({ ...current, editorFraction: fraction }))
         }
+        onLeftFractionCommit={(fraction) => onCommitFractions({ leftFraction: fraction })}
+        onEditorFractionCommit={(fraction) => onCommitFractions({ editorFraction: fraction })}
         onEffectiveVisibilityChange={handleEffectiveVisibilityChange}
+        onHiddenPaneHadFocus={handleHiddenPaneHadFocus}
         filesSlot={
           layoutState.filesVisited || effectivePanels.files ? (
             <FilesWorkspace
@@ -826,12 +914,74 @@ function AppShellContent({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [section, setSection] = useState<WorkspaceSection>(initialSection);
+  const [globalLayoutPrefs, setGlobalLayoutPrefs] = useState<PersistedWorkspaceLayoutPreferences>(
+    () => loadWorkspaceLayoutPreferences(),
+  );
+  const globalLayoutPrefsRef = useRef<PersistedWorkspaceLayoutPreferences>(globalLayoutPrefs);
+  useLayoutEffect(() => {
+    globalLayoutPrefsRef.current = globalLayoutPrefs;
+  }, [globalLayoutPrefs]);
+
+  const persistGlobalLayoutPrefs = useCallback(
+    (
+      updater: (
+        current: PersistedWorkspaceLayoutPreferences,
+      ) => PersistedWorkspaceLayoutPreferences,
+    ) => {
+      const current = globalLayoutPrefsRef.current;
+      const candidate = sanitizeWorkspaceLayoutPreferences(updater(current));
+      if (sameWorkspaceLayoutPreferences(current, candidate)) {
+        return;
+      }
+      globalLayoutPrefsRef.current = candidate;
+      setGlobalLayoutPrefs(candidate);
+      saveWorkspaceLayoutPreferences(candidate);
+    },
+    [],
+  );
+
+  const persistDefaultPanels = useCallback(
+    (panels: WorkspaceVisibility) => {
+      persistGlobalLayoutPrefs((current) => ({
+        ...current,
+        defaultPanels: {
+          files: panels.files,
+          editor: panels.editor,
+          terminal: panels.terminal,
+        },
+      }));
+    },
+    [persistGlobalLayoutPrefs],
+  );
+
+  const commitGlobalFractions = useCallback(
+    (patch: { leftFraction?: number; editorFraction?: number }) => {
+      persistGlobalLayoutPrefs((current) => ({
+        ...current,
+        leftFraction:
+          patch.leftFraction !== undefined
+            ? clampLeftFraction(patch.leftFraction)
+            : current.leftFraction,
+        editorFraction:
+          patch.editorFraction !== undefined
+            ? clampEditorFraction(patch.editorFraction)
+            : current.editorFraction,
+      }));
+    },
+    [persistGlobalLayoutPrefs],
+  );
+
   const [workspaceHosts, setWorkspaceHosts] = useState<string[]>(() =>
     (initialSection === 'terminal' || initialSection === 'files') && hostId ? [hostId] : [],
   );
   const [layoutByHost, setLayoutByHost] = useState<Record<string, WorkspaceHostLayoutState>>(() =>
     (initialSection === 'terminal' || initialSection === 'files') && hostId
-      ? { [hostId]: createDefaultHostLayout(sectionPresetPanels(initialSection)) }
+      ? {
+          [hostId]: createDefaultHostLayout(
+            sectionPresetPanels(initialSection, globalLayoutPrefs.defaultPanels),
+            globalLayoutPrefs,
+          ),
+        }
       : {},
   );
   const [modalGuardByHost, setModalGuardByHost] = useState<
@@ -936,7 +1086,10 @@ function AppShellContent({
 
   const selectedHostLayout: WorkspaceHostLayoutState | null = selectedHost
     ? (layoutByHost[selectedHost.id] ??
-        createDefaultHostLayout(sectionPresetPanels(section)))
+        createDefaultHostLayout(
+          sectionPresetPanels(section, globalLayoutPrefs.defaultPanels),
+          globalLayoutPrefs,
+        ))
     : null;
 
   const getLiveHostGuard = useCallback(
@@ -970,10 +1123,12 @@ function AppShellContent({
     (
       targetHostId: string,
       updater: (current: WorkspaceHostLayoutState) => WorkspaceHostLayoutState,
-      fallbackPanels: WorkspaceVisibility = { files: false, editor: false, terminal: true },
+      fallbackPanels: WorkspaceVisibility = globalLayoutPrefsRef.current.defaultPanels,
     ) => {
       setLayoutByHost((current) => {
-        const existing = current[targetHostId] ?? createDefaultHostLayout(fallbackPanels);
+        const existing =
+          current[targetHostId] ??
+          createDefaultHostLayout(fallbackPanels, globalLayoutPrefsRef.current);
         const next = updater(existing);
         if (next === existing) return current;
         return { ...current, [targetHostId]: next };
@@ -1265,9 +1420,13 @@ function AppShellContent({
     );
     setLayoutByHost((current) => {
       if (current[targetHostId]) return current;
+      const prefs = globalLayoutPrefsRef.current;
       return {
         ...current,
-        [targetHostId]: createDefaultHostLayout(sectionPresetPanels(presetSection)),
+        [targetHostId]: createDefaultHostLayout(
+          sectionPresetPanels(presetSection, prefs.defaultPanels),
+          prefs,
+        ),
       };
     });
   }
@@ -1276,7 +1435,7 @@ function AppShellContent({
     if (nextSection !== 'terminal' && nextSection !== 'files' && nextSection !== 'overview') {
       return;
     }
-    const preset = sectionPresetPanels(nextSection);
+    const preset = sectionPresetPanels(nextSection, globalLayoutPrefsRef.current.defaultPanels);
     setWorkspaceHosts((current) =>
       current.includes(targetHostId) ? current : [...current, targetHostId],
     );
@@ -1329,7 +1488,7 @@ function AppShellContent({
 
   function selectSection(next: WorkspaceSection) {
     if (selectedHost) {
-      const targetPreset = sectionPresetPanels(next);
+      const targetPreset = sectionPresetPanels(next, globalLayoutPrefsRef.current.defaultPanels);
       const admission = admitSectionTransition(
         getLiveHostGuard(selectedHost.id),
         section,
@@ -1358,8 +1517,10 @@ function AppShellContent({
   function toggleSelectedHostPanel(pane: WorkspacePaneId) {
     if (!selectedHost) return;
     const guard = getLiveHostGuard(selectedHost.id);
+    const prefs = globalLayoutPrefsRef.current;
     const current =
-      layoutByHost[selectedHost.id] ?? createDefaultHostLayout(sectionPresetPanels(section));
+      layoutByHost[selectedHost.id] ??
+      createDefaultHostLayout(sectionPresetPanels(section, prefs.defaultPanels), prefs);
     if (current.maximizedPane !== null) {
       if (current.maximizedPane === pane) return;
       const nextPanels: WorkspaceVisibility = {
@@ -1380,6 +1541,7 @@ function AppShellContent({
         filesVisited: prev.filesVisited || nextPanels.files,
         terminalVisited: prev.terminalVisited || nextPanels.terminal,
       }));
+      persistDefaultPanels(nextPanels);
       return;
     }
     const nextPanels: WorkspaceVisibility = {
@@ -1399,6 +1561,7 @@ function AppShellContent({
       filesVisited: prev.filesVisited || nextPanels.files,
       terminalVisited: prev.terminalVisited || nextPanels.terminal,
     }));
+    persistDefaultPanels(nextPanels);
   }
 
   function showSelectedHostThreePane() {
@@ -1421,12 +1584,15 @@ function AppShellContent({
       filesVisited: true,
       terminalVisited: true,
     }));
+    persistDefaultPanels(nextPanels);
   }
 
   function toggleSelectedHostMaximizePane(pane: WorkspacePaneId) {
     if (!selectedHost) return;
+    const prefs = globalLayoutPrefsRef.current;
     const current =
-      layoutByHost[selectedHost.id] ?? createDefaultHostLayout(sectionPresetPanels(section));
+      layoutByHost[selectedHost.id] ??
+      createDefaultHostLayout(sectionPresetPanels(section, prefs.defaultPanels), prefs);
     const nextMaximized = current.maximizedPane === pane ? null : pane;
     const admission = admitPanelLayoutTransition(
       getLiveHostGuard(selectedHost.id),
@@ -1448,8 +1614,10 @@ function AppShellContent({
 
   function restoreSelectedHostSplit() {
     if (!selectedHost) return;
+    const prefs = globalLayoutPrefsRef.current;
     const current =
-      layoutByHost[selectedHost.id] ?? createDefaultHostLayout(sectionPresetPanels(section));
+      layoutByHost[selectedHost.id] ??
+      createDefaultHostLayout(sectionPresetPanels(section, prefs.defaultPanels), prefs);
     const admission = admitPanelLayoutTransition(
       getLiveHostGuard(selectedHost.id),
       current.requestedPanels,
@@ -1534,13 +1702,13 @@ function AppShellContent({
   }
 
   const showHostOverview = Boolean(selectedHost && section === 'overview');
-  const workspaceMonitoringVisible = Boolean(
+  const workspaceMonitoringMounted = Boolean(
     selectedHost &&
       isSelectedConnected &&
       (section === 'terminal' || section === 'files') &&
-      terminalMonitoringOpen &&
-      !activeChromeFocus,
+      terminalMonitoringOpen,
   );
+  const workspaceMonitoringVisible = Boolean(workspaceMonitoringMounted && !activeChromeFocus);
 
   return (
     <div
@@ -1570,7 +1738,9 @@ function AppShellContent({
               Workspace
             </button>
             <span className="breadcrumb-sep">/</span>
-            <span className="breadcrumb-host">{selectedHost?.displayName ?? 'Overview'}</span>
+            <span className="breadcrumb-host" title={selectedHost?.displayName ?? 'Overview'}>
+              {selectedHost?.displayName ?? 'Overview'}
+            </span>
             {selectedHost && (
               <>
                 <span className="breadcrumb-sep">/</span>
@@ -1683,8 +1853,12 @@ function AppShellContent({
                   hostGuard.active),
             );
             const hostLayout =
-              layoutByHost[host.id] ?? createDefaultHostLayout(sectionPresetPanels(section));
-            const showMonitoringHere = isSelected && workspaceMonitoringVisible && !hostUnified;
+              layoutByHost[host.id] ??
+              createDefaultHostLayout(
+                sectionPresetPanels(section, globalLayoutPrefs.defaultPanels),
+                globalLayoutPrefs,
+              );
+            const showMonitoringHere = isSelected && workspaceMonitoringMounted && !hostUnified;
             return (
               <SshWorkspace
                 key={host.id}
@@ -1698,20 +1872,27 @@ function AppShellContent({
                 monitoringOpen={terminalMonitoringOpen}
                 monitoringSlot={
                   showMonitoringHere ? (
-                    <LiveMonitoring
-                      key={`term-mon:${host.id}`}
-                      hostId={host.id}
-                      hostSessionId={selectedSession.data?.hostSessionId ?? null}
-                      connected
-                      visible
-                      compact
-                    />
+                    <div
+                      hidden={!workspaceMonitoringVisible}
+                      aria-hidden={!workspaceMonitoringVisible || undefined}
+                    >
+                      <LiveMonitoring
+                        key={`term-mon:${host.id}`}
+                        hostId={host.id}
+                        hostSessionId={selectedSession.data?.hostSessionId ?? null}
+                        connected
+                        visible={workspaceMonitoringVisible}
+                        compact
+                      />
+                    </div>
                   ) : null
                 }
                 onToggleMonitoring={() => setTerminalMonitoringOpen((current) => !current)}
                 onToggleChromeFocus={toggleChromeFocus}
                 onShowOverview={() => selectSection('overview')}
                 onUpdateLayout={updateHostLayout}
+                onPersistDefaultPanels={persistDefaultPanels}
+                onCommitFractions={commitGlobalFractions}
                 onModalGuardChange={handleModalGuardChange}
                 onRegisterNewTerminal={registerHostTerminalHandler}
               />
@@ -1783,7 +1964,13 @@ function AppShellContent({
         terminalMonitoringOpen={terminalMonitoringOpen}
         workspaceVisible={selectedHostLayout?.requestedPanels}
         maximizedPane={selectedHostLayout?.maximizedPane ?? null}
-        canNewTerminal={Boolean(selectedHost && isSelectedConnected)}
+        canNewTerminal={Boolean(selectedHost && isSelectedConnected && inIntegratedSection)}
+        canToggleMonitoring={Boolean(
+          selectedHost &&
+            isSelectedConnected &&
+            (section === 'terminal' || section === 'files') &&
+            !activeChromeFocus,
+        )}
         onSelectHost={selectHost}
         onSelectSection={selectSection}
         onShowAllHosts={showAllHosts}
@@ -1797,7 +1984,7 @@ function AppShellContent({
         onToggleMaximizePane={toggleSelectedHostMaximizePane}
         onRestoreSplit={restoreSelectedHostSplit}
         onNewTerminal={
-          selectedHost
+          selectedHost && inIntegratedSection
             ? () => {
                 terminalHandlersByHostRef.current[selectedHost.id]?.();
               }

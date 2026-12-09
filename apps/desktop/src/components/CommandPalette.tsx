@@ -31,6 +31,7 @@ export function CommandPalette({
   workspaceVisible,
   maximizedPane = null,
   canNewTerminal = false,
+  canToggleMonitoring = true,
   onSelectHost,
   onSelectSection,
   onShowAllHosts,
@@ -61,6 +62,7 @@ export function CommandPalette({
   workspaceVisible?: WorkspaceVisibility;
   maximizedPane?: WorkspacePaneId | null;
   canNewTerminal?: boolean;
+  canToggleMonitoring?: boolean;
   onSelectHost: (id: string | null) => void;
   onSelectSection: (section: WorkspaceSection) => void;
   onShowAllHosts?: () => void;
@@ -193,32 +195,57 @@ export function CommandPalette({
         });
       }
       if (onToggleWorkspacePanel && workspaceVisible) {
+        const visibleCount =
+          Number(workspaceVisible.files) +
+          Number(workspaceVisible.editor) +
+          Number(workspaceVisible.terminal);
+        const describePaneToggle = (pane: WorkspacePaneId, paneLabel: string) => {
+          const isMaximized = maximizedPane === pane;
+          const isLastVisible =
+            maximizedPane === null && visibleCount <= 1 && workspaceVisible[pane];
+          const isShown = isMaximized || (maximizedPane === null && workspaceVisible[pane]);
+          return {
+            label: isShown ? `Hide ${paneLabel} panel` : `Show ${paneLabel} panel`,
+            detail: isMaximized
+              ? `Currently maximized (${paneLabel})`
+              : isLastVisible
+                ? 'Cannot hide the only visible panel'
+                : `Toggle ${paneLabel} panel in workspace`,
+            disabled: isMaximized || isLastVisible,
+          };
+        };
+        const filesToggle = describePaneToggle('files', 'Files');
+        const editorToggle = describePaneToggle('editor', 'Editor');
+        const terminalToggle = describePaneToggle('terminal', 'Terminal');
         items.push(
           {
             id: 'action:toggle-files-panel',
             category: 'Workspace Layout',
-            label: workspaceVisible.files ? 'Hide Files panel' : 'Show Files panel',
-            detail: 'Toggle SFTP browser panel in workspace',
+            label: filesToggle.label,
+            detail: filesToggle.detail,
             icon: 'files',
             keywords: 'files panel toggle split',
+            disabled: filesToggle.disabled,
             run: () => onToggleWorkspacePanel('files'),
           },
           {
             id: 'action:toggle-editor-panel',
             category: 'Workspace Layout',
-            label: workspaceVisible.editor ? 'Hide Editor panel' : 'Show Editor panel',
-            detail: 'Toggle Monaco editor panel in workspace',
+            label: editorToggle.label,
+            detail: editorToggle.detail,
             icon: 'files',
             keywords: 'editor monaco panel toggle split',
+            disabled: editorToggle.disabled,
             run: () => onToggleWorkspacePanel('editor'),
           },
           {
             id: 'action:toggle-terminal-panel',
             category: 'Workspace Layout',
-            label: workspaceVisible.terminal ? 'Hide Terminal panel' : 'Show Terminal panel',
-            detail: 'Toggle SSH terminal panel in workspace',
+            label: terminalToggle.label,
+            detail: terminalToggle.detail,
             icon: 'terminal',
             keywords: 'terminal pty panel toggle split',
+            disabled: terminalToggle.disabled,
             run: () => onToggleWorkspacePanel('terminal'),
           },
         );
@@ -295,9 +322,12 @@ export function CommandPalette({
         id: 'action:terminal-monitoring',
         category: 'Monitoring',
         label: terminalMonitoringOpen ? 'Hide live monitoring' : 'Show live monitoring',
-        detail: 'Toggle the opt-in telemetry strip in workspace',
+        detail: canToggleMonitoring
+          ? 'Toggle the opt-in telemetry strip in workspace'
+          : 'Unavailable while host is disconnected or focused',
         icon: 'activity',
         keywords: 'monitoring telemetry charts cpu memory disk network',
+        disabled: !canToggleMonitoring,
         run: onToggleTerminalMonitoring,
       });
     }
@@ -330,6 +360,7 @@ export function CommandPalette({
   }, [
     activeSection,
     canNewTerminal,
+    canToggleMonitoring,
     editorFocus,
     hosts,
     maximizedPane,

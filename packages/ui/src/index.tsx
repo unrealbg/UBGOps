@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react';
 
 export function Button({
   variant = 'secondary',
@@ -38,6 +38,7 @@ export function Modal({
   wide?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
   useEffect(() => {
     const dialog = ref.current;
     const previous = document.activeElement;
@@ -52,14 +53,14 @@ export function Modal({
     <dialog
       ref={ref}
       className={`modal ${wide ? 'modal--wide' : ''}`}
-      aria-labelledby="dialog-title"
+      aria-labelledby={titleId}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
       }}
     >
       <div className="modal-heading">
-        <h2 id="dialog-title">{title}</h2>
+        <h2 id={titleId}>{title}</h2>
         <Button variant="ghost" onClick={onClose} aria-label="Close dialog">
           ×
         </Button>
@@ -72,12 +73,19 @@ export function Modal({
 export function Notice({
   children,
   tone = 'danger',
-}: {
+  className = '',
+  role,
+  ...props
+}: HTMLAttributes<HTMLDivElement> & {
   children: ReactNode;
   tone?: 'danger' | 'warning' | 'neutral';
 }) {
   return (
-    <div className={`notice notice--${tone}`} role={tone === 'neutral' ? 'status' : 'alert'}>
+    <div
+      {...props}
+      className={`notice notice--${tone}${className ? ` ${className}` : ''}`}
+      role={role ?? (tone === 'neutral' ? 'status' : 'alert')}
+    >
       {children}
     </div>
   );

@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import type {
   ConflictPolicy, FileOperationPlan, Host, RemoteEntry, RemoteTextDocument, SftpSessionInfo, TransferJob,
 } from '@ubgops/protocol';
@@ -7,9 +8,17 @@ import { applicationError, filesApi } from '../../api/client';
 import { useHostSession } from '../../api/queries';
 import { Icon } from '../../components/Icon';
 import { buildRemoteBreadcrumbs, parentRemotePath } from './remotePath';
+import {
+  buildRenameDestinationPath,
+  computeVisibleBreadcrumbs,
+  evaluateFileMutationProtection,
+  hasUnsafeClipboardPathChars,
+  type FileMutationTarget,
+} from './filesWorkspaceSync';
 import { RemoteTextEditor } from './RemoteTextEditor';
 import { ReadOnlyEditorPanel, type QuickOpenRemoteFile } from '../editor/ReadOnlyEditorPanel';
 import { sameSftpSession, useHostSftpSession, type HostSftpCoordinatorState } from '../workspace/useHostSftpSession';
+import { canonicalDisplayPath } from '../editor/editorLifecycle';
 import {
   ReadOnlyEditorProvider,
   useOptionalReadOnlyEditor,
@@ -17,7 +26,13 @@ import {
 } from '../editor/ReadOnlyEditorRegistry';
 
 type EntryDialog = { type: 'mkdir'; value: string } | { type: 'rename'; entry: RemoteEntry; value: string } | null;
-type Approval = { session: SftpSessionInfo; generation: number; plans: FileOperationPlan[] };
+type Approval = {
+  session: SftpSessionInfo;
+  generation: number;
+  plans: FileOperationPlan[];
+  protectedTargets?: readonly FileMutationTarget[];
+  openDocumentWarnings?: readonly string[];
+};
 
 function ownsPlan(session: SftpSessionInfo, plan: FileOperationPlan) {
   return session.hostId === plan.hostId && session.hostSessionId === plan.hostSessionId && session.id === plan.sftpSessionId;
@@ -37,7 +52,7 @@ export function FilesWorkspace(props: {
   onShowFull?: () => void;
   sftpCoordinator?: HostSftpCoordinatorState;
   editorHoisted?: boolean;
-  onRevealEditor?: () => void;
+  onRevealEditor?: () => boolean | void;
   onDirectorySnapshotChange?: (snapshot: { currentPath: string | null; files: QuickOpenRemoteFile[] }) => void;
   onTransfersCountChange?: (count: number) => void;
   onLegacyModalGuardChange?: (active: boolean) => void;
@@ -85,7 +100,7 @@ function FilesWorkspaceInner({
   onShowFull?: () => void;
   sftpCoordinator?: HostSftpCoordinatorState;
   editorHoisted?: boolean;
-  onRevealEditor?: () => void;
+  onRevealEditor?: () => boolean | void;
   onDirectorySnapshotChange?: (snapshot: { currentPath: string | null; files: QuickOpenRemoteFile[] }) => void;
   onTransfersCountChange?: (count: number) => void;
   onLegacyModalGuardChange?: (active: boolean) => void;
@@ -135,7 +150,11 @@ function FilesWorkspaceInner({
   const [descending, setDescending] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [blockedByMonacoEditor, setBlockedByMonacoEditor] = useState(false);
+  const [refreshError, setRefreshError] = useState<{ path: string; message: string } | null>(null);
+  const [copyStatus, setCopyStatus] = useState<{ tone: 'neutral' | 'warning'; message: string } | null>(null);
   const [breadcrumbMenuOpen, setBreadcrumbMenuOpen] = useState(false);
+  const [breadcrumbWidth, setBreadcrumbWidth] = useState(0);
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('skip');
   const [approval, setApproval] = useState<Approval | null>(null);
   const [dialog, setDialog] = useState<EntryDialog>(null);
@@ -159,10 +178,26 @@ function FilesWorkspaceInner({
   const approvalRef = useRef<Approval | null>(null);
   const loadedSessionRef = useRef<SftpSessionInfo | null>(null);
   const listingPathRef = useRef<string | null>(null);
+  const breadcrumbNavRef = useRef<HTMLElement | null>(null);
+  const breadcrumbOverflowRef = useRef<HTMLDivElement | null>(null);
+  const breadcrumbTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const breadcrumbMenuRef = useRef<HTMLDivElement | null>(null);
+  const breadcrumbMenuFocusTargetRef = useRef<'first' | 'last'>('first');
+  const lastProcessedSaveSeqRef = useRef(0);
+  const inFlightRefreshRef = useRef<{ sessionKey: string; path: string } | null>(null);
+  const queuedRefreshRef = useRef<{ session: SftpSessionInfo; sessionKey: string; path: string } | null>(null);
+  const pendingInvalidatedDirsRef = useRef<{ sessionKey: string; paths: Set<string> } | null>(null);
+  const copyStatusTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+      if (copyStatusTimerRef.current !== null) {
+        window.clearTimeout(copyStatusTimerRef.current);
+        copyStatusTimerRef.current = null;
+      }
+    };
   }, []);
 
   const hostSessionId = coordinator.hostSessionId;
@@ -258,6 +293,9 @@ function FilesWorkspaceInner({
     approvalGeneration.current += 1;
     approvalRef.current = null;
     loadedSessionRef.current = null;
+    inFlightRefreshRef.current = null;
+    queuedRefreshRef.current = null;
+    pendingInvalidatedDirsRef.current = null;
   }, [connectionOwner]);
 
   function clearApproval() {
@@ -270,17 +308,44 @@ function FilesWorkspaceInner({
   function discardStale(session: SftpSessionInfo, plans: FileOperationPlan[]) {
     void Promise.allSettled(plans.filter((plan) => ownsPlan(session, plan)).map((plan) => filesApi.discardPlan(session, plan.id)));
   }
-  function publishPlans(session: SftpSessionInfo, generation: number, plans: FileOperationPlan[]) {
+  function publishPlans(
+    session: SftpSessionInfo,
+    generation: number,
+    plans: FileOperationPlan[],
+    meta?: {
+      protectedTargets?: readonly FileMutationTarget[];
+      openDocumentWarnings?: readonly string[];
+    },
+  ) {
     if (!isCurrent(session, generation) || plans.some((plan) => !ownsPlan(session, plan))) {
       discardStale(session, plans);
       return;
     }
     if (approvalRef.current) discardStale(approvalRef.current.session, approvalRef.current.plans);
-    const next = { session, generation, plans };
+    const next: Approval = {
+      session,
+      generation,
+      plans,
+      ...(meta?.protectedTargets ? { protectedTargets: meta.protectedTargets } : {}),
+      ...(meta?.openDocumentWarnings?.length ? { openDocumentWarnings: meta.openDocumentWarnings } : {}),
+    };
     approvalRef.current = next;
     onLegacyModalGuardChange?.(true);
     setApproval(next);
   }
+
+  const recordPendingInvalidation = useCallback((sessionKey: string, dirPath: string) => {
+    const existing = pendingInvalidatedDirsRef.current;
+    if (!existing || existing.sessionKey !== sessionKey) {
+      pendingInvalidatedDirsRef.current = { sessionKey, paths: new Set([dirPath]) };
+      return;
+    }
+    if (!existing.paths.has(dirPath) && existing.paths.size >= 32) {
+      const oldest = existing.paths.values().next().value;
+      if (oldest !== undefined) existing.paths.delete(oldest);
+    }
+    existing.paths.add(dirPath);
+  }, []);
 
   const loadDirectory = useCallback(async (
     session: SftpSessionInfo,
@@ -288,11 +353,19 @@ function FilesWorkspaceInner({
     mode:
       | { type: 'push' }
       | { type: 'replace' }
-      | { type: 'history'; targetIndex?: number } = { type: 'push' },
+      | { type: 'history'; targetIndex?: number }
+      | { type: 'refresh-preserve' } = { type: 'push' },
   ) => {
+    const isPreserveRefresh = mode.type === 'refresh-preserve';
+    if (!isPreserveRefresh) {
+      queuedRefreshRef.current = null;
+    }
     const generation = ++requestGeneration.current;
     setLoading(true);
-    setError(null);
+    if (!isPreserveRefresh) {
+      setError(null);
+      setBlockedByMonacoEditor(false);
+    }
     try {
       const result = await filesApi.list(session, target);
       if (!mounted.current || generation !== requestGeneration.current) return;
@@ -305,6 +378,11 @@ function FilesWorkspaceInner({
       ) {
         return;
       }
+      const sessionKey = `${session.hostId}:${session.hostSessionId}:${session.id}`;
+      if (pendingInvalidatedDirsRef.current?.sessionKey === sessionKey) {
+        pendingInvalidatedDirsRef.current.paths.delete(result.path);
+      }
+      setRefreshError(null);
       setListing({
         hostId: result.hostId,
         hostSessionId: result.hostSessionId,
@@ -314,9 +392,21 @@ function FilesWorkspaceInner({
         partial: result.partial,
         entryCap: result.entryCap,
       });
-      setAddress(result.path);
-      setSelected(new Set());
-      setBreadcrumbMenuOpen(false);
+      if (isPreserveRefresh) {
+        const presentPaths = new Set(result.entries.map((entry) => entry.path));
+        setSelected((current) => {
+          if (current.size === 0) return current;
+          const next = new Set<string>();
+          for (const item of current) {
+            if (presentPaths.has(item)) next.add(item);
+          }
+          return next.size === current.size ? current : next;
+        });
+      } else {
+        setAddress(result.path);
+        setSelected(new Set());
+        setBreadcrumbMenuOpen(false);
+      }
       if (mode.type === 'push') {
         const nextHistory = [...historyRef.current.slice(0, historyIndexRef.current + 1), result.path];
         const nextIndex = nextHistory.length - 1;
@@ -329,7 +419,7 @@ function FilesWorkspaceInner({
         historyIndexRef.current = 0;
         setHistory([result.path]);
         setHistoryIndex(0);
-      } else if (typeof mode.targetIndex === 'number') {
+      } else if (mode.type === 'history' && typeof mode.targetIndex === 'number') {
         const boundedIndex = Math.max(
           0,
           Math.min(historyRef.current.length - 1, mode.targetIndex),
@@ -339,16 +429,82 @@ function FilesWorkspaceInner({
       }
     } catch (reason) {
       if (mounted.current && generation === requestGeneration.current) {
-        setError(applicationError(reason).message);
+        const message = applicationError(reason).message;
+        if (isPreserveRefresh) {
+          setRefreshError({ path: target, message });
+        } else {
+          setBlockedByMonacoEditor(false);
+          setError(message);
+        }
       }
     } finally {
       if (mounted.current && generation === requestGeneration.current) setLoading(false);
     }
   }, []);
 
+  const triggerCoalescedRefresh = useCallback(
+    (initialSession: SftpSessionInfo, initialPath: string) => {
+      const initialKey = `${initialSession.hostId}:${initialSession.hostSessionId}:${initialSession.id}`;
+      const activeRefresh = inFlightRefreshRef.current;
+      if (
+        activeRefresh &&
+        activeRefresh.sessionKey === initialKey &&
+        activeRefresh.path === initialPath
+      ) {
+        queuedRefreshRef.current = {
+          session: initialSession,
+          sessionKey: initialKey,
+          path: initialPath,
+        };
+        return;
+      }
+      void (async () => {
+        let nextSession: SftpSessionInfo | null = initialSession;
+        let nextPath = initialPath;
+        while (nextSession) {
+          const sessionKey = `${nextSession.hostId}:${nextSession.hostSessionId}:${nextSession.id}`;
+          inFlightRefreshRef.current = { sessionKey, path: nextPath };
+          try {
+            await loadDirectory(nextSession, nextPath, { type: 'refresh-preserve' });
+          } finally {
+            if (
+              inFlightRefreshRef.current?.sessionKey === sessionKey &&
+              inFlightRefreshRef.current.path === nextPath
+            ) {
+              inFlightRefreshRef.current = null;
+            }
+          }
+          const queued = queuedRefreshRef.current;
+          queuedRefreshRef.current = null;
+          if (
+            !queued ||
+            queued.sessionKey !== sessionKey ||
+            !mounted.current ||
+            !activeSession.current ||
+            !sameSftpSession(activeSession.current, queued.session)
+          ) {
+            nextSession = null;
+            continue;
+          }
+          if (visibleNow.current && listingPathRef.current === queued.path) {
+            nextSession = queued.session;
+            nextPath = queued.path;
+          } else {
+            recordPendingInvalidation(queued.sessionKey, queued.path);
+            nextSession = null;
+          }
+        }
+      })();
+    },
+    [loadDirectory, recordPendingInvalidation],
+  );
+
   useEffect(() => {
     if (!sftp) {
       loadedSessionRef.current = null;
+      inFlightRefreshRef.current = null;
+      queuedRefreshRef.current = null;
+      pendingInvalidatedDirsRef.current = null;
       requestGeneration.current += 1;
       approvalGeneration.current += 1;
       approvalRef.current = null;
@@ -356,6 +512,7 @@ function FilesWorkspaceInner({
       void Promise.resolve().then(() => {
         if (!active || !mounted.current) return;
         setApproval(null);
+        setRefreshError(null);
       });
       return () => {
         active = false;
@@ -386,6 +543,75 @@ function FilesWorkspaceInner({
       active = false;
     };
   }, [loadDirectory, sftp, visible]);
+
+  useEffect(() => {
+    const signal = registry.confirmedSaveSignal;
+    if (!signal || signal.seq === lastProcessedSaveSeqRef.current) return;
+    if (signal.hostId !== host.id) return;
+    lastProcessedSaveSeqRef.current = signal.seq;
+
+    if (!sftp || !connected || !ownsConnection) return;
+    if (
+      sftp.hostId !== signal.hostId ||
+      sftp.hostSessionId !== signal.hostSessionId ||
+      sftp.id !== signal.sftpSessionId
+    ) {
+      return;
+    }
+    const parentDir = signal.parentPath ?? parentRemotePath(signal.path);
+    if (!parentDir) return;
+    const sessionKey = `${sftp.hostId}:${sftp.hostSessionId}:${sftp.id}`;
+    const canRefreshImmediately =
+      visible &&
+      listing !== null &&
+      listing.hostId === sftp.hostId &&
+      listing.hostSessionId === sftp.hostSessionId &&
+      listing.sftpSessionId === sftp.id &&
+      listing.path === parentDir;
+    if (canRefreshImmediately) {
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (active && mounted.current) {
+          triggerCoalescedRefresh(sftp, parentDir);
+        }
+      });
+      return () => {
+        active = false;
+      };
+    }
+    recordPendingInvalidation(sessionKey, parentDir);
+  }, [
+    connected,
+    host.id,
+    listing,
+    ownsConnection,
+    recordPendingInvalidation,
+    registry.confirmedSaveSignal,
+    sftp,
+    triggerCoalescedRefresh,
+    visible,
+  ]);
+
+  useEffect(() => {
+    if (!visible || !sftp || !connected || !ownsConnection || !listing || !listingMatchesCurrentSftp) {
+      return;
+    }
+    const sessionKey = `${sftp.hostId}:${sftp.hostSessionId}:${sftp.id}`;
+    const pending = pendingInvalidatedDirsRef.current;
+    if (!pending || pending.sessionKey !== sessionKey || !pending.paths.has(listing.path)) {
+      return;
+    }
+    pending.paths.delete(listing.path);
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active && mounted.current) {
+        triggerCoalescedRefresh(sftp, listing.path);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [connected, listing, listingMatchesCurrentSftp, ownsConnection, sftp, triggerCoalescedRefresh, visible]);
 
   useEffect(() => {
     if ((!visible && !legacyTransferActive) || !connected) return;
@@ -448,44 +674,118 @@ function FilesWorkspaceInner({
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
     setError(null);
+    setBlockedByMonacoEditor(false);
     const next: FileOperationPlan[] = [];
     beginPlanningFileOp();
     try {
       session = owner(); generation = approvalGeneration.current;
+      const targets: FileMutationTarget[] = selectedEntries.map((entry) => ({
+        sourcePath: entry.path,
+        kind: entry.kind,
+      }));
+      const protection = evaluateFileMutationProtection({
+        operation: 'delete',
+        targets,
+        snapshot: registry.getSessionProtectionSnapshot(session),
+        transfers,
+        session,
+      });
+      if (protection.blocked) {
+        setBlockedByMonacoEditor(protection.hasMonacoBlocker);
+        setError(protection.blockingReasons.join(' '));
+        return;
+      }
       for (const entry of selectedEntries) {
         if (!isCurrent(session, generation)) break;
         next.push(await filesApi.planDelete(session, entry.path));
       }
-      if (next.length) publishPlans(session, generation, next);
+      if (next.length) {
+        publishPlans(session, generation, next, {
+          protectedTargets: targets,
+          openDocumentWarnings: protection.warnings,
+        });
+      }
     } catch (reason) {
       if (session) discardStale(session, next);
-      if (session && isCurrent(session, generation)) setError(applicationError(reason).message);
+      if (session && isCurrent(session, generation)) {
+        setBlockedByMonacoEditor(false);
+        setError(applicationError(reason).message);
+      }
     } finally { endPlanningFileOp(); }
   }
   async function prepareEntryDialog() {
     setError(null);
+    setBlockedByMonacoEditor(false);
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
     beginPlanningFileOp();
     try {
       session = owner(); generation = approvalGeneration.current; if (!dialog || !listing) return;
-      const plan = dialog.type === 'mkdir'
-        ? await filesApi.planCreateDirectory(session, listing.path, dialog.value)
-        : await filesApi.planRename(session, dialog.entry.path, dialog.value);
+      if (dialog.type === 'rename') {
+        const renameTargets: FileMutationTarget[] = [
+          {
+            sourcePath: dialog.entry.path,
+            destinationPath: buildRenameDestinationPath(dialog.entry.path, dialog.value),
+            kind: dialog.entry.kind,
+          },
+        ];
+        const protection = evaluateFileMutationProtection({
+          operation: 'rename',
+          targets: renameTargets,
+          snapshot: registry.getSessionProtectionSnapshot(session),
+          transfers,
+          session,
+        });
+        if (protection.blocked) {
+          if (isCurrent(session, generation)) setDialog(null);
+          setBlockedByMonacoEditor(protection.hasMonacoBlocker);
+          setError(protection.blockingReasons.join(' '));
+          return;
+        }
+        const plan = await filesApi.planRename(session, dialog.entry.path, dialog.value);
+        if (isCurrent(session, generation)) setDialog(null);
+        publishPlans(session, generation, [plan], {
+          protectedTargets: renameTargets,
+          openDocumentWarnings: protection.warnings,
+        });
+        return;
+      }
+      const plan = await filesApi.planCreateDirectory(session, listing.path, dialog.value);
       if (isCurrent(session, generation)) setDialog(null);
       publishPlans(session, generation, [plan]);
-    } catch (reason) { if (session && isCurrent(session, generation)) setError(applicationError(reason).message); }
+    } catch (reason) {
+      if (session && isCurrent(session, generation)) {
+        setBlockedByMonacoEditor(false);
+        setError(applicationError(reason).message);
+      }
+    }
     finally { endPlanningFileOp(); }
   }
   async function executePlans() {
     if (!visibleNow.current) return;
     const pending = approvalRef.current; if (!pending) return;
-    clearApproval(); setError(null);
+    clearApproval(); setError(null); setBlockedByMonacoEditor(false);
     try {
       const session = owner();
       if (!isCurrent(pending.session, pending.generation) || !sameSftpSession(session, pending.session)) {
         discardStale(pending.session, pending.plans);
         return;
+      }
+      if (pending.protectedTargets?.length) {
+        const operation = pending.plans.some((plan) => plan.kind === 'delete') ? 'delete' : 'rename';
+        const revalidation = evaluateFileMutationProtection({
+          operation,
+          targets: pending.protectedTargets,
+          snapshot: registry.getSessionProtectionSnapshot(session),
+          transfers,
+          session,
+        });
+        if (revalidation.blocked) {
+          discardStale(pending.session, pending.plans);
+          setBlockedByMonacoEditor(revalidation.hasMonacoBlocker);
+          setError(revalidation.blockingReasons.join(' '));
+          return;
+        }
       }
       for (const plan of pending.plans) {
         if (!isCurrent(session, pending.generation)) { discardStale(session, pending.plans); return; }
@@ -494,7 +794,10 @@ function FilesWorkspaceInner({
       if (listing && isCurrent(session, pending.generation)) await loadDirectory(session, listing.path, { type: 'history' });
     } catch (reason) {
       discardStale(pending.session, pending.plans);
-      if (isCurrent(pending.session, pending.generation)) setError(applicationError(reason).message);
+      if (isCurrent(pending.session, pending.generation)) {
+        setBlockedByMonacoEditor(false);
+        setError(applicationError(reason).message);
+      }
     }
   }
   async function discardPlans() {
@@ -579,8 +882,9 @@ function FilesWorkspaceInner({
   async function viewReadOnly(entry: RemoteEntry) {
     if (entry.kind !== 'file' || editor || !sftp || !connected || !ownsConnection || stale) return;
     setError(null);
+    setBlockedByMonacoEditor(false);
     if (editorHoisted) {
-      onRevealEditor?.();
+      if (onRevealEditor?.() === false) return;
     } else {
       updateViewerOpen(true);
     }
@@ -589,8 +893,9 @@ function FilesWorkspaceInner({
   async function openInMonaco(entry: RemoteEntry) {
     if (entry.kind !== 'file' || editor || !sftp || !connected || !ownsConnection || stale) return;
     setError(null);
+    setBlockedByMonacoEditor(false);
     if (editorHoisted) {
-      onRevealEditor?.();
+      if (onRevealEditor?.() === false) return;
     } else {
       updateViewerOpen(true);
     }
@@ -697,11 +1002,100 @@ function FilesWorkspaceInner({
     onTransfersCountChange?.(transfers.length);
   }, [onTransfersCountChange, transfers.length]);
 
-  const maxVisibleCrumbs = compact ? 4 : 6;
-  const shouldCollapseCrumbs = breadcrumbs.length > maxVisibleCrumbs;
-  const tailCount = compact ? 2 : 3;
-  const collapsedCrumbs = shouldCollapseCrumbs ? breadcrumbs.slice(1, breadcrumbs.length - tailCount) : [];
-  const visibleTailCrumbs = shouldCollapseCrumbs ? breadcrumbs.slice(breadcrumbs.length - tailCount) : breadcrumbs;
+  const hasBreadcrumbs = Boolean(listing && breadcrumbs.length > 0 && !showReadOnlyViewer);
+  useLayoutEffect(() => {
+    const element = breadcrumbNavRef.current;
+    if (!element) return;
+    const measure = () => {
+      const width = element.getBoundingClientRect().width;
+      if (width <= 0) return;
+      setBreadcrumbWidth((prev) => (prev === width ? prev : width));
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    measure();
+    return () => observer.disconnect();
+  }, [hasBreadcrumbs]);
+
+  useEffect(() => {
+    if (!breadcrumbMenuOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Node && breadcrumbOverflowRef.current?.contains(target)) {
+        return;
+      }
+      setBreadcrumbMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', handlePointerDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown, true);
+    };
+  }, [breadcrumbMenuOpen]);
+
+  useEffect(() => {
+    if (!breadcrumbMenuOpen) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      const items = Array.from(
+        breadcrumbMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+      );
+      if (items.length === 0) return;
+      const target =
+        breadcrumbMenuFocusTargetRef.current === 'last' ? items[items.length - 1] : items[0];
+      target?.focus();
+    });
+    return () => {
+      active = false;
+    };
+  }, [breadcrumbMenuOpen]);
+
+  const {
+    shouldCollapse: shouldCollapseCrumbs,
+    rootCrumb,
+    collapsedCrumbs,
+    visibleTailCrumbs,
+  } = useMemo(
+    () => computeVisibleBreadcrumbs(breadcrumbs, breadcrumbWidth, compact),
+    [breadcrumbWidth, breadcrumbs, compact],
+  );
+
+  const copyTargetPath = selectedEntries.length === 1 ? selectedEntries[0]!.path : currentPath;
+  const canCopyRemotePath = Boolean(
+    copyTargetPath && listing && sftp && connected && ownsConnection && !stale,
+  );
+
+  async function handleCopyRemotePath() {
+    if (!canCopyRemotePath || !copyTargetPath) return;
+    if (copyStatusTimerRef.current !== null) {
+      window.clearTimeout(copyStatusTimerRef.current);
+      copyStatusTimerRef.current = null;
+    }
+    if (hasUnsafeClipboardPathChars(copyTargetPath)) {
+      setCopyStatus({
+        tone: 'warning',
+        message: 'Cannot copy a remote path containing control or bidirectional override characters.',
+      });
+      return;
+    }
+    try {
+      await writeText(copyTargetPath);
+      if (!mounted.current) return;
+      setCopyStatus({
+        tone: 'neutral',
+        message: `Copied path: ${canonicalDisplayPath(copyTargetPath)}`,
+      });
+      copyStatusTimerRef.current = window.setTimeout(() => {
+        if (mounted.current) setCopyStatus(null);
+      }, 2500);
+    } catch (reason) {
+      if (!mounted.current) return;
+      setCopyStatus({
+        tone: 'warning',
+        message: `Could not copy remote path: ${applicationError(reason).message}`,
+      });
+    }
+  }
 
   return (
     <section
@@ -739,6 +1133,19 @@ function FilesWorkspaceInner({
         <Notice>
           {displayedError}
           <div className="notice-action">
+            {blockedByMonacoEditor && !editor && (
+              <Button
+                onClick={() => {
+                  if (editorHoisted) {
+                    onRevealEditor?.();
+                  } else {
+                    updateViewerOpen(true);
+                  }
+                }}
+              >
+                Show Editor
+              </Button>
+            )}
             {connected && coordinator.sftpError && !sftp && (
               <Button disabled={coordinator.opening} onClick={coordinator.retryOpen}>
                 Retry SFTP
@@ -747,11 +1154,37 @@ function FilesWorkspaceInner({
             <Button
               onClick={() => {
                 setError(null);
+                setBlockedByMonacoEditor(false);
                 coordinator.clearError();
               }}
             >
               Dismiss
             </Button>
+          </div>
+        </Notice>
+      )}
+      {refreshError && (
+        <Notice tone="warning" data-testid="files-refresh-error-notice">
+          Remote file saved, but refreshing directory <code>{canonicalDisplayPath(refreshError.path)}</code> failed: {refreshError.message}
+          <div className="notice-action">
+            {sftp && connected && ownsConnection && (
+              <Button
+                onClick={() => {
+                  triggerCoalescedRefresh(sftp, refreshError.path);
+                }}
+              >
+                Retry refresh
+              </Button>
+            )}
+            <Button onClick={() => setRefreshError(null)}>Dismiss</Button>
+          </div>
+        </Notice>
+      )}
+      {copyStatus && (
+        <Notice tone={copyStatus.tone} data-testid="files-copy-status-notice">
+          {copyStatus.message}
+          <div className="notice-action">
+            <Button onClick={() => setCopyStatus(null)}>Dismiss</Button>
           </div>
         </Notice>
       )}
@@ -811,45 +1244,127 @@ function FilesWorkspaceInner({
           />
           <Button type="submit" disabled={!sftp || loading}>Go</Button>
         </form>
+        <Button
+          type="button"
+          variant="ghost"
+          className="files-copy-path-btn"
+          aria-label="Copy remote path"
+          title={
+            copyTargetPath
+              ? `Copy remote path (${canonicalDisplayPath(copyTargetPath)})`
+              : 'No remote path available to copy'
+          }
+          disabled={!canCopyRemotePath}
+          onClick={() => {
+            void handleCopyRemotePath();
+          }}
+        >
+          Copy path
+        </Button>
       </div>
       {listing && breadcrumbs.length > 0 && (
         <nav
+          ref={breadcrumbNavRef}
           className="files-breadcrumbs"
           aria-label="Remote path breadcrumbs"
           onKeyDown={(event) => {
             if (event.key === 'Escape' && breadcrumbMenuOpen) {
+              event.preventDefault();
               event.stopPropagation();
               setBreadcrumbMenuOpen(false);
+              breadcrumbTriggerRef.current?.focus();
             }
           }}
         >
-          {shouldCollapseCrumbs && breadcrumbs[0] && (
+          {shouldCollapseCrumbs && rootCrumb && (
             <>
               <button
                 type="button"
                 className="files-breadcrumb files-breadcrumb--root"
-                title={breadcrumbs[0].path}
+                title={rootCrumb.path}
                 disabled={!sftp || loading}
-                onClick={() => { if (sftp) void loadDirectory(sftp, breadcrumbs[0]!.path); }}
+                onClick={() => { if (sftp) void loadDirectory(sftp, rootCrumb.path); }}
               >
-                {breadcrumbs[0].label}
+                {rootCrumb.label}
               </button>
               <span className="files-breadcrumb-sep" aria-hidden="true">
                 <Icon name="chevronRight" size={12} />
               </span>
-              <div className="files-breadcrumb-overflow">
+              <div ref={breadcrumbOverflowRef} className="files-breadcrumb-overflow">
                 <button
+                  ref={breadcrumbTriggerRef}
                   type="button"
                   className="files-breadcrumb files-breadcrumb--more"
+                  aria-haspopup="menu"
                   aria-expanded={breadcrumbMenuOpen}
                   aria-label={`Show ${collapsedCrumbs.length} parent directories`}
                   title="Show hidden ancestor directories"
-                  onClick={() => setBreadcrumbMenuOpen((current) => !current)}
+                  onClick={() => {
+                    breadcrumbMenuFocusTargetRef.current = 'first';
+                    setBreadcrumbMenuOpen((current) => !current);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      const wantLast = event.key === 'ArrowUp';
+                      breadcrumbMenuFocusTargetRef.current = wantLast ? 'last' : 'first';
+                      if (!breadcrumbMenuOpen) {
+                        setBreadcrumbMenuOpen(true);
+                      } else {
+                        const items = Array.from(
+                          breadcrumbMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+                        );
+                        (wantLast ? items[items.length - 1] : items[0])?.focus();
+                      }
+                    }
+                  }}
                 >
                   …
                 </button>
                 {breadcrumbMenuOpen && (
-                  <div className="files-breadcrumb-menu" role="menu" aria-label="Ancestor directories">
+                  <div
+                    ref={breadcrumbMenuRef}
+                    className="files-breadcrumb-menu"
+                    role="menu"
+                    aria-label="Ancestor directories"
+                    onKeyDown={(event) => {
+                      const items = Array.from(
+                        breadcrumbMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+                      );
+                      if (event.key === 'Escape') {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        setBreadcrumbMenuOpen(false);
+                        breadcrumbTriggerRef.current?.focus();
+                        return;
+                      }
+                      if (event.key === 'Tab') {
+                        setBreadcrumbMenuOpen(false);
+                        return;
+                      }
+                      if (items.length === 0) return;
+                      const currentIndex = items.findIndex((item) => item === document.activeElement);
+                      if (event.key === 'ArrowDown') {
+                        event.preventDefault();
+                        const next = currentIndex >= 0 ? (currentIndex + 1) % items.length : 0;
+                        items[next]?.focus();
+                      } else if (event.key === 'ArrowUp') {
+                        event.preventDefault();
+                        const next =
+                          currentIndex >= 0
+                            ? (currentIndex - 1 + items.length) % items.length
+                            : items.length - 1;
+                        items[next]?.focus();
+                      } else if (event.key === 'Home') {
+                        event.preventDefault();
+                        items[0]?.focus();
+                      } else if (event.key === 'End') {
+                        event.preventDefault();
+                        items[items.length - 1]?.focus();
+                      }
+                    }}
+                  >
                     {collapsedCrumbs.map((crumb) => (
                       <button
                         key={crumb.path}
@@ -878,7 +1393,7 @@ function FilesWorkspaceInner({
             const isCurrent = index === visibleTailCrumbs.length - 1;
             return (
               <Fragment key={crumb.path}>
-                {index > 0 && (
+                {(index > 0 || shouldCollapseCrumbs) && index > 0 && (
                   <span className="files-breadcrumb-sep" aria-hidden="true">
                     <Icon name="chevronRight" size={12} />
                   </span>
@@ -1122,7 +1637,7 @@ function FilesWorkspaceInner({
         </div>
       )}
       {visible && dialog && <Modal title={dialog.type === 'mkdir' ? 'Create remote directory' : 'Rename remote entry'} onClose={() => setDialog(null)}><label className="field"><span>Name</span><input autoFocus value={dialog.value} onChange={(event) => setDialog({ ...dialog, value: event.target.value })} /></label><p className="dialog-description">The operation will be prepared as an immutable plan. Rename never overwrites an existing destination.</p>{!connected && <Notice tone="warning">Host disconnected. Reconnect before planning this operation.</Notice>}<div className="modal-actions"><Button onClick={() => setDialog(null)}>Cancel</Button><Button disabled={!dialog.value || !canMutate} onClick={() => void prepareEntryDialog()}>Review plan</Button></div></Modal>}
-      {visible && liveApproval && <Modal title="Approve file operation" onClose={() => { void discardPlans(); }}><p className="dialog-description">Host: <strong>{host.displayName}</strong>. This one-time approval expires at {new Date(liveApproval.plans[0]!.expiresAt).toLocaleTimeString()}.</p>{liveApproval.plans.map((plan) => <div className="file-plan" key={plan.id}><strong>{plan.kind} · {plan.risk}{plan.conflictPolicy ? ` · Conflict: ${plan.conflictPolicy}` : ''}</strong>{plan.items.map((item, index) => <div key={index}><code>{item.sourceDisplay}</code> → <code>{item.destinationDisplay}</code>{item.sizeBytes && ` · ${item.sizeBytes} bytes`}</div>)}</div>)}{liveApproval.plans.some((plan) => plan.kind === 'delete') && <Notice>Delete is permanent. Directories must be empty; symbolic links are removed without following their target.</Notice>}<div className="modal-actions"><Button onClick={() => { void discardPlans(); }}>Cancel</Button><Button variant={liveApproval.plans.some((plan) => plan.kind === 'delete') ? 'danger' : 'primary'} onClick={() => void executePlans()}>Approve and execute</Button></div></Modal>}
+      {visible && liveApproval && <Modal title="Approve file operation" onClose={() => { void discardPlans(); }}><p className="dialog-description">Host: <strong>{host.displayName}</strong>. This one-time approval expires at {new Date(liveApproval.plans[0]!.expiresAt).toLocaleTimeString()}.</p>{liveApproval.plans.map((plan) => <div className="file-plan" key={plan.id}><strong>{plan.kind} · {plan.risk}{plan.conflictPolicy ? ` · Conflict: ${plan.conflictPolicy}` : ''}</strong>{plan.items.map((item, index) => <div key={index}><code>{item.sourceDisplay}</code> → <code>{item.destinationDisplay}</code>{item.sizeBytes && ` · ${item.sizeBytes} bytes`}</div>)}</div>)}{liveApproval.openDocumentWarnings?.length ? <Notice tone="warning" data-testid="files-open-doc-warning">{liveApproval.openDocumentWarnings.join(' ')}</Notice> : null}{liveApproval.plans.some((plan) => plan.kind === 'delete') && <Notice>Delete is permanent. Directories must be empty; symbolic links are removed without following their target.</Notice>}<div className="modal-actions"><Button onClick={() => { void discardPlans(); }}>Cancel</Button><Button variant={liveApproval.plans.some((plan) => plan.kind === 'delete') ? 'danger' : 'primary'} onClick={() => void executePlans()}>Approve and execute</Button></div></Modal>}
       {visible && properties && <Modal title="Remote properties" onClose={() => setProperties(null)}><dl className="properties"><dt>Name</dt><dd>{properties.displayName}</dd><dt>Type</dt><dd>{properties.kind}</dd><dt>Size</dt><dd>{properties.sizeBytes ?? 'Unknown'}</dd><dt>Modified</dt><dd>{properties.modifiedAt ?? 'Unknown'}</dd><dt>Permissions</dt><dd>{properties.permissions ?? 'Unknown'}</dd><dt>UID / GID</dt><dd>{properties.uid ?? 'Unknown'} / {properties.gid ?? 'Unknown'}</dd></dl><div className="modal-actions"><Button onClick={() => setProperties(null)}>Close</Button></div></Modal>}
     </section>
   );

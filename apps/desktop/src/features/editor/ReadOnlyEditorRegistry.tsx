@@ -71,6 +71,7 @@ import {
   calculateEncodedBytes,
   validateEditableText,
 } from './textCodec';
+import { parentRemotePath } from '../files/remotePath';
 
 export const MAX_READONLY_DOCUMENTS = 8;
 export const MAX_EDITOR_DOCUMENTS = MAX_READONLY_DOCUMENTS;
@@ -100,6 +101,36 @@ export type {
   VersionCaptureReason,
   VersionProvenance,
 };
+
+export interface ConfirmedSaveNotification {
+  readonly seq: number;
+  readonly saveOpId: number;
+  readonly hostId: string;
+  readonly hostSessionId: string;
+  readonly sftpSessionId: string;
+  readonly path: string;
+  readonly parentPath: string | null;
+}
+
+export interface SessionExternalEditSnapshot {
+  readonly id: string;
+  readonly path: string;
+  readonly dirty: boolean;
+  readonly phase: ExternalOperationPhase;
+  readonly activePlanId: string | null;
+  readonly activeJobId: string | null;
+  readonly outcomeUnknown: boolean;
+}
+
+export interface SessionProtectionSnapshot {
+  readonly documents: readonly ReadOnlyDocumentTab[];
+  readonly pendingOpens: readonly PendingReadOnlyOpen[];
+  readonly pendingEditOpenPaths: readonly string[];
+  readonly externalEdits: readonly SessionExternalEditSnapshot[];
+  readonly externalReservationPaths: readonly string[];
+  readonly unresolvedMutationFences: readonly UnresolvedMutationFence[];
+  readonly authorityFencePaths: readonly string[];
+}
 
 export type ConflictAcquisitionFailureKind =
   | 'remoteDeleted'
@@ -381,6 +412,7 @@ interface RegistryApi {
   readonly activeByHost: Readonly<Record<string, string | null>>;
   readonly errorsByHost: Readonly<Record<string, string | null>>;
   readonly unresolvedMutationFences: readonly UnresolvedMutationFence[];
+  readonly confirmedSaveSignal: ConfirmedSaveNotification | null;
   readonly closeAdmissionFrozen: boolean;
   readonly historyRevision: number;
   readonly getDocumentHistory: (documentId: string) => readonly SessionHistoryVersion[];
@@ -497,6 +529,7 @@ interface RegistryApi {
   ) => void;
   readonly hasUnresolvedMutationFence: (owner: SessionOwnerTuple, path: string) => boolean;
   readonly hasActiveEditAuthority: (owner: SessionOwnerTuple, path: string) => boolean;
+  readonly getSessionProtectionSnapshot: (owner: SessionOwnerTuple) => SessionProtectionSnapshot;
   readonly canCloseTab: (documentId: string) => { allowed: boolean; reason: string | null };
   readonly canPurgeHost: (hostId: string) => { allowed: boolean; reason: string | null };
   readonly getUnsavedWorkSummary: () => UnsavedWorkSummary;
@@ -772,10 +805,15 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const [unresolvedMutationFences, setUnresolvedMutationFences] = useState<
     UnresolvedMutationFence[]
   >([]);
+  const [confirmedSaveSignal, setConfirmedSaveSignal] = useState<ConfirmedSaveNotification | null>(
+    null,
+  );
   const [closeAdmissionFrozen, setCloseAdmissionFrozenState] = useState(false);
   const [protectedWorkVersion, setProtectedWorkVersion] = useState(0);
   const [historyRevision, setHistoryRevision] = useState(0);
   const [activeExternalTransferCount, setActiveExternalTransferCount] = useState(0);
+
+  const confirmedSaveSeqRef = useRef<number>(0);
 
   const documentsRef = useRef<ReadOnlyDocumentTab[]>([]);
   const activeByHostRef = useRef<Record<string, string | null>>({});
@@ -1758,6 +1796,20 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       ext.consecutivePollErrors = 0;
       ext.missingJobPolls = 0;
 
+      if (outcome === 'confirmed') {
+        confirmedSaveSeqRef.current += 1;
+        if (mountedRef.current) {
+          setConfirmedSaveSignal({
+            seq: confirmedSaveSeqRef.current,
+            saveOpId,
+            hostId: owner.hostId,
+            hostSessionId: owner.hostSessionId,
+            sftpSessionId: owner.id,
+            path: ext.path,
+            parentPath: parentRemotePath(ext.path),
+          });
+        }
+      }
       if (outcome === 'outcomeUnknown') {
         ext.outcomeUnknown = true;
         if (isSessionLive(owner)) {
@@ -2337,6 +2389,69 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       hasAnyProtectedWork,
     };
   }, [isSessionLive]);
+
+  const getSessionProtectionSnapshot = useCallback(
+    (owner: SessionOwnerTuple): SessionProtectionSnapshot => {
+      const targetTuple = {
+        hostId: owner.hostId,
+        hostSessionId: owner.hostSessionId,
+        sftpSessionId: owner.id,
+      };
+      const sessionDocs = documentsRef.current.filter(
+        (doc) => !doc.disconnected && sameSessionTuple(doc, targetTuple),
+      );
+      const sessionPendingOpens = Array.from(pendingRef.current.values()).filter(
+        (item) => !item.cancelled && sameSessionTuple(item, targetTuple),
+      );
+      const sessionPendingEditOpenPaths = Array.from(pendingEditOpenRef.current.values())
+        .filter(
+          (item) =>
+            !item.cancelled &&
+            item.session.hostId === owner.hostId &&
+            item.session.hostSessionId === owner.hostSessionId &&
+            item.session.id === owner.id,
+        )
+        .map((item) => item.path);
+      const sessionExternalEdits: SessionExternalEditSnapshot[] = [];
+      for (const [extId, ext] of externalEditsRef.current.entries()) {
+        if (sameSessionTuple(ext, targetTuple)) {
+          sessionExternalEdits.push({
+            id: ext.id,
+            path: ext.path,
+            dirty: ext.dirty || externalDirtyIdsRef.current.has(extId),
+            phase: ext.phase,
+            activePlanId: ext.activePlanId,
+            activeJobId: ext.activeJobId,
+            outcomeUnknown: ext.outcomeUnknown,
+          });
+        }
+      }
+      const sessionExternalReservationPaths = Array.from(externalReservationsRef.current.values())
+        .filter((res) => sameSessionTuple(res, targetTuple))
+        .map((res) => res.path);
+      const sessionFences = Array.from(unresolvedMutationFencesRef.current.values()).filter(
+        (fence) => sameSessionTuple(fence, targetTuple),
+      );
+      const sessionAuthorityFencePaths = Array.from(unreleasedAuthoritiesRef.current.values())
+        .filter(
+          (rec) =>
+            rec.authority.session.hostId === owner.hostId &&
+            rec.authority.session.hostSessionId === owner.hostSessionId &&
+            rec.authority.session.id === owner.id,
+        )
+        .map((rec) => rec.authority.path);
+      return {
+        documents: sessionDocs,
+        pendingOpens: sessionPendingOpens,
+        pendingEditOpenPaths: sessionPendingEditOpenPaths,
+        externalEdits: sessionExternalEdits,
+        externalReservationPaths: sessionExternalReservationPaths,
+        unresolvedMutationFences: sessionFences,
+        authorityFencePaths: sessionAuthorityFencePaths,
+      };
+    },
+    [],
+  );
 
   const getHostProtectedWork = useCallback(
     (hostId: string) => {
@@ -3157,6 +3272,18 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
                 'Saved remotely, but the session disconnected before refreshing edit authority.',
             };
           });
+          confirmedSaveSeqRef.current += 1;
+          if (mountedRef.current) {
+            setConfirmedSaveSignal({
+              seq: confirmedSaveSeqRef.current,
+              saveOpId: attempt.saveOpId,
+              hostId: attempt.session.hostId,
+              hostSessionId: attempt.session.hostSessionId,
+              sftpSessionId: attempt.session.id,
+              path: attempt.path,
+              parentPath: parentRemotePath(attempt.path),
+            });
+          }
           return;
         }
 
@@ -3197,6 +3324,18 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             editError: null,
           };
         });
+        confirmedSaveSeqRef.current += 1;
+        if (mountedRef.current) {
+          setConfirmedSaveSignal({
+            seq: confirmedSaveSeqRef.current,
+            saveOpId: attempt.saveOpId,
+            hostId: attempt.session.hostId,
+            hostSessionId: attempt.session.hostSessionId,
+            sftpSessionId: attempt.session.id,
+            path: attempt.path,
+            parentPath: parentRemotePath(attempt.path),
+          });
+        }
 
         await runPostSaveRefresh(refreshRecord, refreshGen);
         return;
@@ -7286,6 +7425,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       activeByHost,
       errorsByHost,
       unresolvedMutationFences,
+      confirmedSaveSignal,
       closeAdmissionFrozen,
       historyRevision,
       getDocumentHistory,
@@ -7322,6 +7462,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       retireExternalEdit,
       hasUnresolvedMutationFence,
       hasActiveEditAuthority,
+      getSessionProtectionSnapshot,
       canCloseTab,
       canPurgeHost,
       getUnsavedWorkSummary,
@@ -7348,6 +7489,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       activeByHost,
       errorsByHost,
       unresolvedMutationFences,
+      confirmedSaveSignal,
       closeAdmissionFrozen,
       historyRevision,
       getDocumentHistory,
@@ -7384,6 +7526,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       retireExternalEdit,
       hasUnresolvedMutationFence,
       hasActiveEditAuthority,
+      getSessionProtectionSnapshot,
       canCloseTab,
       canPurgeHost,
       getUnsavedWorkSummary,

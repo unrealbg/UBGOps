@@ -172,7 +172,13 @@ describe('unified SSH workspace', () => {
       expect(filesApi.list).toHaveBeenCalledOnce();
       expect(JSON.stringify(client.getQueryCache().getAll().map((query) => query.state))).not.toContain('synthetic-file');
       expect(JSON.stringify(useSelection.getState())).not.toContain('synthetic-file');
-      expect(storage).not.toHaveBeenCalled();
+      expect(storage).toHaveBeenCalled();
+      for (const [key, value] of storage.mock.calls) {
+        expect(key).toBe('ubgops.workspace.layout.v1');
+        expect(value).not.toContain('synthetic-file');
+        expect(value).not.toContain(host.id);
+        expect(value).not.toContain('/synthetic');
+      }
     } finally { storage.mockRestore(); }
   });
 

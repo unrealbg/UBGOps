@@ -45,6 +45,13 @@ export default defineConfig({
   root: fileURLToPath(new URL('.', import.meta.url)),
   resolve: {
     alias: {
+      '@ubgops/ui/styles.css': fileURLToPath(
+        new URL('../../packages/ui/src/styles.css', import.meta.url),
+      ),
+      '@ubgops/ui': fileURLToPath(new URL('../../packages/ui/src/index.tsx', import.meta.url)),
+      '@ubgops/protocol': fileURLToPath(
+        new URL('../../packages/protocol/src/index.ts', import.meta.url),
+      ),
       '@ubgops/monaco-codicon.css': resolvePinnedMonacoFile(
         'esm/vs/base/browser/ui/codicons/codicon/codicon.css',
         new URL('./package.json', import.meta.url).href,
