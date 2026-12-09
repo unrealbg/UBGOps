@@ -253,15 +253,25 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
       });
       setRevisionStale(true); // A new open is required before another save.
       setJobId(null);
-    } else if (job.state === 'failed' || job.state === 'cancelled' || job.state === 'outcomeUnknown') {
-      const outcome = job.state === 'outcomeUnknown' ? 'outcomeUnknown' : job.state === 'cancelled' ? 'cancelled' : 'failed';
+    } else if (
+      job.state === 'failed' ||
+      job.state === 'cancelled' ||
+      job.state === 'outcomeUnknown'
+    ) {
+      const isUnknownOutcome =
+        job.state === 'outcomeUnknown' || job.error?.code === 'outcomeUnknown';
+      const outcome = isUnknownOutcome
+        ? 'outcomeUnknown'
+        : job.state === 'cancelled'
+          ? 'cancelled'
+          : 'failed';
       const msg = job.error?.message ?? `Editor save ended as ${job.state}. Reload before another save.`;
       activeSaveOpIdRef.current = null;
       expectedJobMetaRef.current = null;
       editorRegistry?.settleExternalSave(documentRef.current.id, saveOpId, outcome, {
         jobId: job.id,
         expectedDestinationDisplay: job.destinationDisplay,
-        terminalOutcomeUnknown: job.state === 'outcomeUnknown',
+        terminalOutcomeUnknown: isUnknownOutcome,
         reason: msg,
       });
       setRevisionStale(true);

@@ -201,13 +201,43 @@ export function evaluateFileMutationProtection({
   const retainedHostExternalEdits = snapshot.retainedHostExternalEdits ?? [];
   const retainedHostUnresolvedMutations = snapshot.retainedHostUnresolvedMutations ?? [];
   const retainedHostProtectionOverflow = snapshot.retainedHostProtectionOverflow === true;
+  const globalRetainedHostCapacityFull = snapshot.globalRetainedHostCapacityFull === true;
 
   if (retainedHostProtectionOverflow) {
     hasMonacoBlocker = true;
     addUnique(
       blockingReasons,
-      `Cannot ${verb}: retained unresolved-mutation protection reached capacity on this host, so affected documents cannot be verified safely. Disconnect or resolve host state before retrying.`,
+      snapshot.retainedHostProtectionOverflowReason ??
+        `Cannot ${verb}: retained unresolved-mutation protection reached capacity on this host, so affected documents cannot be verified safely. Disconnect or resolve host state before retrying.`,
     );
+  } else if (globalRetainedHostCapacityFull) {
+    hasMonacoBlocker = true;
+    addUnique(
+      blockingReasons,
+      `Cannot ${verb}: global retained unresolved-mutation host capacity is full across other hosts. Resolve or purge another host before dispatching mutations on this host.`,
+    );
+  } else if (
+    snapshot.retainedHostReservedSlots !== undefined &&
+    snapshot.retainedHostCapacityLimit !== undefined
+  ) {
+    const requiredSlots = targets.reduce(
+      (sum, target) =>
+        sum +
+        (target.destinationPath !== undefined && target.destinationPath !== target.sourcePath
+          ? 2
+          : 1),
+      0,
+    );
+    if (
+      requiredSlots > 0 &&
+      snapshot.retainedHostReservedSlots + requiredSlots > snapshot.retainedHostCapacityLimit
+    ) {
+      hasMonacoBlocker = true;
+      addUnique(
+        blockingReasons,
+        `Cannot ${verb}: host unresolved-mutation protection capacity (${snapshot.retainedHostCapacityLimit}) is full (${snapshot.retainedHostReservedSlots} reserved). Resolve or purge unresolved mutations on this host before retrying.`,
+      );
+    }
   }
 
   const sessionActiveTransfers = transfers.filter(

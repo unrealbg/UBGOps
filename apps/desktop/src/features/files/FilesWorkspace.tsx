@@ -1,7 +1,14 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import type {
-  ConflictPolicy, FileOperationPlan, Host, RemoteEntry, RemoteTextDocument, SftpSessionInfo, TransferJob,
+  AppError,
+  ConflictPolicy,
+  FileOperationPlan,
+  Host,
+  RemoteEntry,
+  RemoteTextDocument,
+  SftpSessionInfo,
+  TransferJob,
 } from '@ubgops/protocol';
 import { Button, Modal, Notice, Spinner } from '@ubgops/ui';
 import { applicationError, filesApi } from '../../api/client';
@@ -35,6 +42,17 @@ type Approval = {
   planTargets?: ReadonlyArray<{ plan: FileOperationPlan; target: FileMutationTarget }>;
   openDocumentWarnings?: readonly string[];
 };
+
+const KNOWN_FILE_MUTATION_NON_EXECUTION_CODES = new Set<AppError['code']>([
+  'conflict',
+  'notFound',
+  'validation',
+  'policy',
+  'filePolicy',
+  'sftpDenied',
+  'sftpUnavailable',
+  'cancelled',
+]);
 
 function ownsPlan(session: SftpSessionInfo, plan: FileOperationPlan) {
   return session.hostId === plan.hostId && session.hostSessionId === plan.hostSessionId && session.id === plan.sftpSessionId;
@@ -188,17 +206,25 @@ function FilesWorkspaceInner({
   const breadcrumbTriggerRef = useRef<HTMLButtonElement | null>(null);
   const breadcrumbMenuRef = useRef<HTMLDivElement | null>(null);
   const breadcrumbMenuFocusTargetRef = useRef<'first' | 'last'>('first');
-  const inFlightRefreshRef = useRef<{ sessionKey: string; path: string } | null>(null);
+  const inFlightRefreshRef = useRef<{
+    token: number;
+    sessionKey: string;
+    path: string;
+    coveredSeq: number;
+  } | null>(null);
+  const refreshTokenRef = useRef(0);
   const queuedRefreshRef = useRef<{
     session: SftpSessionInfo;
     sessionKey: string;
     path: string;
     acknowledgeSeq: number;
+    force?: boolean;
   } | null>(null);
   const lastConfirmedRefreshSeqByDirRef = useRef<{
     sessionKey: string;
     byDir: Map<string, number>;
   } | null>(null);
+  const activeDispatchedFileMutationRef = useRef<string | null>(null);
   const copyStatusTimerRef = useRef<number | null>(null);
 
   useLayoutEffect(() => {
@@ -214,6 +240,12 @@ function FilesWorkspaceInner({
     mounted.current = true;
     return () => {
       mounted.current = false;
+      if (activeDispatchedFileMutationRef.current !== null) {
+        registryRef.current.retainDispatchedFileMutationOnDispose(
+          activeDispatchedFileMutationRef.current,
+        );
+        activeDispatchedFileMutationRef.current = null;
+      }
       if (copyStatusTimerRef.current !== null) {
         window.clearTimeout(copyStatusTimerRef.current);
         copyStatusTimerRef.current = null;
@@ -384,11 +416,13 @@ function FilesWorkspaceInner({
       | { type: 'replace' }
       | { type: 'history'; targetIndex?: number; preserveError?: boolean }
       | { type: 'refresh-preserve'; acknowledgeSeq?: number } = { type: 'push' },
-  ) => {
+  ): Promise<boolean> => {
     const isPreserveRefresh = mode.type === 'refresh-preserve';
     const preserveExistingError = isPreserveRefresh || (mode.type === 'history' && mode.preserveError === true);
     if (!isPreserveRefresh) {
       queuedRefreshRef.current = null;
+      inFlightRefreshRef.current = null;
+      setRefreshError(null);
     }
     const preFetchRevision = confirmedSaveRevisionRef.current;
     const generation = ++requestGeneration.current;
@@ -399,7 +433,7 @@ function FilesWorkspaceInner({
     }
     try {
       const result = await filesApi.list(session, target);
-      if (!mounted.current || generation !== requestGeneration.current) return;
+      if (!mounted.current || generation !== requestGeneration.current) return false;
       if (
         !activeSession.current ||
         !sameSftpSession(activeSession.current, session) ||
@@ -407,11 +441,11 @@ function FilesWorkspaceInner({
         result.hostSessionId !== session.hostSessionId ||
         result.sftpSessionId !== session.id
       ) {
-        return;
+        return false;
       }
       const sessionKey = `${session.hostId}:${session.hostSessionId}:${session.id}`;
       const ackSeq = isPreserveRefresh
-        ? Math.max(mode.acknowledgeSeq ?? 0, preFetchRevision)
+        ? (mode.acknowledgeSeq ?? preFetchRevision)
         : preFetchRevision;
       recordDirRefreshWatermark(sessionKey, result.path, ackSeq);
       registryRef.current.acknowledgeDirectoryRefresh(session, result.path, ackSeq);
@@ -460,6 +494,7 @@ function FilesWorkspaceInner({
         historyIndexRef.current = boundedIndex;
         setHistoryIndex(boundedIndex);
       }
+      return true;
     } catch (reason) {
       if (mounted.current && generation === requestGeneration.current) {
         const message = applicationError(reason).message;
@@ -470,46 +505,90 @@ function FilesWorkspaceInner({
           setError(message);
         }
       }
+      return false;
     } finally {
       if (mounted.current && generation === requestGeneration.current) setLoading(false);
     }
   }, [recordDirRefreshWatermark]);
 
   const triggerCoalescedRefresh = useCallback(
-    (initialSession: SftpSessionInfo, initialPath: string, initialAckSeq = 0) => {
+    (
+      initialSession: SftpSessionInfo,
+      initialPath: string,
+      initialAckSeq = 0,
+      options?: { force?: boolean },
+    ) => {
+      if (
+        !mounted.current ||
+        !visibleNow.current ||
+        !activeSession.current ||
+        !sameSftpSession(activeSession.current, initialSession)
+      ) {
+        return;
+      }
+      if (!options?.force && listingPathRef.current !== initialPath) {
+        return;
+      }
       const initialKey = `${initialSession.hostId}:${initialSession.hostSessionId}:${initialSession.id}`;
+      const requestedAckSeq = initialAckSeq > 0 ? initialAckSeq : confirmedSaveRevisionRef.current;
+      const lastBucket = lastConfirmedRefreshSeqByDirRef.current;
+      const lastDirSeq =
+        lastBucket && lastBucket.sessionKey === initialKey
+          ? (lastBucket.byDir.get(initialPath) ?? 0)
+          : 0;
+      if (!options?.force && requestedAckSeq > 0 && requestedAckSeq <= lastDirSeq) {
+        return;
+      }
       const activeRefresh = inFlightRefreshRef.current;
       if (
         activeRefresh &&
         activeRefresh.sessionKey === initialKey &&
         activeRefresh.path === initialPath
       ) {
+        if (!options?.force && requestedAckSeq <= activeRefresh.coveredSeq) {
+          return;
+        }
         const prevSeq = queuedRefreshRef.current?.acknowledgeSeq ?? 0;
         queuedRefreshRef.current = {
           session: initialSession,
           sessionKey: initialKey,
           path: initialPath,
-          acknowledgeSeq: Math.max(prevSeq, initialAckSeq),
+          acknowledgeSeq: Math.max(prevSeq, requestedAckSeq),
+          force: options?.force || queuedRefreshRef.current?.force,
         };
         return;
       }
       void (async () => {
         let nextSession: SftpSessionInfo | null = initialSession;
         let nextPath = initialPath;
-        let nextAckSeq = initialAckSeq;
+        let nextAckSeq = requestedAckSeq;
+        let nextForce = Boolean(options?.force);
         while (nextSession) {
           const sessionKey = `${nextSession.hostId}:${nextSession.hostSessionId}:${nextSession.id}`;
-          inFlightRefreshRef.current = { sessionKey, path: nextPath };
+          const coveredSeq = Math.max(nextAckSeq, confirmedSaveRevisionRef.current);
+          const currentBucket = lastConfirmedRefreshSeqByDirRef.current;
+          const currentDirSeq =
+            currentBucket && currentBucket.sessionKey === sessionKey
+              ? (currentBucket.byDir.get(nextPath) ?? 0)
+              : 0;
+          if (!nextForce && coveredSeq > 0 && coveredSeq <= currentDirSeq) {
+            nextSession = null;
+            continue;
+          }
+          const token = ++refreshTokenRef.current;
+          inFlightRefreshRef.current = {
+            token,
+            sessionKey,
+            path: nextPath,
+            coveredSeq,
+          };
           try {
             await loadDirectory(nextSession, nextPath, {
               type: 'refresh-preserve',
-              acknowledgeSeq: nextAckSeq,
+              acknowledgeSeq: coveredSeq,
             });
           } finally {
-            if (
-              inFlightRefreshRef.current?.sessionKey === sessionKey &&
-              inFlightRefreshRef.current.path === nextPath
-            ) {
+            if (inFlightRefreshRef.current?.token === token) {
               inFlightRefreshRef.current = null;
             }
           }
@@ -525,10 +604,15 @@ function FilesWorkspaceInner({
             nextSession = null;
             continue;
           }
-          if (visibleNow.current && listingPathRef.current === queued.path) {
+          if (
+            visibleNow.current &&
+            (queued.force || listingPathRef.current === queued.path) &&
+            (queued.force || queued.acknowledgeSeq > coveredSeq)
+          ) {
             nextSession = queued.session;
             nextPath = queued.path;
             nextAckSeq = queued.acknowledgeSeq;
+            nextForce = Boolean(queued.force);
           } else {
             nextSession = null;
           }
@@ -603,6 +687,15 @@ function FilesWorkspaceInner({
         : 0;
     const requiredSeq = Math.max(dirInvalidation?.seq ?? 0, overflowSeq);
     if (requiredSeq <= 0 || requiredSeq <= lastDirSeq) {
+      return;
+    }
+    const activeRefresh = inFlightRefreshRef.current;
+    if (
+      activeRefresh &&
+      activeRefresh.sessionKey === sessionKey &&
+      activeRefresh.path === listing.path &&
+      requiredSeq <= activeRefresh.coveredSeq
+    ) {
       return;
     }
     let active = true;
@@ -899,6 +992,7 @@ function FilesWorkspaceInner({
             planId: plan.id,
             sourcePath: targetForReservation.sourcePath,
             destinationPath: targetForReservation.destinationPath,
+            initialPhase: 'reserved',
           });
           if (!reservation.ok) {
             discardStale(pending.session, remainingPlans);
@@ -909,20 +1003,44 @@ function FilesWorkspaceInner({
             }
             return;
           }
+          if (
+            !isCurrent(pending.session, pending.generation) ||
+            !registryRef.current.markFileMutationDispatched(reservation.reservationId)
+          ) {
+            registryRef.current.endFileMutationExecution(reservation.reservationId);
+            discardStale(pending.session, remainingPlans);
+            return;
+          }
+          activeDispatchedFileMutationRef.current = reservation.reservationId;
           try {
             await filesApi.execute(liveSession, plan.id);
+            registryRef.current.settleFileMutationExecution(
+              reservation.reservationId,
+              liveSession,
+              plan.id,
+              {
+                outcome: 'confirmed',
+                sourcePath: targetForReservation.sourcePath,
+                destinationPath: targetForReservation.destinationPath,
+              },
+            );
             completedTargets.push(canonicalDisplayPath(targetForReservation.sourcePath));
           } catch (reason) {
             const appErr = applicationError(reason);
-            if (appErr.code === 'outcomeUnknown') {
-              registryRef.current.recordHostUnresolvedFileMutation(
-                liveSession,
-                plan.id,
-                targetForReservation.sourcePath,
-                targetForReservation.destinationPath,
-                appErr.message,
-              );
-            }
+            const outcome = KNOWN_FILE_MUTATION_NON_EXECUTION_CODES.has(appErr.code)
+              ? 'knownNonExecution'
+              : 'unestablished';
+            registryRef.current.settleFileMutationExecution(
+              reservation.reservationId,
+              liveSession,
+              plan.id,
+              {
+                outcome,
+                sourcePath: targetForReservation.sourcePath,
+                destinationPath: targetForReservation.destinationPath,
+                reason: appErr.message,
+              },
+            );
             discardStale(pending.session, pending.plans.slice(index + 1));
             if (isCurrent(pending.session, pending.generation)) {
               setBlockedByMonacoEditor(false);
@@ -937,6 +1055,9 @@ function FilesWorkspaceInner({
             }
             return;
           } finally {
+            if (activeDispatchedFileMutationRef.current === reservation.reservationId) {
+              activeDispatchedFileMutationRef.current = null;
+            }
             registryRef.current.endFileMutationExecution(reservation.reservationId);
           }
         } else {
@@ -1337,7 +1458,7 @@ function FilesWorkspaceInner({
             {sftp && connected && ownsConnection && (
               <Button
                 onClick={() => {
-                  triggerCoalescedRefresh(sftp, refreshError.path);
+                  triggerCoalescedRefresh(sftp, refreshError.path, 0, { force: true });
                 }}
               >
                 Retry refresh
