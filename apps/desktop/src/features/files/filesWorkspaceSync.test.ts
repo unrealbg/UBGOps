@@ -6,6 +6,7 @@ import type {
 } from '../editor/ReadOnlyEditorRegistry';
 import {
   buildRenameDestinationPath,
+  computeFilesWorkspaceDensity,
   computeVisibleBreadcrumbs,
   evaluateFileMutationProtection,
   hasUnsafeClipboardPathChars,
@@ -229,5 +230,72 @@ describe('filesWorkspaceSync (Task D protection, breadcrumbs, and clipboard safe
     expect(hasUnsafeClipboardPathChars('/srv/safe/app.conf')).toBe(false);
     expect(hasUnsafeClipboardPathChars('/srv/bad\nrm -rf /')).toBe(true);
     expect(hasUnsafeClipboardPathChars('/srv/bidi\u202Etxt')).toBe(true);
+  });
+
+  it('computes adaptive Files workspace density strictly from panel dimensions', () => {
+    // 960x640 minimum 3-pane Files slot (~240x421)
+    const minSlot = computeFilesWorkspaceDensity({
+      panelWidthPx: 240,
+      panelHeightPx: 421,
+      compact: true,
+    });
+    expect(minSlot).toEqual({
+      measured: true,
+      narrow: true,
+      veryNarrow: true,
+      short: true,
+      veryShort: true,
+      consolidateActions: true,
+      compactHeading: true,
+      condenseViewOptions: true,
+      hideSecondaryColumns: true,
+      noticesMaxHeightPx: 101,
+    });
+
+    // 1320x860 default 3-pane Files slot (~259.5x664) -> still consolidated due to narrow width
+    const defaultSlot = computeFilesWorkspaceDensity({
+      panelWidthPx: 259.5,
+      panelHeightPx: 664,
+      compact: true,
+    });
+    expect(defaultSlot.consolidateActions).toBe(true);
+    expect(defaultSlot.veryNarrow).toBe(true);
+    expect(defaultSlot.short).toBe(false);
+    expect(defaultSlot.noticesMaxHeightPx).toBe(116);
+
+    // Wide splitter (~620x664) expands actions & restores full columns even inside compact=true
+    const wideSplit = computeFilesWorkspaceDensity({
+      panelWidthPx: 620,
+      panelHeightPx: 664,
+      compact: true,
+    });
+    expect(wideSplit.consolidateActions).toBe(false);
+    expect(wideSplit.condenseViewOptions).toBe(false);
+    expect(wideSplit.hideSecondaryColumns).toBe(false);
+    expect(wideSplit.compactHeading).toBe(true);
+    expect(wideSplit.noticesMaxHeightPx).toBeNull();
+
+    // Wide but short panel (~720x420) consolidates actions due to constrained panel height
+    const wideShort = computeFilesWorkspaceDensity({
+      panelWidthPx: 720,
+      panelHeightPx: 420,
+      compact: false,
+    });
+    expect(wideShort.narrow).toBe(false);
+    expect(wideShort.short).toBe(true);
+    expect(wideShort.consolidateActions).toBe(true);
+    expect(wideShort.hideSecondaryColumns).toBe(false);
+    expect(wideShort.noticesMaxHeightPx).toBe(100);
+
+    // Unmeasured jsdom baseline preserves full action buttons cleanly
+    const unmeasured = computeFilesWorkspaceDensity({
+      panelWidthPx: 0,
+      panelHeightPx: 0,
+      compact: false,
+    });
+    expect(unmeasured.measured).toBe(false);
+    expect(unmeasured.consolidateActions).toBe(false);
+    expect(unmeasured.hideSecondaryColumns).toBe(false);
+    expect(unmeasured.noticesMaxHeightPx).toBeNull();
   });
 });

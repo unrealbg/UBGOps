@@ -30,6 +30,19 @@ export interface ComputedBreadcrumbs {
   readonly visibleTailCrumbs: readonly RemoteBreadcrumb[];
 }
 
+export interface FilesWorkspaceDensity {
+  readonly measured: boolean;
+  readonly narrow: boolean;
+  readonly veryNarrow: boolean;
+  readonly short: boolean;
+  readonly veryShort: boolean;
+  readonly consolidateActions: boolean;
+  readonly compactHeading: boolean;
+  readonly condenseViewOptions: boolean;
+  readonly hideSecondaryColumns: boolean;
+  readonly noticesMaxHeightPx: number | null;
+}
+
 const ACTIVE_TRANSFER_STATES = new Set<TransferJob['state']>([
   'queued',
   'preparing',
@@ -592,5 +605,46 @@ export function computeVisibleBreadcrumbs(
     rootCrumb: breadcrumbs[0] ?? null,
     collapsedCrumbs: breadcrumbs.slice(1, breadcrumbs.length - safeTailCount),
     visibleTailCrumbs: breadcrumbs.slice(breadcrumbs.length - safeTailCount),
+  };
+}
+
+/**
+ * Computes Files workspace layout density from the live panel dimensions
+ * rather than viewport width so embedded/split panels adapt independently.
+ */
+export function computeFilesWorkspaceDensity({
+  panelWidthPx,
+  panelHeightPx,
+  compact,
+}: {
+  panelWidthPx: number;
+  panelHeightPx: number;
+  compact: boolean;
+}): FilesWorkspaceDensity {
+  const measured = panelWidthPx > 0 || panelHeightPx > 0;
+  const narrow = panelWidthPx > 0 && panelWidthPx < 560;
+  const veryNarrow = panelWidthPx > 0 && panelWidthPx < 360;
+  const short = panelHeightPx > 0 && panelHeightPx < 580;
+  const veryShort = panelHeightPx > 0 && panelHeightPx < 460;
+  const consolidateActions = measured ? narrow || short : false;
+  const condenseViewOptions = measured ? narrow || short : false;
+  const hideSecondaryColumns =
+    panelWidthPx > 0 ? panelWidthPx < 600 : compact;
+  const noticesMaxHeightPx =
+    measured && (narrow || short) && panelHeightPx > 0
+      ? Math.max(64, Math.min(116, Math.floor(panelHeightPx * 0.24)))
+      : null;
+
+  return {
+    measured,
+    narrow,
+    veryNarrow,
+    short,
+    veryShort,
+    consolidateActions,
+    compactHeading: compact || narrow || short,
+    condenseViewOptions,
+    hideSecondaryColumns,
+    noticesMaxHeightPx,
   };
 }

@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import type {
   AppError,
@@ -17,6 +17,7 @@ import { Icon } from '../../components/Icon';
 import { buildRemoteBreadcrumbs, parentRemotePath } from './remotePath';
 import {
   buildRenameDestinationPath,
+  computeFilesWorkspaceDensity,
   computeVisibleBreadcrumbs,
   evaluateFileMutationProtection,
   hasUnsafeClipboardPathChars,
@@ -175,6 +176,9 @@ function FilesWorkspaceInner({
   const [copyStatus, setCopyStatus] = useState<{ tone: 'neutral' | 'warning'; message: string } | null>(null);
   const [breadcrumbMenuOpen, setBreadcrumbMenuOpen] = useState(false);
   const [breadcrumbWidth, setBreadcrumbWidth] = useState(0);
+  const [panelSize, setPanelSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  const [actionsMenuHostId, setActionsMenuHostId] = useState<string | null>(null);
+  const actionsMenuId = useId();
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('skip');
   const [approval, setApproval] = useState<Approval | null>(null);
   const [dialog, setDialog] = useState<EntryDialog>(null);
@@ -206,6 +210,11 @@ function FilesWorkspaceInner({
   const breadcrumbTriggerRef = useRef<HTMLButtonElement | null>(null);
   const breadcrumbMenuRef = useRef<HTMLDivElement | null>(null);
   const breadcrumbMenuFocusTargetRef = useRef<'first' | 'last'>('first');
+  const workspaceRef = useRef<HTMLElement | null>(null);
+  const actionsOverflowRef = useRef<HTMLDivElement | null>(null);
+  const actionsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const actionsMenuRef = useRef<HTMLDivElement | null>(null);
+  const actionsMenuFocusTargetRef = useRef<'first' | 'last'>('first');
   const inFlightRefreshRef = useRef<{
     token: number;
     sessionKey: string;
@@ -1295,6 +1304,83 @@ function FilesWorkspaceInner({
   }, [onTransfersCountChange, transfers.length]);
 
   const hasBreadcrumbs = Boolean(listing && breadcrumbs.length > 0 && !showReadOnlyViewer);
+  const density = useMemo(
+    () =>
+      computeFilesWorkspaceDensity({
+        panelWidthPx: panelSize.width,
+        panelHeightPx: panelSize.height,
+        compact,
+      }),
+    [compact, panelSize.height, panelSize.width],
+  );
+
+  const actionsMenuOpen =
+    actionsMenuHostId === host.id &&
+    visible &&
+    !showReadOnlyViewer &&
+    density.consolidateActions;
+
+  useLayoutEffect(() => {
+    const element = workspaceRef.current;
+    if (!element) return;
+    const measure = () => {
+      const rect = element.getBoundingClientRect();
+      // Ignore 0x0 measurements while the panel is hidden so hidden panels retain
+      // their last measured density without spurious transitions.
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nextDensity = computeFilesWorkspaceDensity({
+        panelWidthPx: rect.width,
+        panelHeightPx: rect.height,
+        compact,
+      });
+      if (!nextDensity.consolidateActions) {
+        setActionsMenuHostId(null);
+      }
+      setPanelSize((prev) =>
+        prev.width === rect.width && prev.height === rect.height
+          ? prev
+          : { width: rect.width, height: rect.height },
+      );
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    measure();
+    return () => observer.disconnect();
+  }, [compact, visible]);
+
+  useEffect(() => {
+    if (!actionsMenuOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Node && actionsOverflowRef.current?.contains(target)) {
+        return;
+      }
+      setActionsMenuHostId(null);
+    };
+    document.addEventListener('pointerdown', handlePointerDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown, true);
+    };
+  }, [actionsMenuOpen]);
+
+  useEffect(() => {
+    if (!actionsMenuOpen) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      const items = Array.from(
+        actionsMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+      );
+      if (items.length === 0) return;
+      const target =
+        actionsMenuFocusTargetRef.current === 'last' ? items[items.length - 1] : items[0];
+      target?.focus();
+    });
+    return () => {
+      active = false;
+    };
+  }, [actionsMenuOpen]);
+
   useLayoutEffect(() => {
     const element = breadcrumbNavRef.current;
     if (!element) return;
@@ -1389,9 +1475,38 @@ function FilesWorkspaceInner({
     }
   }
 
+  const hasNotices = Boolean(
+    !connected ||
+      ((stale || (!!listing && !ownsConnection)) && connected) ||
+      displayedError ||
+      refreshError ||
+      copyStatus,
+  );
+  const singleSelectedEntry = selectedEntries.length === 1 ? selectedEntries[0]! : null;
+  const singleSelectedFile =
+    singleSelectedEntry && singleSelectedEntry.kind === 'file' ? singleSelectedEntry : null;
+  const canInspectSelectedProperties = Boolean(
+    sftp && connected && ownsConnection && !stale && singleSelectedEntry,
+  );
+
+  const workspaceClassName = [
+    'files-workspace',
+    compact ? 'files-workspace--compact' : '',
+    showReadOnlyViewer ? 'files-workspace--viewer' : '',
+    density.narrow ? 'files-workspace--narrow' : '',
+    density.veryNarrow ? 'files-workspace--very-narrow' : '',
+    density.short ? 'files-workspace--short' : '',
+    density.veryShort ? 'files-workspace--very-short' : '',
+    density.hideSecondaryColumns ? 'files-workspace--condensed-cols' : '',
+    density.consolidateActions ? 'files-workspace--consolidated' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   return (
     <section
-      className={`files-workspace ${compact ? 'files-workspace--compact' : ''} ${showReadOnlyViewer ? 'files-workspace--viewer' : ''}`}
+      ref={workspaceRef}
+      className={workspaceClassName}
       aria-label={`Files on ${host.displayName}`}
       hidden={!visible}
       onKeyDown={handleWorkspaceKeyDown}
@@ -1399,15 +1514,37 @@ function FilesWorkspaceInner({
       {!viewerFocusedNow && (
       <div className={`files-controls ${showReadOnlyViewer ? 'files-controls--viewer' : ''}`}>
       <header className="files-heading">
-        <div><div className="eyebrow">SFTP WORKSPACE</div><h1>{host.displayName} files</h1></div>
+        <div className="files-heading-title">
+          {!density.compactHeading && <div className="eyebrow">SFTP WORKSPACE</div>}
+          <h1 title={`${host.displayName} files`}>{host.displayName} files</h1>
+        </div>
         {showReadOnlyViewer && currentPath && (
           <span className="files-viewer-path mono" title={currentPath}>
             {currentPath}
           </span>
         )}
-        <div className="files-session">{sftp ? `SFTP v${sftp.protocolVersion}` : connected ? (coordinator.opening ? 'Opening SFTP…' : 'SFTP unavailable') : 'Disconnected'}</div>
-        {compact && onShowFull && <Button onClick={onShowFull}>{editorHoisted ? 'Maximize Files' : 'Open full Files view'}</Button>}
+        <div className="files-heading-meta">
+          <div className="files-session">{sftp ? `SFTP v${sftp.protocolVersion}` : connected ? (coordinator.opening ? 'Opening SFTP…' : 'SFTP unavailable') : 'Disconnected'}</div>
+          {compact && onShowFull && (
+            <Button
+              aria-label={editorHoisted ? 'Maximize Files' : 'Open full Files view'}
+              title={editorHoisted ? 'Maximize Files' : 'Open full Files view'}
+              onClick={() => {
+                setActionsMenuHostId(null);
+                onShowFull();
+              }}
+            >
+              {editorHoisted ? (density.veryNarrow ? 'Maximize' : 'Maximize Files') : 'Open full Files view'}
+            </Button>
+          )}
+        </div>
       </header>
+      {hasNotices && (
+        <div
+          className="files-notices"
+          data-testid="files-notices"
+          style={density.noticesMaxHeightPx ? { maxHeight: `${density.noticesMaxHeightPx}px` } : undefined}
+        >
       {!connected && <Notice>Connect this host to browse files. {listing && 'The visible listing is stale and mutations are disabled.'}<div className="notice-action"><Button onClick={onShowOverview}>Open overview</Button></div></Notice>}
       {(stale || (!!listing && !ownsConnection)) && connected && (
         <Notice>
@@ -1480,6 +1617,8 @@ function FilesWorkspaceInner({
           </div>
         </Notice>
       )}
+        </div>
+      )}
       {!showReadOnlyViewer && (
         <>
       <div className="files-toolbar" aria-label="File navigation">
@@ -1551,7 +1690,7 @@ function FilesWorkspaceInner({
             void handleCopyRemotePath();
           }}
         >
-          Copy path
+          {density.veryNarrow ? 'Copy' : 'Copy path'}
         </Button>
       </div>
       {listing && breadcrumbs.length > 0 && (
@@ -1705,27 +1844,260 @@ function FilesWorkspaceInner({
           })}
         </nav>
       )}
-      <div className="files-actions" hidden={compact && !editorHoisted}>
-        <Button disabled={!canMutate} onClick={() => void upload()}>Upload files…</Button>
-        <Button disabled={!canMutate || !selectedEntries.some((entry) => entry.kind === 'file')} onClick={() => void download()}>Download selected…</Button>
-        <Button disabled={!canMutate || !!editor || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) void viewReadOnly(entry); }}>View (Read-only)</Button>
-        <Button disabled={!canMutate || !!editor || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) void openInMonaco(entry); }}>Edit in Monaco</Button>
-        <Button disabled={!canMutate || !!editor || openingEditor || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) void openEditor(entry); }}>Edit</Button>
-        <Button disabled={!canMutate} onClick={() => openEntryDialog({ type: 'mkdir', value: '' })}>New directory</Button>
-        <Button disabled={!canMutate || selectedEntries.length !== 1 || selectedEntries[0]?.kind !== 'file'} onClick={() => { const entry = selectedEntries[0]; if (entry) openEntryDialog({ type: 'rename', entry, value: entry.name }); }}>Rename</Button>
-        <Button variant="danger" disabled={!canMutate || selectedEntries.length === 0} onClick={() => void prepareDelete()}>Delete</Button>
-        <label>Conflict <select value={conflictPolicy} onChange={(event) => setConflictPolicy(event.target.value as ConflictPolicy)}><option value="skip">Skip</option><option value="keepBoth">Keep both</option><option value="replace">Replace</option></select></label>
-      </div>
-      <div className="files-view-options">
-        <label><input type="checkbox" checked={showHidden} onChange={(event) => setShowHidden(event.target.checked)} /> Show hidden</label>
-        <label>Filter loaded entries <input value={filter} onChange={(event) => setFilter(event.target.value)} /></label>
-        <span>{listing ? `${listing.entries.length}${listing.partial ? '+' : ''} loaded` : 'No listing'}</span>
-        {!editorHoisted && !compact && !editor && !showReadOnlyViewer && (hostTabs.length > 0 || hostPending.length > 0) && (
-          <Button onClick={() => updateViewerOpen(true)}>
-            Open viewer ({hostTabs.length})
-          </Button>
+      <div
+        className={`files-actions ${density.consolidateActions ? 'files-actions--consolidated' : ''}`}
+        hidden={compact && !editorHoisted}
+      >
+        {density.consolidateActions ? (
+          <>
+            <Button
+              aria-label="Edit in Monaco"
+              title="Edit in Monaco"
+              disabled={!canMutate || !!editor || !singleSelectedFile}
+              onClick={() => { if (singleSelectedFile) void openInMonaco(singleSelectedFile); }}
+            >
+              {density.veryNarrow ? 'Monaco' : 'Edit in Monaco'}
+            </Button>
+            <Button
+              aria-label="View (Read-only)"
+              title="View (Read-only)"
+              disabled={!canMutate || !!editor || !singleSelectedFile}
+              onClick={() => { if (singleSelectedFile) void viewReadOnly(singleSelectedFile); }}
+            >
+              {density.narrow ? 'View' : 'View (Read-only)'}
+            </Button>
+            <Button
+              variant="danger"
+              disabled={!canMutate || selectedEntries.length === 0}
+              onClick={() => void prepareDelete()}
+            >
+              Delete
+            </Button>
+            <div ref={actionsOverflowRef} className="files-actions-overflow">
+              <button
+                ref={actionsTriggerRef}
+                type="button"
+                className="button button--ghost files-actions-more-btn"
+                aria-haspopup="menu"
+                aria-expanded={actionsMenuOpen}
+                aria-controls={actionsMenuId}
+                aria-label="More file actions"
+                title="More file actions"
+                onClick={() => {
+                  actionsMenuFocusTargetRef.current = 'first';
+                  setActionsMenuHostId((current) => (current === host.id ? null : host.id));
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const wantLast = event.key === 'ArrowUp';
+                    actionsMenuFocusTargetRef.current = wantLast ? 'last' : 'first';
+                    if (!actionsMenuOpen) {
+                      setActionsMenuHostId(host.id);
+                    } else {
+                      const items = Array.from(
+                        actionsMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+                      );
+                      (wantLast ? items[items.length - 1] : items[0])?.focus();
+                    }
+                  }
+                }}
+              >
+                More ▾
+              </button>
+              {actionsMenuOpen && (
+                <div
+                  id={actionsMenuId}
+                  ref={actionsMenuRef}
+                  className="files-actions-menu"
+                  role="menu"
+                  aria-label="More file actions"
+                  onKeyDown={(event) => {
+                    if (event.key === 'Escape') {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setActionsMenuHostId(null);
+                      actionsTriggerRef.current?.focus();
+                      return;
+                    }
+                    if (event.key === 'Tab') {
+                      setActionsMenuHostId(null);
+                      return;
+                    }
+                    if (event.target instanceof HTMLSelectElement) {
+                      return;
+                    }
+                    const items = Array.from(
+                      actionsMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+                    );
+                    if (items.length === 0) return;
+                    const currentIndex = items.findIndex((item) => item === document.activeElement);
+                    if (event.key === 'ArrowDown') {
+                      event.preventDefault();
+                      const next = currentIndex >= 0 ? (currentIndex + 1) % items.length : 0;
+                      items[next]?.focus();
+                    } else if (event.key === 'ArrowUp') {
+                      event.preventDefault();
+                      const next =
+                        currentIndex >= 0
+                          ? (currentIndex - 1 + items.length) % items.length
+                          : items.length - 1;
+                      items[next]?.focus();
+                    } else if (event.key === 'Home') {
+                      event.preventDefault();
+                      items[0]?.focus();
+                    } else if (event.key === 'End') {
+                      event.preventDefault();
+                      items[items.length - 1]?.focus();
+                    }
+                  }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label="Edit"
+                    disabled={!canMutate || !!editor || openingEditor || !singleSelectedFile}
+                    onClick={() => {
+                      setActionsMenuHostId(null);
+                      if (singleSelectedFile) void openEditor(singleSelectedFile);
+                    }}
+                  >
+                    Edit (Legacy)
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!canMutate || !singleSelectedFile}
+                    onClick={() => {
+                      setActionsMenuHostId(null);
+                      if (singleSelectedFile) {
+                        openEntryDialog({ type: 'rename', entry: singleSelectedFile, value: singleSelectedFile.name });
+                      }
+                    }}
+                  >
+                    Rename
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!canMutate}
+                    onClick={() => {
+                      setActionsMenuHostId(null);
+                      openEntryDialog({ type: 'mkdir', value: '' });
+                    }}
+                  >
+                    New directory
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!canMutate}
+                    onClick={() => {
+                      setActionsMenuHostId(null);
+                      void upload();
+                    }}
+                  >
+                    Upload files…
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!canMutate || !selectedEntries.some((entry) => entry.kind === 'file')}
+                    onClick={() => {
+                      setActionsMenuHostId(null);
+                      void download();
+                    }}
+                  >
+                    Download selected…
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!canInspectSelectedProperties}
+                    onClick={() => {
+                      setActionsMenuHostId(null);
+                      if (singleSelectedEntry) void showProperties(singleSelectedEntry);
+                    }}
+                  >
+                    Properties
+                  </button>
+                  <div className="files-actions-menu-divider" role="separator" />
+                  <div className="files-actions-menu-policy">
+                    <label>
+                      <span>Conflict</span>
+                      <select
+                        value={conflictPolicy}
+                        onChange={(event) => setConflictPolicy(event.target.value as ConflictPolicy)}
+                      >
+                        <option value="skip">Skip</option>
+                        <option value="keepBoth">Keep both</option>
+                        <option value="replace">Replace</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <Button disabled={!canMutate} onClick={() => void upload()}>Upload files…</Button>
+            <Button disabled={!canMutate || !selectedEntries.some((entry) => entry.kind === 'file')} onClick={() => void download()}>Download selected…</Button>
+            <Button disabled={!canMutate || !!editor || !singleSelectedFile} onClick={() => { if (singleSelectedFile) void viewReadOnly(singleSelectedFile); }}>View (Read-only)</Button>
+            <Button disabled={!canMutate || !!editor || !singleSelectedFile} onClick={() => { if (singleSelectedFile) void openInMonaco(singleSelectedFile); }}>Edit in Monaco</Button>
+            <Button disabled={!canMutate || !!editor || openingEditor || !singleSelectedFile} onClick={() => { if (singleSelectedFile) void openEditor(singleSelectedFile); }}>Edit</Button>
+            <Button disabled={!canMutate} onClick={() => openEntryDialog({ type: 'mkdir', value: '' })}>New directory</Button>
+            <Button disabled={!canMutate || !singleSelectedFile} onClick={() => { if (singleSelectedFile) openEntryDialog({ type: 'rename', entry: singleSelectedFile, value: singleSelectedFile.name }); }}>Rename</Button>
+            <Button variant="danger" disabled={!canMutate || selectedEntries.length === 0} onClick={() => void prepareDelete()}>Delete</Button>
+            <label>Conflict <select value={conflictPolicy} onChange={(event) => setConflictPolicy(event.target.value as ConflictPolicy)}><option value="skip">Skip</option><option value="keepBoth">Keep both</option><option value="replace">Replace</option></select></label>
+          </>
         )}
       </div>
+      {density.condenseViewOptions ? (
+        <div className="files-view-options files-view-options--compact">
+          <label className="files-filter-field">
+            <span className="sr-only">Filter loaded entries</span>
+            <input
+              aria-label="Filter loaded entries"
+              placeholder="Filter…"
+              value={filter}
+              onChange={(event) => setFilter(event.target.value)}
+            />
+          </label>
+          <label className="files-hidden-toggle" title="Show hidden files">
+            <input
+              type="checkbox"
+              aria-label="Show hidden"
+              checked={showHidden}
+              onChange={(event) => setShowHidden(event.target.checked)}
+            />
+            <span>Hidden</span>
+          </label>
+          <span
+            className="files-entry-count"
+            title={listing ? `${listing.entries.length}${listing.partial ? '+' : ''} loaded` : 'No listing'}
+          >
+            {listing ? `${listing.entries.length}${listing.partial ? '+' : ''}` : '0'}
+          </span>
+          {!editorHoisted && !compact && !editor && !showReadOnlyViewer && (hostTabs.length > 0 || hostPending.length > 0) && (
+            <Button onClick={() => updateViewerOpen(true)}>
+              Open viewer ({hostTabs.length})
+            </Button>
+          )}
+        </div>
+      ) : (
+        <div className="files-view-options">
+          <label><input type="checkbox" checked={showHidden} onChange={(event) => setShowHidden(event.target.checked)} /> Show hidden</label>
+          <label>Filter loaded entries <input value={filter} onChange={(event) => setFilter(event.target.value)} /></label>
+          <span>{listing ? `${listing.entries.length}${listing.partial ? '+' : ''} loaded` : 'No listing'}</span>
+          {!editorHoisted && !compact && !editor && !showReadOnlyViewer && (hostTabs.length > 0 || hostPending.length > 0) && (
+            <Button onClick={() => updateViewerOpen(true)}>
+              Open viewer ({hostTabs.length})
+            </Button>
+          )}
+        </div>
+      )}
         </>
       )}
       </div>
@@ -1869,7 +2241,7 @@ function FilesWorkspaceInner({
               )}
               {entries.map((entry) => <tr key={entry.path} className={selected.has(entry.path) ? 'is-selected' : ''} onDoubleClick={() => { if (entry.kind === 'directory' && sftp) void loadDirectory(sftp, entry.path); }}>
               <td><input aria-label={`Select ${entry.displayName}`} type="checkbox" checked={selected.has(entry.path)} onChange={(event) => toggle(entry.path, event.target.checked)} /></td>
-              <td><button className="file-name" onClick={() => toggle(entry.path, !selected.has(entry.path))} onKeyDown={(event) => { if (event.key === 'Enter' && entry.kind === 'directory' && sftp) void loadDirectory(sftp, entry.path); }}>{entry.kind === 'directory' ? '📁' : entry.kind === 'symlink' ? '↗' : '▧'} {entry.displayName}</button></td>
+              <td><button className="file-name" title={entry.displayName} onClick={() => toggle(entry.path, !selected.has(entry.path))} onKeyDown={(event) => { if (event.key === 'Enter' && entry.kind === 'directory' && sftp) void loadDirectory(sftp, entry.path); }}>{entry.kind === 'directory' ? '📁' : entry.kind === 'symlink' ? '↗' : '▧'} {entry.displayName}</button></td>
               <td>{entry.kind}</td><td>{entry.sizeBytes ?? 'Unknown'}</td><td>{entry.modifiedAt ? new Date(entry.modifiedAt).toLocaleString() : 'Unknown'}</td><td>{entry.permissions ?? 'Unknown'}</td>
               <td className="files-row-actions">
                 {(editorHoisted || !compact) && entry.kind === 'file' && (
