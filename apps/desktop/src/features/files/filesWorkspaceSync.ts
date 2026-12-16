@@ -43,6 +43,17 @@ export interface FilesWorkspaceDensity {
   readonly noticesMaxHeightPx: number | null;
 }
 
+export interface OverflowMenuLayout {
+  readonly placement: 'below' | 'above';
+  readonly maxHeightPx: number;
+}
+
+export const OVERFLOW_MENU_MAX_HEIGHT_PX = 280;
+export const OVERFLOW_MENU_MIN_HEIGHT_PX = 96;
+export const OVERFLOW_MENU_DEFAULT_PREFERRED_HEIGHT_PX = 236;
+export const OVERFLOW_MENU_EDGE_PADDING_PX = 4;
+export const OVERFLOW_MENU_TRIGGER_GAP_PX = 4;
+
 const ACTIVE_TRANSFER_STATES = new Set<TransferJob['state']>([
   'queued',
   'preparing',
@@ -647,4 +658,65 @@ export function computeFilesWorkspaceDensity({
     hideSecondaryColumns,
     noticesMaxHeightPx,
   };
+}
+
+/**
+ * Computes bounded placement and height for the Files overflow menu so it stays
+ * inside both the Files workspace overflow boundary and the application viewport.
+ */
+export function computeOverflowMenuLayout({
+  workspaceTop,
+  workspaceBottom,
+  triggerTop,
+  triggerBottom,
+  viewportHeight,
+  contentHeightPx,
+}: {
+  workspaceTop: number;
+  workspaceBottom: number;
+  triggerTop: number;
+  triggerBottom: number;
+  viewportHeight: number;
+  contentHeightPx?: number;
+}): OverflowMenuLayout {
+  if (workspaceBottom <= workspaceTop || triggerBottom <= triggerTop || viewportHeight <= 0) {
+    return {
+      placement: 'below',
+      maxHeightPx: OVERFLOW_MENU_MAX_HEIGHT_PX,
+    };
+  }
+
+  const clipTop = Math.max(
+    OVERFLOW_MENU_EDGE_PADDING_PX,
+    workspaceTop + OVERFLOW_MENU_EDGE_PADDING_PX,
+  );
+  const clipBottom = Math.min(
+    viewportHeight - OVERFLOW_MENU_EDGE_PADDING_PX,
+    workspaceBottom - OVERFLOW_MENU_EDGE_PADDING_PX,
+  );
+  const spaceBelow = Math.max(
+    0,
+    Math.floor(clipBottom - (triggerBottom + OVERFLOW_MENU_TRIGGER_GAP_PX)),
+  );
+  const spaceAbove = Math.max(
+    0,
+    Math.floor(triggerTop - OVERFLOW_MENU_TRIGGER_GAP_PX - clipTop),
+  );
+  const preferredHeight = Math.min(
+    OVERFLOW_MENU_MAX_HEIGHT_PX,
+    Math.max(
+      OVERFLOW_MENU_MIN_HEIGHT_PX,
+      Math.ceil(contentHeightPx ?? OVERFLOW_MENU_DEFAULT_PREFERRED_HEIGHT_PX),
+    ),
+  );
+
+  const placement: 'below' | 'above' =
+    spaceBelow >= preferredHeight || spaceBelow >= spaceAbove ? 'below' : 'above';
+  const available = placement === 'below' ? spaceBelow : spaceAbove;
+  const maxHeightPx =
+    available > 0
+      ? Math.min(OVERFLOW_MENU_MAX_HEIGHT_PX, available)
+      : OVERFLOW_MENU_MIN_HEIGHT_PX;
+
+  return { placement, maxHeightPx };
 }

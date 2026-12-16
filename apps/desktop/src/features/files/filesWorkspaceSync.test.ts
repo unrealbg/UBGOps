@@ -5,8 +5,10 @@ import type {
   SessionProtectionSnapshot,
 } from '../editor/ReadOnlyEditorRegistry';
 import {
+  OVERFLOW_MENU_MAX_HEIGHT_PX,
   buildRenameDestinationPath,
   computeFilesWorkspaceDensity,
+  computeOverflowMenuLayout,
   computeVisibleBreadcrumbs,
   evaluateFileMutationProtection,
   hasUnsafeClipboardPathChars,
@@ -297,5 +299,54 @@ describe('filesWorkspaceSync (Task D protection, breadcrumbs, and clipboard safe
     expect(unmeasured.consolidateActions).toBe(false);
     expect(unmeasured.hideSecondaryColumns).toBe(false);
     expect(unmeasured.noticesMaxHeightPx).toBeNull();
+  });
+
+  it('computes adaptive overflow menu placement and bounded height within workspace and viewport limits', () => {
+    const plentyBelow = computeOverflowMenuLayout({
+      workspaceTop: 40,
+      workspaceBottom: 560,
+      triggerTop: 140,
+      triggerBottom: 166,
+      viewportHeight: 768,
+      contentHeightPx: 236,
+    });
+    expect(plentyBelow).toEqual({
+      placement: 'below',
+      maxHeightPx: OVERFLOW_MENU_MAX_HEIGHT_PX,
+    });
+
+    const crampedWithNotices = computeOverflowMenuLayout({
+      workspaceTop: 48,
+      workspaceBottom: 380,
+      triggerTop: 292,
+      triggerBottom: 318,
+      viewportHeight: 640,
+      contentHeightPx: 236,
+    });
+    expect(crampedWithNotices.placement).toBe('above');
+    expect(crampedWithNotices.maxHeightPx).toBe(236);
+
+    const clampedToViewport = computeOverflowMenuLayout({
+      workspaceTop: 20,
+      workspaceBottom: 900,
+      triggerTop: 500,
+      triggerBottom: 526,
+      viewportHeight: 640,
+      contentHeightPx: 236,
+    });
+    expect(clampedToViewport.placement).toBe('above');
+    expect(clampedToViewport.maxHeightPx).toBe(280);
+
+    const fallback = computeOverflowMenuLayout({
+      workspaceTop: 0,
+      workspaceBottom: 0,
+      triggerTop: 0,
+      triggerBottom: 0,
+      viewportHeight: 640,
+    });
+    expect(fallback).toEqual({
+      placement: 'below',
+      maxHeightPx: OVERFLOW_MENU_MAX_HEIGHT_PX,
+    });
   });
 });

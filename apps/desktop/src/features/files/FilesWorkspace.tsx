@@ -16,12 +16,15 @@ import { useHostSession } from '../../api/queries';
 import { Icon } from '../../components/Icon';
 import { buildRemoteBreadcrumbs, parentRemotePath } from './remotePath';
 import {
+  OVERFLOW_MENU_MAX_HEIGHT_PX,
   buildRenameDestinationPath,
   computeFilesWorkspaceDensity,
+  computeOverflowMenuLayout,
   computeVisibleBreadcrumbs,
   evaluateFileMutationProtection,
   hasUnsafeClipboardPathChars,
   type FileMutationTarget,
+  type OverflowMenuLayout,
 } from './filesWorkspaceSync';
 import { RemoteTextEditor } from './RemoteTextEditor';
 import { ReadOnlyEditorPanel, type QuickOpenRemoteFile } from '../editor/ReadOnlyEditorPanel';
@@ -178,6 +181,10 @@ function FilesWorkspaceInner({
   const [breadcrumbWidth, setBreadcrumbWidth] = useState(0);
   const [panelSize, setPanelSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [actionsMenuHostId, setActionsMenuHostId] = useState<string | null>(null);
+  const [actionsMenuLayout, setActionsMenuLayout] = useState<OverflowMenuLayout>({
+    placement: 'below',
+    maxHeightPx: OVERFLOW_MENU_MAX_HEIGHT_PX,
+  });
   const actionsMenuId = useId();
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('skip');
   const [approval, setApproval] = useState<Approval | null>(null);
@@ -211,6 +218,7 @@ function FilesWorkspaceInner({
   const breadcrumbMenuRef = useRef<HTMLDivElement | null>(null);
   const breadcrumbMenuFocusTargetRef = useRef<'first' | 'last'>('first');
   const workspaceRef = useRef<HTMLElement | null>(null);
+  const controlsRef = useRef<HTMLDivElement | null>(null);
   const actionsOverflowRef = useRef<HTMLDivElement | null>(null);
   const actionsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const actionsMenuRef = useRef<HTMLDivElement | null>(null);
@@ -268,6 +276,8 @@ function FilesWorkspaceInner({
   const previousOwner = useRef(connectionOwner);
   const compact = presentation === 'compact';
   const ownsConnection = coordinator.ownsConnection;
+  const connectedNowRef = useRef(connected);
+  const ownsConnectionNowRef = useRef(ownsConnection);
   const listingMatchesCurrentSftp =
     !listing ||
     (!!sftp &&
@@ -281,13 +291,46 @@ function FilesWorkspaceInner({
     liveApproval || dialog || planningFileOpCount > 0 || legacyEditorGuardActive,
   );
 
+  const hasLiveApprovalInRef = useCallback(() => {
+    const currentApproval = approvalRef.current;
+    const liveSftp = activeSession.current;
+    return Boolean(
+      connectedNowRef.current &&
+        ownsConnectionNowRef.current &&
+        currentApproval &&
+        liveSftp &&
+        sameSftpSession(currentApproval.session, liveSftp),
+    );
+  }, []);
+
+  const reportFilesGuardNow = useCallback(
+    (forcedActive?: boolean) => {
+      const active =
+        forcedActive ||
+        Boolean(
+          hasLiveApprovalInRef() ||
+            dialogRef.current ||
+            planningFileOpCountRef.current > 0 ||
+            legacyEditorGuardRef.current,
+        );
+      onLegacyModalGuardChange?.(active);
+    },
+    [hasLiveApprovalInRef, onLegacyModalGuardChange],
+  );
+
+  useLayoutEffect(() => {
+    activeSession.current = sftp;
+    connectedNowRef.current = connected;
+    ownsConnectionNowRef.current = ownsConnection;
+  }, [connected, ownsConnection, sftp]);
+
   useLayoutEffect(() => {
     dialogRef.current = dialog;
   }, [dialog]);
 
   useLayoutEffect(() => {
-    onLegacyModalGuardChange?.(filesGuardActive);
-  }, [filesGuardActive, onLegacyModalGuardChange]);
+    reportFilesGuardNow();
+  }, [filesGuardActive, reportFilesGuardNow]);
 
   useEffect(
     () => () => {
@@ -296,40 +339,32 @@ function FilesWorkspaceInner({
     [onLegacyModalGuardChange],
   );
 
-  const reportFilesGuardNow = useCallback(
-    (forcedActive?: boolean) => {
-      const active =
-        forcedActive ||
-        Boolean(
-          approvalRef.current ||
-            dialogRef.current ||
-            planningFileOpCountRef.current > 0 ||
-            legacyEditorGuardRef.current,
-        );
-      onLegacyModalGuardChange?.(active);
-    },
-    [onLegacyModalGuardChange],
-  );
-
   const beginPlanningFileOp = useCallback(() => {
     planningFileOpCountRef.current += 1;
     setPlanningFileOpCount((count) => count + 1);
-    onLegacyModalGuardChange?.(true);
-  }, [onLegacyModalGuardChange]);
+    reportFilesGuardNow(true);
+  }, [reportFilesGuardNow]);
 
   const endPlanningFileOp = useCallback(() => {
     planningFileOpCountRef.current = Math.max(0, planningFileOpCountRef.current - 1);
     setPlanningFileOpCount((count) => Math.max(0, count - 1));
-  }, []);
+    reportFilesGuardNow();
+  }, [reportFilesGuardNow]);
 
   const openEntryDialog = useCallback(
     (next: Exclude<EntryDialog, null>) => {
       dialogRef.current = next;
-      onLegacyModalGuardChange?.(true);
+      reportFilesGuardNow(true);
       setDialog(next);
     },
-    [onLegacyModalGuardChange],
+    [reportFilesGuardNow],
   );
+
+  const closeEntryDialog = useCallback(() => {
+    dialogRef.current = null;
+    setDialog(null);
+    reportFilesGuardNow();
+  }, [reportFilesGuardNow]);
 
   const handleLegacyEditorGuardChange = useCallback(
     (active: boolean) => {
@@ -339,10 +374,6 @@ function FilesWorkspaceInner({
     },
     [reportFilesGuardNow],
   );
-
-  useLayoutEffect(() => {
-    activeSession.current = sftp;
-  }, [sftp]);
 
   useLayoutEffect(() => {
     listingPathRef.current = listing?.path ?? null;
@@ -358,11 +389,13 @@ function FilesWorkspaceInner({
     inFlightRefreshRef.current = null;
     queuedRefreshRef.current = null;
     lastConfirmedRefreshSeqByDirRef.current = null;
-  }, [connectionOwner]);
+    reportFilesGuardNow();
+  }, [connectionOwner, reportFilesGuardNow]);
 
   function clearApproval() {
     approvalRef.current = null;
     setApproval(null);
+    reportFilesGuardNow();
   }
   function isCurrent(session: SftpSessionInfo, generation: number) {
     return mounted.current && generation === approvalGeneration.current && !!activeSession.current && sameSftpSession(session, activeSession.current);
@@ -396,7 +429,7 @@ function FilesWorkspaceInner({
       ...(meta?.openDocumentWarnings?.length ? { openDocumentWarnings: meta.openDocumentWarnings } : {}),
     };
     approvalRef.current = next;
-    onLegacyModalGuardChange?.(true);
+    reportFilesGuardNow(true);
     setApproval(next);
   }
 
@@ -640,6 +673,7 @@ function FilesWorkspaceInner({
       requestGeneration.current += 1;
       approvalGeneration.current += 1;
       approvalRef.current = null;
+      reportFilesGuardNow();
       let active = true;
       void Promise.resolve().then(() => {
         if (!active || !mounted.current) return;
@@ -660,6 +694,7 @@ function FilesWorkspaceInner({
     loadedSessionRef.current = sftp;
     approvalGeneration.current += 1;
     approvalRef.current = null;
+    reportFilesGuardNow();
     const targetPath = listingPathRef.current;
     let active = true;
     void Promise.resolve().then(() => {
@@ -674,7 +709,7 @@ function FilesWorkspaceInner({
     return () => {
       active = false;
     };
-  }, [loadDirectory, sftp, visible]);
+  }, [loadDirectory, reportFilesGuardNow, sftp, visible]);
 
   useEffect(() => {
     if (!visible || !sftp || !connected || !ownsConnection || !listing || !listingMatchesCurrentSftp) {
@@ -882,7 +917,7 @@ function FilesWorkspaceInner({
           session,
         });
         if (protection.blocked) {
-          if (isCurrent(session, generation)) setDialog(null);
+          if (isCurrent(session, generation)) closeEntryDialog();
           setBlockedByMonacoEditor(protection.hasMonacoBlocker);
           setError(protection.blockingReasons.join(' '));
           return;
@@ -902,12 +937,12 @@ function FilesWorkspaceInner({
         });
         if (postPlanProtection.blocked) {
           discardStale(session, [plan]);
-          if (isCurrent(session, generation)) setDialog(null);
+          if (isCurrent(session, generation)) closeEntryDialog();
           setBlockedByMonacoEditor(postPlanProtection.hasMonacoBlocker);
           setError(postPlanProtection.blockingReasons.join(' '));
           return;
         }
-        if (isCurrent(session, generation)) setDialog(null);
+        if (isCurrent(session, generation)) closeEntryDialog();
         publishPlans(session, generation, [plan], {
           operation: 'rename',
           protectedTargets: renameTargets,
@@ -917,7 +952,7 @@ function FilesWorkspaceInner({
         return;
       }
       const plan = await filesApi.planCreateDirectory(session, listing.path, dialog.value);
-      if (isCurrent(session, generation)) setDialog(null);
+      if (isCurrent(session, generation)) closeEntryDialog();
       publishPlans(session, generation, [plan]);
     } catch (reason) {
       if (session && createdRenamePlan) discardStale(session, [createdRenamePlan]);
@@ -1348,6 +1383,13 @@ function FilesWorkspaceInner({
     return () => observer.disconnect();
   }, [compact, visible]);
 
+  const closeActionsMenu = useCallback((restoreTriggerFocus = false) => {
+    setActionsMenuHostId(null);
+    if (restoreTriggerFocus) {
+      actionsTriggerRef.current?.focus();
+    }
+  }, []);
+
   useEffect(() => {
     if (!actionsMenuOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
@@ -1355,13 +1397,21 @@ function FilesWorkspaceInner({
       if (target instanceof Node && actionsOverflowRef.current?.contains(target)) {
         return;
       }
-      setActionsMenuHostId(null);
+      closeActionsMenu(false);
+    };
+    const handleDocumentKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      closeActionsMenu(true);
     };
     document.addEventListener('pointerdown', handlePointerDown, true);
+    document.addEventListener('keydown', handleDocumentKeyDown);
     return () => {
       document.removeEventListener('pointerdown', handlePointerDown, true);
+      document.removeEventListener('keydown', handleDocumentKeyDown);
     };
-  }, [actionsMenuOpen]);
+  }, [actionsMenuOpen, closeActionsMenu]);
 
   useEffect(() => {
     if (!actionsMenuOpen) return;
@@ -1482,6 +1532,54 @@ function FilesWorkspaceInner({
       refreshError ||
       copyStatus,
   );
+
+  useLayoutEffect(() => {
+    if (!actionsMenuOpen) return;
+    const updateMenuLayout = () => {
+      const workspaceEl = workspaceRef.current;
+      const triggerEl = actionsTriggerRef.current;
+      if (!workspaceEl || !triggerEl) return;
+      const workspaceRect = workspaceEl.getBoundingClientRect();
+      const triggerRect = triggerEl.getBoundingClientRect();
+      if (workspaceRect.height <= 0 || triggerRect.height <= 0) return;
+      const next = computeOverflowMenuLayout({
+        workspaceTop: workspaceRect.top,
+        workspaceBottom: workspaceRect.bottom,
+        triggerTop: triggerRect.top,
+        triggerBottom: triggerRect.bottom,
+        viewportHeight: window.innerHeight,
+        contentHeightPx: actionsMenuRef.current?.scrollHeight || undefined,
+      });
+      setActionsMenuLayout((prev) =>
+        prev.placement === next.placement && prev.maxHeightPx === next.maxHeightPx ? prev : next,
+      );
+    };
+    updateMenuLayout();
+    const observer = new ResizeObserver(updateMenuLayout);
+    if (workspaceRef.current) observer.observe(workspaceRef.current);
+    if (controlsRef.current) observer.observe(controlsRef.current);
+    if (actionsMenuRef.current) observer.observe(actionsMenuRef.current);
+    window.addEventListener('resize', updateMenuLayout);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', updateMenuLayout);
+    };
+  }, [
+    actionsMenuOpen,
+    panelSize.width,
+    panelSize.height,
+    hasNotices,
+    displayedError,
+    refreshError,
+    copyStatus,
+    hasBreadcrumbs,
+    breadcrumbs.length,
+    density.consolidateActions,
+    density.narrow,
+    density.veryNarrow,
+    density.short,
+    density.veryShort,
+  ]);
   const singleSelectedEntry = selectedEntries.length === 1 ? selectedEntries[0]! : null;
   const singleSelectedFile =
     singleSelectedEntry && singleSelectedEntry.kind === 'file' ? singleSelectedEntry : null;
@@ -1512,7 +1610,7 @@ function FilesWorkspaceInner({
       onKeyDown={handleWorkspaceKeyDown}
     >
       {!viewerFocusedNow && (
-      <div className={`files-controls ${showReadOnlyViewer ? 'files-controls--viewer' : ''}`}>
+      <div ref={controlsRef} className={`files-controls ${showReadOnlyViewer ? 'files-controls--viewer' : ''}`}>
       <header className="files-heading">
         <div className="files-heading-title">
           {!density.compactHeading && <div className="eyebrow">SFTP WORKSPACE</div>}
@@ -1873,7 +1971,24 @@ function FilesWorkspaceInner({
             >
               Delete
             </Button>
-            <div ref={actionsOverflowRef} className="files-actions-overflow">
+            <div
+              ref={actionsOverflowRef}
+              className="files-actions-overflow"
+              onKeyDown={(event) => {
+                if (actionsMenuOpen && event.key === 'Escape') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  closeActionsMenu(true);
+                }
+              }}
+              onBlur={(event) => {
+                if (!actionsMenuOpen) return;
+                const nextFocused = event.relatedTarget;
+                if (nextFocused instanceof Node && !actionsOverflowRef.current?.contains(nextFocused)) {
+                  closeActionsMenu(false);
+                }
+              }}
+            >
               <button
                 ref={actionsTriggerRef}
                 type="button"
@@ -1910,19 +2025,14 @@ function FilesWorkspaceInner({
                 <div
                   id={actionsMenuId}
                   ref={actionsMenuRef}
-                  className="files-actions-menu"
+                  className={`files-actions-menu ${actionsMenuLayout.placement === 'above' ? 'files-actions-menu--above' : ''}`}
+                  data-placement={actionsMenuLayout.placement}
+                  style={{ maxHeight: `${actionsMenuLayout.maxHeightPx}px` }}
                   role="menu"
                   aria-label="More file actions"
                   onKeyDown={(event) => {
-                    if (event.key === 'Escape') {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      setActionsMenuHostId(null);
-                      actionsTriggerRef.current?.focus();
-                      return;
-                    }
                     if (event.key === 'Tab') {
-                      setActionsMenuHostId(null);
+                      closeActionsMenu(false);
                       return;
                     }
                     if (event.target instanceof HTMLSelectElement) {
@@ -2300,7 +2410,7 @@ function FilesWorkspaceInner({
           </div>
         </div>
       )}
-      {visible && dialog && <Modal title={dialog.type === 'mkdir' ? 'Create remote directory' : 'Rename remote entry'} onClose={() => setDialog(null)}><label className="field"><span>Name</span><input autoFocus value={dialog.value} onChange={(event) => setDialog({ ...dialog, value: event.target.value })} /></label><p className="dialog-description">The operation will be prepared as an immutable plan. Rename never overwrites an existing destination.</p>{!connected && <Notice tone="warning">Host disconnected. Reconnect before planning this operation.</Notice>}<div className="modal-actions"><Button onClick={() => setDialog(null)}>Cancel</Button><Button disabled={!dialog.value || !canMutate} onClick={() => void prepareEntryDialog()}>Review plan</Button></div></Modal>}
+      {visible && dialog && <Modal title={dialog.type === 'mkdir' ? 'Create remote directory' : 'Rename remote entry'} onClose={closeEntryDialog}><label className="field"><span>Name</span><input autoFocus value={dialog.value} onChange={(event) => setDialog({ ...dialog, value: event.target.value })} /></label><p className="dialog-description">The operation will be prepared as an immutable plan. Rename never overwrites an existing destination.</p>{!connected && <Notice tone="warning">Host disconnected. Reconnect before planning this operation.</Notice>}<div className="modal-actions"><Button onClick={closeEntryDialog}>Cancel</Button><Button disabled={!dialog.value || !canMutate} onClick={() => void prepareEntryDialog()}>Review plan</Button></div></Modal>}
       {visible && liveApproval && <Modal title="Approve file operation" onClose={() => { void discardPlans(); }}><p className="dialog-description">Host: <strong>{host.displayName}</strong>. This one-time approval expires at {new Date(liveApproval.plans[0]!.expiresAt).toLocaleTimeString()}.</p>{liveApproval.plans.map((plan) => <div className="file-plan" key={plan.id}><strong>{plan.kind} · {plan.risk}{plan.conflictPolicy ? ` · Conflict: ${plan.conflictPolicy}` : ''}</strong>{plan.items.map((item, index) => <div key={index}><code>{item.sourceDisplay}</code> → <code>{item.destinationDisplay}</code>{item.sizeBytes && ` · ${item.sizeBytes} bytes`}</div>)}</div>)}{liveApproval.openDocumentWarnings?.length ? <Notice tone="warning" data-testid="files-open-doc-warning">{liveApproval.openDocumentWarnings.join(' ')}</Notice> : null}{liveApproval.plans.some((plan) => plan.kind === 'delete') && <Notice>Delete is permanent. Directories must be empty; symbolic links are removed without following their target.</Notice>}<div className="modal-actions"><Button onClick={() => { void discardPlans(); }}>Cancel</Button><Button variant={liveApproval.plans.some((plan) => plan.kind === 'delete') ? 'danger' : 'primary'} onClick={() => void executePlans()}>Approve and execute</Button></div></Modal>}
       {visible && properties && <Modal title="Remote properties" onClose={() => setProperties(null)}><dl className="properties"><dt>Name</dt><dd>{properties.displayName}</dd><dt>Type</dt><dd>{properties.kind}</dd><dt>Size</dt><dd>{properties.sizeBytes ?? 'Unknown'}</dd><dt>Modified</dt><dd>{properties.modifiedAt ?? 'Unknown'}</dd><dt>Permissions</dt><dd>{properties.permissions ?? 'Unknown'}</dd><dt>UID / GID</dt><dd>{properties.uid ?? 'Unknown'} / {properties.gid ?? 'Unknown'}</dd></dl><div className="modal-actions"><Button onClick={() => setProperties(null)}>Close</Button></div></Modal>}
     </section>
