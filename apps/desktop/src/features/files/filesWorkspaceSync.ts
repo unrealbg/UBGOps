@@ -23,6 +23,14 @@ export interface FileMutationProtectionResult {
   readonly affectedPaths: readonly string[];
 }
 
+export interface DetachedPresentationProtectionState {
+  readonly hostId: string;
+  readonly windowEpoch: number;
+  readonly phase: 'detaching' | 'detached' | 'reattaching';
+  readonly syncUncertain: boolean;
+  readonly pendingSyncDocIds: readonly string[];
+}
+
 export interface ComputedBreadcrumbs {
   readonly shouldCollapse: boolean;
   readonly rootCrumb: RemoteBreadcrumb | null;
@@ -370,6 +378,18 @@ export function evaluateFileMutationProtection({
         addUnique(
           blockingReasons,
           `Cannot ${verb} "${canonicalDisplayPath(target.sourcePath)}": "${canonicalDisplayPath(doc.path)}" has ${reason} in the Editor. Save, resolve, or close the Editor tab before retrying.`,
+        );
+      } else if (
+        snapshot.detachedPresentation &&
+        snapshot.detachedPresentation.hostId === session.hostId &&
+        (snapshot.detachedPresentation.phase !== 'detached' ||
+          snapshot.detachedPresentation.syncUncertain ||
+          snapshot.detachedPresentation.pendingSyncDocIds.includes(doc.id))
+      ) {
+        hasMonacoBlocker = true;
+        addUnique(
+          blockingReasons,
+          `Cannot ${verb} "${canonicalDisplayPath(target.sourcePath)}": "${canonicalDisplayPath(doc.path)}" has a pending detached Editor handoff or draft synchronization. Wait for synchronization to complete before retrying.`,
         );
       } else {
         const isDescendant =

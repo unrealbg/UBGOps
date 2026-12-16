@@ -21,6 +21,7 @@ export interface MonacoViewerHandle {
   compactUndoHistory: () => boolean;
   getValueLf: () => string | null;
   getAlternativeVersionId: () => number | null;
+  saveViewState?: () => unknown | null;
 }
 
 export interface MonacoViewerSurfaceProps {
@@ -119,6 +120,7 @@ export default function MonacoViewerSurface({
         ) ?? false,
       getValueLf: () => guardRef.current?.getValueLf() ?? null,
       getAlternativeVersionId: () => guardRef.current?.getAlternativeVersionId() ?? null,
+      saveViewState: () => guardRef.current?.saveViewStateSnapshot() ?? null,
     }),
     [],
   );

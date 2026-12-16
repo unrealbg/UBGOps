@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-detached-editor-state"
+description = "Enables the sync_detached_editor_state command without any pre-configured scope."
+commands.allow = ["sync_detached_editor_state"]
+
+[[permission]]
+identifier = "deny-sync-detached-editor-state"
+description = "Denies the sync_detached_editor_state command without any pre-configured scope."
+commands.deny = ["sync_detached_editor_state"]

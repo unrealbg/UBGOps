@@ -81,6 +81,7 @@ export interface AttachedCodeEditorGuard {
     viewState: monaco.editor.ICodeEditorViewState | null;
   };
   saveCurrentViewState: () => void;
+  saveViewStateSnapshot: () => monaco.editor.ICodeEditorViewState | null;
   restorePreparedViewState: (viewState: monaco.editor.ICodeEditorViewState | null) => void;
   compactActiveModelUndo: (reason: string) => boolean;
   undo: () => boolean;
@@ -1018,6 +1019,18 @@ export function attachCodeEditorGuard(
       };
     },
     saveCurrentViewState,
+    saveViewStateSnapshot() {
+      const snapshot = editor.saveViewState();
+      if (activeDocumentId) {
+        saveRetainedViewStateIfLive(
+          activeDocumentId,
+          activeModel,
+          activeModelGeneration,
+          snapshot,
+        );
+      }
+      return snapshot;
+    },
     restorePreparedViewState(viewState) {
       if (viewState) {
         editor.restoreViewState(viewState);

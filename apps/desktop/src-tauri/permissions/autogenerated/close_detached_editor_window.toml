@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-close-detached-editor-window"
+description = "Enables the close_detached_editor_window command without any pre-configured scope."
+commands.allow = ["close_detached_editor_window"]
+
+[[permission]]
+identifier = "deny-close-detached-editor-window"
+description = "Denies the close_detached_editor_window command without any pre-configured scope."
+commands.deny = ["close_detached_editor_window"]

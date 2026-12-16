@@ -8,22 +8,33 @@ import { verifyLifecycleSource, verifyLifecycleSourceText } from './lifecycle-so
 const desktop = (path) => join(REPOSITORY_ROOT, 'apps/desktop/src-tauri', path);
 
 async function fixture() {
-  const [commandsSource, mainSource, buildSource, capabilityText, lifecycleSource, updates, download, installation] =
-    await Promise.all([
-      readFile(desktop('src/commands.rs'), 'utf8'),
-      readFile(desktop('src/main.rs'), 'utf8'),
-      readFile(desktop('build.rs'), 'utf8'),
-      readFile(desktop('capabilities/main.json'), 'utf8'),
-      readFile(desktop('src/lifecycle.rs'), 'utf8'),
-      readFile(desktop('src/updates.rs'), 'utf8'),
-      readFile(desktop('src/update_download.rs'), 'utf8'),
-      readFile(desktop('src/update_install.rs'), 'utf8'),
-    ]);
+  const [
+    commandsSource,
+    mainSource,
+    buildSource,
+    capabilityText,
+    editorCapabilityText,
+    lifecycleSource,
+    updates,
+    download,
+    installation,
+  ] = await Promise.all([
+    readFile(desktop('src/commands.rs'), 'utf8'),
+    readFile(desktop('src/main.rs'), 'utf8'),
+    readFile(desktop('build.rs'), 'utf8'),
+    readFile(desktop('capabilities/main.json'), 'utf8'),
+    readFile(desktop('capabilities/editor-window.json'), 'utf8'),
+    readFile(desktop('src/lifecycle.rs'), 'utf8'),
+    readFile(desktop('src/updates.rs'), 'utf8'),
+    readFile(desktop('src/update_download.rs'), 'utf8'),
+    readFile(desktop('src/update_install.rs'), 'utf8'),
+  ]);
   return {
     commandsSource,
     mainSource,
     buildSource,
     capability: JSON.parse(capabilityText),
+    editorCapability: JSON.parse(editorCapabilityText),
     lifecycleSource,
     updaterSources: [updates, download],
     installationSource: installation,
@@ -32,7 +43,7 @@ async function fixture() {
 
 test('all custom commands retain one native admission permit and no renderer lifecycle control exists', async () => {
   const result = await verifyLifecycleSource(REPOSITORY_ROOT);
-  assert.equal(result.commandCount, 66);
+  assert.equal(result.commandCount, 71);
 });
 
 test('source policy fails closed when command admission is removed or released early', async () => {
@@ -152,5 +163,42 @@ test('source policy requires the absolute drain bound and fixed cleanup order', 
         ),
       }),
     /exit cleanup order/,
+  );
+});
+
+test('source policy strictly partitions secondary editor window permissions', async () => {
+  const value = await fixture();
+  assert.throws(
+    () =>
+      verifyLifecycleSourceText({
+        ...value,
+        editorCapability: {
+          ...value.editorCapability,
+          permissions: [...value.editorCapability.permissions, 'allow-open-sftp'],
+        },
+      }),
+    /outside the reviewed allowlist/,
+  );
+  assert.throws(
+    () =>
+      verifyLifecycleSourceText({
+        ...value,
+        capability: {
+          ...value.capability,
+          permissions: [...value.capability.permissions, 'allow-detached-editor-ready'],
+        },
+      }),
+    /exclusively to the editor window/,
+  );
+  assert.throws(
+    () =>
+      verifyLifecycleSourceText({
+        ...value,
+        editorCapability: {
+          ...value.editorCapability,
+          windows: ['main', 'editor'],
+        },
+      }),
+    /strictly the editor window/,
   );
 });

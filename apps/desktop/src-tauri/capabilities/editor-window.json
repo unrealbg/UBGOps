@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "editor-window",
+  "description": "Least-privilege capability scope for the detached Monaco editor window only.",
+  "windows": ["editor"],
+  "permissions": [
+    "allow-detached-editor-ready",
+    "allow-dispatch-detached-editor-intent",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

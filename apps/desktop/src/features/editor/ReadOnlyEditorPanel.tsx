@@ -1,6 +1,7 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from 'react';
 import { Button, Modal, Notice, Spinner } from '@ubgops/ui';
 import { Icon } from '../../components/Icon';
+import { exportRetainedViewState } from './monacoViewStateCache';
 import {
   createInitialDiffSnapshot,
   describeEncodingSemantics,
@@ -53,7 +54,21 @@ function formatProvenanceLabel(provenance: SessionHistoryVersion['provenance']):
   }
 }
 
-export type EditorPresentationMode = 'docked' | 'focus';
+export type EditorPresentationMode = 'docked' | 'focus' | 'detached';
+
+export interface ReadOnlyEditorPanelUiState {
+  readonly viewMode: 'editor' | 'diff' | 'history' | 'recovery';
+  readonly fontSize: number;
+  readonly wordWrap: 'off' | 'on';
+}
+
+export interface ReadOnlyEditorPanelHandle {
+  readonly captureViewStates: () => Record<string, unknown>;
+  readonly getLiveDraftSnapshot: (documentId: string) => string | null;
+  readonly getUiState: () => ReadOnlyEditorPanelUiState;
+  readonly setUiState: (next: Partial<ReadOnlyEditorPanelUiState>) => void;
+  readonly focusEditor: () => void;
+}
 
 export interface QuickOpenRemoteFile {
   readonly name: string;
@@ -321,6 +336,20 @@ export function ReadOnlyEditorPanel({
   onApplyConflictRecovery,
   onCancelConflictRecovery,
   onUpdateConflictRecoveryDraft,
+  presentationModeOverride,
+  closeAdmissionFrozen: closeAdmissionFrozenProp,
+  editingFrozen = false,
+  canDetach = false,
+  detachDisabledReason = null,
+  onDetach,
+  onReattach,
+  undoResetNotice = null,
+  onDismissUndoResetNotice,
+  syncError = null,
+  onRetrySyncAction,
+  onDismissSyncError,
+  initialUiState,
+  panelActionsRef,
 }: {
   hostDisplayName: string;
   tabs: readonly ReadOnlyDocumentTab[];
@@ -391,18 +420,36 @@ export function ReadOnlyEditorPanel({
       | ConflictRecoveryDraftPatch
       | ((current: ConflictResolutionDraft) => ConflictRecoveryDraftPatch),
   ) => boolean;
+  presentationModeOverride?: EditorPresentationMode;
+  closeAdmissionFrozen?: boolean;
+  editingFrozen?: boolean;
+  canDetach?: boolean;
+  detachDisabledReason?: string | null;
+  onDetach?: () => void;
+  onReattach?: () => void;
+  undoResetNotice?: string | null;
+  onDismissUndoResetNotice?: () => void;
+  syncError?: string | null;
+  onRetrySyncAction?: () => void;
+  onDismissSyncError?: () => void;
+  initialUiState?: Partial<ReadOnlyEditorPanelUiState> | null;
+  panelActionsRef?: Ref<ReadOnlyEditorPanelHandle>;
 }) {
   const registry = useOptionalReadOnlyEditor();
-  const closeFrozen = registry?.closeAdmissionFrozen ?? false;
-  const [fontSize, setFontSize] = useState(13);
-  const [wordWrap, setWordWrap] = useState<'off' | 'on'>('off');
+  const closeFrozen = Boolean(
+    (closeAdmissionFrozenProp ?? registry?.closeAdmissionFrozen) || editingFrozen,
+  );
+  const [fontSize, setFontSize] = useState(initialUiState?.fontSize ?? 13);
+  const [wordWrap, setWordWrap] = useState<'off' | 'on'>(initialUiState?.wordWrap ?? 'off');
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerFilter, setPickerFilter] = useState('');
   const [cursorPos, setCursorPos] = useState<{ lineNumber: number; column: number }>({
     lineNumber: 1,
     column: 1,
   });
-  const [viewMode, setViewMode] = useState<'editor' | 'diff' | 'history' | 'recovery'>('editor');
+  const [viewMode, setViewMode] = useState<'editor' | 'diff' | 'history' | 'recovery'>(
+    initialUiState?.viewMode ?? 'editor',
+  );
   const [conflictNotice, setConflictNotice] = useState<{
     docId: string;
     message: string;
@@ -462,7 +509,8 @@ export function ReadOnlyEditorPanel({
   const reviewDiffRef = useRef<MonacoDiffHandle | null>(null);
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
-  const presentationMode: EditorPresentationMode = focused ? 'focus' : 'docked';
+  const presentationMode: EditorPresentationMode =
+    presentationModeOverride ?? (focused ? 'focus' : 'docked');
 
   const confirmDialogOpen = confirmDialog !== null;
   useLayoutEffect(() => {
@@ -519,6 +567,52 @@ export function ReadOnlyEditorPanel({
     if (effectiveViewMode === 'history' || effectiveViewMode === 'recovery') return null;
     return viewerRef.current;
   }, [effectiveViewMode]);
+
+  useImperativeHandle(
+    panelActionsRef,
+    () => ({
+      captureViewStates: () => {
+        const result: Record<string, unknown> = {};
+        for (const tab of tabs) {
+          const retained = exportRetainedViewState(tab.id);
+          if (retained) {
+            result[tab.id] = retained;
+          }
+        }
+        if (activeTab) {
+          const liveViewState = getActiveSurfaceHandle()?.saveViewState?.();
+          if (liveViewState) {
+            result[activeTab.id] = liveViewState;
+          }
+        }
+        return result;
+      },
+      getLiveDraftSnapshot: (documentId: string) => {
+        if (activeTab && activeTab.id === documentId) {
+          const liveValue = getActiveSurfaceHandle()?.getValueLf();
+          if (typeof liveValue === 'string') {
+            return liveValue;
+          }
+        }
+        const matched = tabs.find((tab) => tab.id === documentId);
+        return matched ? (matched.editable ? matched.draftText : matched.text) : null;
+      },
+      getUiState: () => ({
+        viewMode,
+        fontSize,
+        wordWrap,
+      }),
+      setUiState: (next) => {
+        if (next.viewMode) setViewMode(next.viewMode);
+        if (typeof next.fontSize === 'number') setFontSize(next.fontSize);
+        if (next.wordWrap) setWordWrap(next.wordWrap);
+      },
+      focusEditor: () => {
+        getActiveSurfaceHandle()?.focusEditor();
+      },
+    }),
+    [activeTab, fontSize, getActiveSurfaceHandle, tabs, viewMode, wordWrap],
+  );
 
   const measureTabOverflow = useCallback(() => {
     const el = tabListRef.current;
@@ -934,9 +1028,12 @@ export function ReadOnlyEditorPanel({
 
   const handleRestoreSelectedHistory = useCallback(() => {
     if (!activeTab || !selectedHistoryVersion || !restoreHandler) return;
-    const expectedModelGeneration = peekRegisteredModelGeneration(activeTab.id);
+    const expectedModelGeneration =
+      presentationMode === 'detached'
+        ? undefined
+        : (peekRegisteredModelGeneration(activeTab.id) ?? undefined);
     const result = restoreHandler(activeTab.id, selectedHistoryVersion.versionId, {
-      expectedModelGeneration: expectedModelGeneration ?? undefined,
+      expectedModelGeneration,
       expectedBufferGeneration: activeTab.bufferGeneration,
       expectedHostSessionId: activeTab.hostSessionId,
       expectedSftpSessionId: activeTab.sftpSessionId,
@@ -953,7 +1050,7 @@ export function ReadOnlyEditorPanel({
         : 'Restored historical version into local editor buffer. Remote file remains unchanged until Save and Approve.',
     });
     setViewMode('editor');
-  }, [activeTab, restoreHandler, selectedHistoryVersion]);
+  }, [activeTab, presentationMode, restoreHandler, selectedHistoryVersion]);
 
   const applyRecoveryHandler = onApplyConflictRecovery ?? registry?.applyConflictRecovery ?? null;
   const cancelRecoveryHandler =
@@ -975,13 +1072,16 @@ export function ReadOnlyEditorPanel({
 
   const handleStartConflictRecovery = useCallback(() => {
     if (!activeTab || !onStartConflictRecovery) return;
-    const expectedModelGeneration = peekRegisteredModelGeneration(activeTab.id);
+    const expectedModelGeneration =
+      presentationMode === 'detached'
+        ? undefined
+        : (peekRegisteredModelGeneration(activeTab.id) ?? undefined);
     setViewMode('recovery');
     setConflictNotice(null);
     void onStartConflictRecovery(activeTab.id, {
-      expectedModelGeneration: expectedModelGeneration ?? undefined,
+      expectedModelGeneration,
     });
-  }, [activeTab, onStartConflictRecovery]);
+  }, [activeTab, onStartConflictRecovery, presentationMode]);
 
   const handleApplyConflictRecovery = useCallback(
     (input: ApplyConflictRecoveryInput) => {
@@ -1248,7 +1348,7 @@ export function ReadOnlyEditorPanel({
               {maximized ? 'Restore split' : 'Maximize'}
             </Button>
           )}
-          {onToggleFocus && (
+          {onToggleFocus && presentationMode !== 'detached' && (
             <Button
               variant="ghost"
               aria-pressed={focused}
@@ -1257,6 +1357,31 @@ export function ReadOnlyEditorPanel({
             >
               <Icon name={focused ? 'minimize' : 'maximize'} size={14} />
               {focused ? 'Exit focus' : 'Focus'}
+            </Button>
+          )}
+          {presentationMode !== 'detached' && onDetach && canDetach && (
+            <Button
+              variant="ghost"
+              disabled={Boolean(detachDisabledReason) || closeFrozen}
+              data-testid="editor-detach-btn"
+              title={
+                detachDisabledReason ??
+                'Detach Monaco editor into a native secondary window'
+              }
+              onClick={onDetach}
+            >
+              Detach window
+            </Button>
+          )}
+          {presentationMode === 'detached' && onReattach && (
+            <Button
+              variant="ghost"
+              disabled={closeFrozen}
+              data-testid="editor-reattach-btn"
+              title="Dock editor back into main UBGOps window"
+              onClick={onReattach}
+            >
+              Dock into main
             </Button>
           )}
           {focused && activeTransferCount > 0 && onToggleTransfers && (
@@ -1272,6 +1397,33 @@ export function ReadOnlyEditorPanel({
           )}
         </div>
       </div>
+
+      {syncError && (
+        <Notice tone="warning">
+          <span data-testid="editor-sync-error-notice">{syncError}</span>
+          {(onRetrySyncAction || onDismissSyncError) && (
+            <div className="notice-action">
+              {onRetrySyncAction && (
+                <Button data-testid="editor-sync-retry-btn" onClick={onRetrySyncAction}>
+                  Retry sync
+                </Button>
+              )}
+              {onDismissSyncError && <Button onClick={onDismissSyncError}>Dismiss</Button>}
+            </div>
+          )}
+        </Notice>
+      )}
+
+      {undoResetNotice && (
+        <Notice tone="neutral">
+          <span data-testid="editor-undo-reset-notice">{undoResetNotice}</span>
+          {onDismissUndoResetNotice && (
+            <div className="notice-action">
+              <Button onClick={onDismissUndoResetNotice}>Dismiss</Button>
+            </div>
+          )}
+        </Notice>
+      )}
 
       {error && (
         <Notice>

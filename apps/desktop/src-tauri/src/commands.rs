@@ -1,9 +1,16 @@
+use crate::editor_window::{
+    DetachedEditorIntentEnvelope, DetachedEditorReadyAck, DetachedEditorStateEnvelope,
+    EDITOR_WINDOW_INTENT_EVENT, EDITOR_WINDOW_LABEL, EDITOR_WINDOW_LIFECYCLE_EVENT,
+    EDITOR_WINDOW_STATE_EVENT, EditorWindowCoordinator, EditorWindowLifecycleEvent,
+    EditorWindowLifecycleKind, MAIN_WINDOW_LABEL, OpenDetachedEditorWindowRequest,
+    OpenDetachedEditorWindowResult,
+};
 use crate::lifecycle::{LifecycleCoordinator, WindowCloseGuard};
 use crate::local_access::LocalAccessService;
 use crate::update_install;
 use crate::updates::UpdateService;
 use serde::Deserialize;
-use tauri::State;
+use tauri::{Emitter, Manager, State};
 use ubgops_core::Application;
 use ubgops_model::{
     AppError, ContainerSnapshot, DnsConfigurationSnapshot, Host, HostId, HostInput,
@@ -910,18 +917,131 @@ pub async fn resolve_window_close(
         resolution,
         expected_protected_work_revision,
     )?;
-    if result.status == crate::lifecycle::WindowCloseResolutionStatus::Approved
-        && let Err(error) = window.close()
-    {
-        tracing::error!(?error, "Native main window close request failed");
-        let (active_request_id, close_committed) =
-            guard.rollback_failed_window_close(window.label(), request_id, renderer_generation);
-        return Ok(crate::lifecycle::WindowCloseResolutionResult {
-            status: crate::lifecycle::WindowCloseResolutionStatus::CloseFailed,
-            active_request_id,
-            close_committed,
-            ..result
-        });
+    if result.status == crate::lifecycle::WindowCloseResolutionStatus::Approved {
+        window
+            .app_handle()
+            .state::<EditorWindowCoordinator>()
+            .authorize_and_close_for_main_exit(window.app_handle());
+        if let Err(error) = window.close() {
+            tracing::error!(?error, "Native main window close request failed");
+            let (active_request_id, close_committed) =
+                guard.rollback_failed_window_close(window.label(), request_id, renderer_generation);
+            return Ok(crate::lifecycle::WindowCloseResolutionResult {
+                status: crate::lifecycle::WindowCloseResolutionStatus::CloseFailed,
+                active_request_id,
+                close_committed,
+                ..result
+            });
+        }
     }
     Ok(result)
+}
+
+#[tauri::command]
+pub fn open_detached_editor_window(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    coordinator: State<'_, EditorWindowCoordinator>,
+    request: OpenDetachedEditorWindowRequest,
+) -> Result<OpenDetachedEditorWindowResult, AppError> {
+    let _permit = lifecycle.admit()?;
+    crate::editor_window::create_or_rebind_editor_window(
+        &app,
+        coordinator.inner(),
+        window.label(),
+        request,
+    )
+}
+
+#[tauri::command]
+pub fn sync_detached_editor_state(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    coordinator: State<'_, EditorWindowCoordinator>,
+    envelope: DetachedEditorStateEnvelope,
+    clear_close_request: Option<bool>,
+) -> Result<(), AppError> {
+    let _permit = lifecycle.admit()?;
+    let verified = coordinator.validate_and_record_state_sync(
+        window.label(),
+        envelope,
+        clear_close_request.unwrap_or(false),
+    )?;
+    if app.get_webview_window(EDITOR_WINDOW_LABEL).is_some() {
+        app.emit_to(EDITOR_WINDOW_LABEL, EDITOR_WINDOW_STATE_EVENT, verified)
+            .map_err(|_| {
+                AppError::new(
+                    ubgops_model::ErrorCode::Conflict,
+                    "Failed to deliver detached editor state update.",
+                )
+            })?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn close_detached_editor_window(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    coordinator: State<'_, EditorWindowCoordinator>,
+    expected_window_epoch: u64,
+    focus_main: Option<bool>,
+) -> Result<bool, AppError> {
+    let _permit = lifecycle.admit()?;
+    let authorized = coordinator.authorize_close(window.label(), expected_window_epoch)?;
+    if !authorized {
+        return Ok(false);
+    }
+    if let Some(editor_win) = app.get_webview_window(EDITOR_WINDOW_LABEL) {
+        let _ = editor_win.close();
+    }
+    if focus_main.unwrap_or(true)
+        && let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL)
+    {
+        let _ = main_win.set_focus();
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn detached_editor_ready(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    coordinator: State<'_, EditorWindowCoordinator>,
+) -> Result<DetachedEditorReadyAck, AppError> {
+    let _permit = lifecycle.admit()?;
+    let ack = coordinator.mark_ready(window.label())?;
+    let _ = app.emit_to(
+        MAIN_WINDOW_LABEL,
+        EDITOR_WINDOW_LIFECYCLE_EVENT,
+        EditorWindowLifecycleEvent {
+            window_epoch: ack.window_epoch,
+            kind: EditorWindowLifecycleKind::Ready,
+        },
+    );
+    Ok(ack)
+}
+
+#[tauri::command]
+pub fn dispatch_detached_editor_intent(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    coordinator: State<'_, EditorWindowCoordinator>,
+    envelope: DetachedEditorIntentEnvelope,
+) -> Result<(), AppError> {
+    let _permit = lifecycle.admit()?;
+    let verified = coordinator.validate_and_record_intent(window.label(), envelope)?;
+    app.emit_to(MAIN_WINDOW_LABEL, EDITOR_WINDOW_INTENT_EVENT, verified)
+        .map_err(|_| {
+            AppError::new(
+                ubgops_model::ErrorCode::Conflict,
+                "Failed to deliver editor intent to main workspace.",
+            )
+        })?;
+    Ok(())
 }
