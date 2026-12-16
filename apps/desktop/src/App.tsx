@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -21,11 +21,34 @@ import { TerminalWorkspace, type TerminalWorkspaceHandle } from './features/term
 import { FilesWorkspace } from './features/files/FilesWorkspace';
 import type { ProtectedWorkSnapshot } from './features/editor/editorLifecycle';
 import { ReadOnlyEditorProvider, useReadOnlyEditor } from './features/editor/ReadOnlyEditorRegistry';
+import { ReadOnlyEditorPanel, type QuickOpenRemoteFile } from './features/editor/ReadOnlyEditorPanel';
+import {
+  WorkspaceSplitLayout,
+  type WorkspacePaneId,
+  type WorkspaceVisibility,
+} from './features/workspace/WorkspaceSplitLayout';
+import {
+  clampEditorFraction,
+  clampLeftFraction,
+  loadWorkspaceLayoutPreferences,
+  sameWorkspaceLayoutPreferences,
+  sanitizeWorkspaceLayoutPreferences,
+  saveWorkspaceLayoutPreferences,
+  type PersistedWorkspaceLayoutPreferences,
+} from './features/workspace/workspaceLayoutPersistence';
+import { summarizeHostHiddenEditorState } from './features/workspace/hiddenEditorState';
+import { useHostSftpSession } from './features/workspace/useHostSftpSession';
+import {
+  admitHostSwitchTransition,
+  admitPanelLayoutTransition,
+  admitSectionTransition,
+  evaluateHostTransitionGuard,
+  type HostLocalGuardState,
+} from './features/workspace/workspaceTransitionAdmission';
 import { ServicesWorkspace } from './features/services/ServicesWorkspace';
 import { LogsWorkspace } from './features/logs/LogsWorkspace';
 import { ContainersWorkspace } from './features/containers/ContainersWorkspace';
 import { NetworkWorkspace } from './features/network/NetworkWorkspace';
-import { CompactMonitorStrip } from './features/overview/CompactMonitorStrip';
 
 export const CLEAN_ACK_RESPONSE_TIMEOUT_MS = 4000;
 
@@ -45,9 +68,41 @@ type DialogState =
   | { type: 'delete'; host: Host }
   | null;
 
-const FILES_MIN_WIDTH = 280;
-const TERMINAL_MIN_WIDTH = 400;
-const SPLIT_HANDLE_WIDTH = 8;
+interface WorkspaceHostLayoutState {
+  readonly requestedPanels: WorkspaceVisibility;
+  readonly maximizedPane: WorkspacePaneId | null;
+  readonly leftFraction: number;
+  readonly editorFraction: number;
+  readonly filesVisited: boolean;
+  readonly terminalVisited: boolean;
+}
+
+function createDefaultHostLayout(
+  initialPanels: WorkspaceVisibility,
+  prefs: Pick<PersistedWorkspaceLayoutPreferences, 'leftFraction' | 'editorFraction'>,
+): WorkspaceHostLayoutState {
+  return {
+    requestedPanels: initialPanels,
+    maximizedPane: null,
+    leftFraction: prefs.leftFraction,
+    editorFraction: prefs.editorFraction,
+    filesVisited: initialPanels.files,
+    terminalVisited: initialPanels.terminal,
+  };
+}
+
+function sectionPresetPanels(
+  section: WorkspaceSection,
+  defaultPanels: WorkspaceVisibility = { files: false, editor: false, terminal: true },
+): WorkspaceVisibility {
+  if (section === 'files') {
+    return { files: true, editor: false, terminal: false };
+  }
+  if (section === 'terminal') {
+    return { files: false, editor: false, terminal: true };
+  }
+  return defaultPanels;
+}
 
 const SECTION_LABELS: Record<WorkspaceSection, string> = {
   overview: 'Overview',
@@ -60,123 +115,427 @@ const SECTION_LABELS: Record<WorkspaceSection, string> = {
   containers: 'Containers',
 };
 
-// A host's two workspaces always occupy these same parent slots. Modes change
-// visibility and presentation, never the owner or parent of a mounted pane.
+// A host's three integrated workspaces always occupy these same parent slots inside
+// WorkspaceSplitLayout. Visibility and maximize states change presentation only,
+// never component ownership, Monaco models, PTY sessions, or SFTP authority.
 function SshWorkspace({
   host,
-  mode,
-  terminalVisited,
-  filesVisited,
-  focused,
-  editorFocused = false,
-  viewerOpen = false,
+  hostVisible,
   embedded = false,
-  showCompactMonitor = false,
+  layoutState,
+  chromeFocus,
+  sidebarCollapsed,
+  onCollapseSidebar,
   monitoringOpen = false,
   monitoringSlot,
   onToggleMonitoring,
-  onToggleFocus,
-  onToggleEditorFocus,
-  onExitEditorFocus,
-  onViewerOpenChange,
-  onTextEditorOpenChange,
+  onToggleChromeFocus,
   onShowOverview,
-  onShowFiles,
+  onUpdateLayout,
+  onPersistDefaultPanels,
+  onCommitFractions,
+  onEffectivePanelsChange,
+  onModalGuardChange,
+  onRegisterNewTerminal,
 }: {
   host: Host;
-  mode: 'terminal' | 'files' | null;
-  terminalVisited: boolean;
-  filesVisited: boolean;
-  focused: boolean;
-  editorFocused?: boolean;
-  viewerOpen?: boolean;
+  hostVisible: boolean;
   embedded?: boolean;
-  showCompactMonitor?: boolean;
+  layoutState: WorkspaceHostLayoutState;
+  chromeFocus: boolean;
+  sidebarCollapsed: boolean;
+  onCollapseSidebar: () => void;
   monitoringOpen?: boolean;
   monitoringSlot?: ReactNode;
   onToggleMonitoring?: () => void;
-  onToggleFocus: () => void;
-  onToggleEditorFocus?: () => void;
-  onExitEditorFocus?: () => void;
-  onViewerOpenChange?: (open: boolean) => void;
-  onTextEditorOpenChange?: (open: boolean) => void;
+  onToggleChromeFocus: () => void;
   onShowOverview: () => void;
-  onShowFiles: () => void;
+  onUpdateLayout: (
+    hostId: string,
+    updater: (current: WorkspaceHostLayoutState) => WorkspaceHostLayoutState,
+  ) => void;
+  onPersistDefaultPanels: (panels: WorkspaceVisibility) => void;
+  onCommitFractions: (patch: { leftFraction?: number; editorFraction?: number }) => void;
+  onEffectivePanelsChange?: (hostId: string, panels: WorkspaceVisibility) => void;
+  onModalGuardChange?: (
+    hostId: string,
+    guard: HostLocalGuardState,
+  ) => void;
+  onRegisterNewTerminal?: (hostId: string, handler: (() => void) | null) => void;
 }) {
   const editorRegistry = useReadOnlyEditor();
   const connection = useHostSession(host.id);
-  useEffect(() => {
-    const data = connection.data;
-    if (!data || connection.isError || data.hostId !== host.id) return;
-    editorRegistry.syncHostConnection({
-      hostId: data.hostId,
-      connected: data.state === 'connected',
-      hostSessionId: data.hostSessionId,
-      sftpSessionId: data.sftpChannel.sftpSessionId,
-      sftpChannelState: data.sftpChannel.state,
-      observationRevision: data.observationRevision,
-      authoritative: true,
-    });
-  }, [connection.data, connection.isError, editorRegistry, host.id]);
-  const [combined, setCombined] = useState(false);
-  const [filesRequested, setFilesRequested] = useState(false);
+  const [effectivePanels, setEffectivePanels] = useState<WorkspaceVisibility>(
+    layoutState.requestedPanels,
+  );
+  const [editorConfirmOpen, setEditorConfirmOpen] = useState(false);
+  const [legacyEditorOpen, setLegacyEditorOpen] = useState(false);
+  const [filesGuardActive, setFilesGuardActive] = useState(false);
+  const [layoutGuardNotice, setLayoutGuardNotice] = useState<string | null>(null);
+  const [directorySnapshot, setDirectorySnapshot] = useState<{
+    currentPath: string | null;
+    files: QuickOpenRemoteFile[];
+  }>({ currentPath: null, files: [] });
+  const [transfersCount, setTransfersCount] = useState(0);
   const [terminalOpening, setTerminalOpening] = useState(false);
-  const [fraction, setFraction] = useState(0.33);
-  const [width, setWidth] = useState(0);
-  const root = useRef<HTMLDivElement>(null);
   const terminalActionsRef = useRef<TerminalWorkspaceHandle | null>(null);
-  const drag = useRef<{
-    pointer: number;
-    element: HTMLElement;
-    startX: number;
-    startLeft: number;
-  } | null>(null);
-  const panelId = useId();
-  const narrow = width < FILES_MIN_WIDTH + TERMINAL_MIN_WIDTH + SPLIT_HANDLE_WIDTH;
-  const split = mode === 'terminal' && combined && !narrow;
-  const filesVisible = mode === 'files' || split;
-  const maximum = Math.max(FILES_MIN_WIDTH, width - TERMINAL_MIN_WIDTH - SPLIT_HANDLE_WIDTH);
-  const left = Math.min(
-    maximum,
-    Math.max(FILES_MIN_WIDTH, (width - SPLIT_HANDLE_WIDTH) * fraction),
+  const documentsRef = useRef(editorRegistry.documents);
+  const editorConfirmOpenRef = useRef(false);
+  const filesGuardActiveRef = useRef(false);
+  const hostVisibleRef = useRef(hostVisible);
+  const filesToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const editorToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const terminalToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useLayoutEffect(() => {
+    documentsRef.current = editorRegistry.documents;
+  }, [editorRegistry.documents]);
+
+  useLayoutEffect(() => {
+    hostVisibleRef.current = hostVisible;
+  }, [hostVisible]);
+
+  const hostTabs = editorRegistry.documents.filter((doc) => doc.hostId === host.id);
+  const hostPending = editorRegistry.pendingOpens.filter((item) => item.hostId === host.id);
+  const hostViewerError = editorRegistry.errorsByHost[host.id] ?? null;
+  const activeHostTab =
+    hostTabs.find((doc) => doc.id === editorRegistry.activeByHost[host.id]) ?? hostTabs[0] ?? null;
+
+  const hiddenEditorSummary = summarizeHostHiddenEditorState(
+    host.id,
+    editorRegistry.documents,
+    editorRegistry.unresolvedMutationFences,
   );
 
-  const stopDrag = useCallback(() => {
-    const current = drag.current;
-    drag.current = null;
-    if (current?.element.hasPointerCapture(current.pointer)) {
-      current.element.releasePointerCapture(current.pointer);
+  const guardEval = evaluateHostTransitionGuard(host.id, editorRegistry.documents, {
+    editorConfirmOpen,
+    filesGuardActive,
+  });
+  const editorModalGuard = guardEval.editorActive;
+  const legacyModalGuard = guardEval.filesActive;
+
+  const handleEditorConfirmChange = useCallback(
+    (active: boolean) => {
+      editorConfirmOpenRef.current = active;
+      setEditorConfirmOpen(active);
+      onModalGuardChange?.(host.id, {
+        editorConfirmOpen: active,
+        filesGuardActive: filesGuardActiveRef.current,
+      });
+    },
+    [host.id, onModalGuardChange],
+  );
+
+  const handleFilesGuardChange = useCallback(
+    (active: boolean) => {
+      filesGuardActiveRef.current = active;
+      setFilesGuardActive(active);
+      onModalGuardChange?.(host.id, {
+        editorConfirmOpen: editorConfirmOpenRef.current,
+        filesGuardActive: active,
+      });
+    },
+    [host.id, onModalGuardChange],
+  );
+
+  useLayoutEffect(() => {
+    onModalGuardChange?.(host.id, {
+      editorConfirmOpen,
+      filesGuardActive,
+    });
+  }, [editorConfirmOpen, filesGuardActive, host.id, onModalGuardChange]);
+
+  useEffect(
+    () => () => {
+      onModalGuardChange?.(host.id, { editorConfirmOpen: false, filesGuardActive: false });
+    },
+    [host.id, onModalGuardChange],
+  );
+
+  useEffect(() => {
+    if (!editorModalGuard && !legacyModalGuard) {
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (active) setLayoutGuardNotice(null);
+      });
+      return () => {
+        active = false;
+      };
+    }
+  }, [editorModalGuard, legacyModalGuard]);
+
+  const connected = connection.data?.state === 'connected';
+  const shouldEnsureSftp =
+    connected &&
+    ((hostVisible && (effectivePanels.files || effectivePanels.editor)) ||
+      hostTabs.length > 0 ||
+      hostPending.length > 0 ||
+      legacyEditorOpen);
+
+  const sftpCoordinator = useHostSftpSession({
+    hostId: host.id,
+    connection: connection.data,
+    connectionIsError: connection.isError,
+    shouldEnsureOpen: shouldEnsureSftp,
+    enabled: true,
+    syncRegistry: true,
+  });
+
+  const sftp = sftpCoordinator.sftp;
+  const canMutateEditor =
+    connected && sftpCoordinator.ownsConnection && !sftpCoordinator.sftpStale;
+
+  const handleEffectiveVisibilityChange = useCallback(
+    (next: WorkspaceVisibility) => {
+      setEffectivePanels(next);
+      onEffectivePanelsChange?.(host.id, next);
+      if (next.files || next.terminal) {
+        onUpdateLayout(host.id, (current) => {
+          const nextFilesVisited = current.filesVisited || next.files;
+          const nextTerminalVisited = current.terminalVisited || next.terminal;
+          if (
+            nextFilesVisited === current.filesVisited &&
+            nextTerminalVisited === current.terminalVisited
+          ) {
+            return current;
+          }
+          return {
+            ...current,
+            filesVisited: nextFilesVisited,
+            terminalVisited: nextTerminalVisited,
+          };
+        });
+      }
+    },
+    [host.id, onEffectivePanelsChange, onUpdateLayout],
+  );
+
+  const visibleCount =
+    Number(effectivePanels.files) +
+    Number(effectivePanels.editor) +
+    Number(effectivePanels.terminal);
+  const isLastVisible = (pane: WorkspacePaneId) =>
+    visibleCount <= 1 && effectivePanels[pane];
+
+  const guardTransition = useCallback(
+    (targetPanels: WorkspaceVisibility, targetMaximized: WorkspacePaneId | null) => {
+      const liveGuard = evaluateHostTransitionGuard(host.id, documentsRef.current, {
+        editorConfirmOpen: editorConfirmOpenRef.current,
+        filesGuardActive: filesGuardActiveRef.current,
+      });
+      const admission = admitPanelLayoutTransition(liveGuard, targetPanels, targetMaximized);
+      if (!admission.allowed) {
+        setLayoutGuardNotice(admission.reason);
+        return false;
+      }
+      setLayoutGuardNotice(null);
+      return true;
+    },
+    [host.id],
+  );
+
+  const handleHiddenPaneHadFocus = useCallback((pane: WorkspacePaneId) => {
+    if (!hostVisibleRef.current) return;
+    if (pane === 'files') {
+      filesToggleBtnRef.current?.focus();
+    } else if (pane === 'editor') {
+      editorToggleBtnRef.current?.focus();
+    } else {
+      terminalToggleBtnRef.current?.focus();
     }
   }, []);
 
-  useLayoutEffect(() => {
-    const element = root.current;
-    if (!element) return;
-    const measure = () => setWidth(element.getBoundingClientRect().width);
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
-    measure();
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => stopDrag, [split, stopDrag]);
+  const togglePanel = (pane: WorkspacePaneId) => {
+    if (layoutState.maximizedPane !== null) {
+      if (layoutState.maximizedPane === pane) return;
+      const nextPanels: WorkspaceVisibility = {
+        files: pane === 'files' || layoutState.maximizedPane === 'files',
+        editor: pane === 'editor' || layoutState.maximizedPane === 'editor',
+        terminal: pane === 'terminal' || layoutState.maximizedPane === 'terminal',
+      };
+      if (!guardTransition(nextPanels, null)) return;
+      onUpdateLayout(host.id, (current) => ({
+        ...current,
+        requestedPanels: nextPanels,
+        maximizedPane: null,
+        filesVisited: current.filesVisited || nextPanels.files,
+        terminalVisited: current.terminalVisited || nextPanels.terminal,
+      }));
+      onPersistDefaultPanels(nextPanels);
+      return;
+    }
 
-  function resize(next: number) {
-    if (!split) return;
-    setFraction(Math.min(maximum, Math.max(FILES_MIN_WIDTH, next)) / (width - SPLIT_HANDLE_WIDTH));
-  }
-
-  const connected = connection.data?.state === 'connected';
-  const toggleFiles = () => {
-    setFilesRequested(true);
-    setCombined((current) => !current);
+    if (isLastVisible(pane)) return;
+    const nextPanels: WorkspaceVisibility = {
+      ...layoutState.requestedPanels,
+      [pane]: !effectivePanels[pane],
+    };
+    if (!nextPanels.files && !nextPanels.editor && !nextPanels.terminal) return;
+    if (!guardTransition(nextPanels, null)) return;
+    onUpdateLayout(host.id, (current) => ({
+      ...current,
+      requestedPanels: nextPanels,
+      filesVisited: current.filesVisited || nextPanels.files,
+      terminalVisited: current.terminalVisited || nextPanels.terminal,
+    }));
+    onPersistDefaultPanels(nextPanels);
   };
 
+  const selectThreePane = () => {
+    const nextPanels: WorkspaceVisibility = { files: true, editor: true, terminal: true };
+    if (!guardTransition(nextPanels, null)) return;
+    onUpdateLayout(host.id, (current) => ({
+      ...current,
+      requestedPanels: nextPanels,
+      maximizedPane: null,
+      filesVisited: true,
+      terminalVisited: true,
+    }));
+    onPersistDefaultPanels(nextPanels);
+  };
+
+  const maximizePane = (pane: WorkspacePaneId) => {
+    if (!guardTransition(layoutState.requestedPanels, pane)) return;
+    onUpdateLayout(host.id, (current) => ({
+      ...current,
+      maximizedPane: pane,
+      filesVisited: current.filesVisited || pane === 'files',
+      terminalVisited: current.terminalVisited || pane === 'terminal',
+    }));
+  };
+
+  const toggleMaximizePane = (pane: WorkspacePaneId) => {
+    if (layoutState.maximizedPane === pane) {
+      restoreSplit();
+      return;
+    }
+    maximizePane(pane);
+  };
+
+  const restoreSplit = () => {
+    if (!guardTransition(layoutState.requestedPanels, null)) return;
+    onUpdateLayout(host.id, (current) => ({
+      ...current,
+      maximizedPane: null,
+    }));
+  };
+
+  const openNewTerminal = useCallback(() => {
+    if (!connected || terminalOpening) return;
+    const nextPanels = effectivePanels.terminal
+      ? layoutState.requestedPanels
+      : { ...layoutState.requestedPanels, terminal: true };
+    const nextMaximized =
+      layoutState.maximizedPane !== null && layoutState.maximizedPane !== 'terminal'
+        ? null
+        : layoutState.maximizedPane;
+    if (!guardTransition(nextPanels, nextMaximized)) return;
+    if (!effectivePanels.terminal || layoutState.maximizedPane !== nextMaximized) {
+      onUpdateLayout(host.id, (current) => ({
+        ...current,
+        requestedPanels: { ...current.requestedPanels, terminal: true },
+        maximizedPane:
+          current.maximizedPane !== null && current.maximizedPane !== 'terminal'
+            ? null
+            : current.maximizedPane,
+        terminalVisited: true,
+      }));
+    }
+    terminalActionsRef.current?.openTerminal(true);
+  }, [
+    connected,
+    effectivePanels.terminal,
+    guardTransition,
+    host.id,
+    layoutState.maximizedPane,
+    layoutState.requestedPanels,
+    onUpdateLayout,
+    terminalOpening,
+  ]);
+
+  useEffect(() => {
+    onRegisterNewTerminal?.(host.id, openNewTerminal);
+    return () => {
+      onRegisterNewTerminal?.(host.id, null);
+    };
+  }, [host.id, onRegisterNewTerminal, openNewTerminal]);
+
+  const revealEditor = useCallback((): boolean => {
+    const nextPanels: WorkspaceVisibility = {
+      ...layoutState.requestedPanels,
+      editor: true,
+    };
+    const nextMaximized: WorkspacePaneId | null =
+      layoutState.maximizedPane !== null && layoutState.maximizedPane !== 'editor'
+        ? null
+        : layoutState.maximizedPane;
+    if (!guardTransition(nextPanels, nextMaximized)) {
+      return false;
+    }
+    onUpdateLayout(host.id, (current) => ({
+      ...current,
+      requestedPanels: { ...current.requestedPanels, editor: true },
+      maximizedPane:
+        current.maximizedPane !== null && current.maximizedPane !== 'editor'
+          ? null
+          : current.maximizedPane,
+    }));
+    return true;
+  }, [
+    guardTransition,
+    host.id,
+    layoutState.maximizedPane,
+    layoutState.requestedPanels,
+    onUpdateLayout,
+  ]);
+
+  const revealEditorAttention = useCallback(() => {
+    if (!revealEditor()) return;
+    if (hiddenEditorSummary.attentionTabId) {
+      editorRegistry.selectDocument(host.id, hiddenEditorSummary.attentionTabId);
+    }
+  }, [editorRegistry, hiddenEditorSummary.attentionTabId, host.id, revealEditor]);
+
+  const revealFiles = () => {
+    const nextPanels: WorkspaceVisibility = { ...layoutState.requestedPanels, files: true };
+    const nextMaximized: WorkspacePaneId | null =
+      layoutState.maximizedPane !== null && layoutState.maximizedPane !== 'files'
+        ? null
+        : layoutState.maximizedPane;
+    if (!guardTransition(nextPanels, nextMaximized)) return;
+    onUpdateLayout(host.id, (current) => ({
+      ...current,
+      requestedPanels: { ...current.requestedPanels, files: true },
+      maximizedPane:
+        current.maximizedPane !== null && current.maximizedPane !== 'files'
+          ? null
+          : current.maximizedPane,
+      filesVisited: true,
+    }));
+  };
+
+  const threePaneActive =
+    layoutState.maximizedPane === null &&
+    effectivePanels.files &&
+    effectivePanels.editor &&
+    effectivePanels.terminal;
+
+  const editorBadgeTone = hiddenEditorSummary.badgeTone;
+
   return (
-    <div className="ssh-host-root" hidden={mode === null}>
-      {mode === 'terminal' && !embedded && (
-        <header className="terminal-heading" aria-label={`${host.displayName} terminal toolbar`}>
-          <div className="terminal-heading-identity">
-            <div className="eyebrow">REMOTE TERMINAL</div>
+    <div
+      className="ssh-host-root"
+      hidden={!hostVisible}
+      aria-hidden={!hostVisible || undefined}
+      inert={!hostVisible || undefined}
+    >
+      <header
+        className={`workspace-bar ${embedded ? 'workspace-bar--embedded' : ''}`}
+        aria-label={`${host.displayName} workspace toolbar`}
+      >
+        {!embedded && (
+          <div className="workspace-bar-identity">
+            <div className="eyebrow">INTEGRATED WORKSPACE</div>
             <div className="terminal-title-line">
               <h1>{host.displayName}</h1>
               <ConnectionBadge state={connection.data?.state ?? 'disconnected'} />
@@ -185,8 +544,106 @@ function SshWorkspace({
               </span>
             </div>
           </div>
+        )}
+        <div className="workspace-bar-controls">
+          <div className="workspace-pane-toggles" role="group" aria-label="Workspace panels">
+            <button
+              ref={filesToggleBtnRef}
+              type="button"
+              className={`button button--${effectivePanels.files ? 'primary' : 'secondary'} `}
+              aria-label="Files panel"
+              aria-pressed={effectivePanels.files}
+              disabled={isLastVisible('files') || (legacyModalGuard && effectivePanels.files)}
+              title={
+                isLastVisible('files')
+                  ? 'At least one workspace panel must remain visible'
+                  : effectivePanels.files
+                    ? 'Hide Files panel'
+                    : 'Show Files panel'
+              }
+              onClick={() => togglePanel('files')}
+            >
+              Files
+            </button>
+            <button
+              ref={editorToggleBtnRef}
+              type="button"
+              className={`button button--${effectivePanels.editor ? 'primary' : 'secondary'} `}
+              aria-label="Editor panel"
+              aria-pressed={effectivePanels.editor}
+              disabled={isLastVisible('editor') || (editorModalGuard && effectivePanels.editor)}
+              title={
+                isLastVisible('editor')
+                  ? 'At least one workspace panel must remain visible'
+                  : effectivePanels.editor
+                    ? 'Hide Editor panel'
+                    : 'Show Editor panel'
+              }
+              onClick={() => togglePanel('editor')}
+            >
+              Editor
+              {(hiddenEditorSummary.openTabCount > 0 ||
+                hostPending.length > 0 ||
+                hiddenEditorSummary.unresolvedFenceCount > 0) && (
+                <span
+                  className={`workspace-pane-badge workspace-pane-badge--${editorBadgeTone}`}
+                  data-testid="editor-tab-indicator"
+                  data-dirty={hiddenEditorSummary.dirtyCount > 0 ? 'true' : 'false'}
+                  data-conflict={hiddenEditorSummary.conflictCount > 0 ? 'true' : 'false'}
+                  data-unknown={hiddenEditorSummary.outcomeUnknownCount > 0 ? 'true' : 'false'}
+                  data-fenced={hiddenEditorSummary.unresolvedFenceCount > 0 ? 'true' : 'false'}
+                  data-saving={hiddenEditorSummary.savingCount > 0 ? 'true' : 'false'}
+                  data-hidden-attention={
+                    !effectivePanels.editor && hiddenEditorSummary.requiresAttention
+                      ? 'true'
+                      : 'false'
+                  }
+                  title={
+                    hiddenEditorSummary.summaryText
+                      ? `${hiddenEditorSummary.openTabCount} open (${hiddenEditorSummary.summaryText})`
+                      : `${hiddenEditorSummary.openTabCount} open`
+                  }
+                >
+                  {hiddenEditorSummary.openTabCount}
+                </span>
+              )}
+            </button>
+            <button
+              ref={terminalToggleBtnRef}
+              type="button"
+              className={`button button--${effectivePanels.terminal ? 'primary' : 'secondary'} `}
+              aria-label="Terminal panel"
+              aria-pressed={effectivePanels.terminal}
+              disabled={isLastVisible('terminal')}
+              title={
+                isLastVisible('terminal')
+                  ? 'At least one workspace panel must remain visible'
+                  : effectivePanels.terminal
+                    ? 'Hide Terminal panel'
+                    : 'Show Terminal panel'
+              }
+              onClick={() => togglePanel('terminal')}
+            >
+              Terminal
+            </button>
+            <Button
+              variant="ghost"
+              aria-pressed={threePaneActive}
+              title="Show Files, Editor, and Terminal side by side"
+              onClick={selectThreePane}
+            >
+              3-pane
+            </Button>
+          </div>
+
           <div className="heading-actions terminal-workspace-actions">
-            {onToggleMonitoring && (
+            {layoutState.maximizedPane !== null && (
+              <Button variant="ghost" onClick={restoreSplit}>
+                <Icon name="minimize" size={14} />
+                Restore split
+              </Button>
+            )}
+            {!embedded && onToggleMonitoring && (
               <Button
                 variant="ghost"
                 aria-pressed={monitoringOpen}
@@ -197,139 +654,221 @@ function SshWorkspace({
                 {monitoringOpen ? 'Hide monitoring' : 'Show monitoring'}
               </Button>
             )}
-            <Button aria-pressed={combined} onClick={toggleFiles}>
-              {combined ? 'Hide files panel' : 'Combine Terminal + Files'}
-            </Button>
             <Button
               variant="ghost"
-              aria-pressed={focused}
-              title={focused ? 'Exit terminal focus mode' : 'Focus terminal workspace'}
-              onClick={onToggleFocus}
+              aria-pressed={chromeFocus}
+              title={chromeFocus ? 'Exit focus mode' : 'Focus active workspace'}
+              onClick={onToggleChromeFocus}
             >
-              <Icon name={focused ? 'minimize' : 'maximize'} size={14} />
-              {focused ? 'Exit focus' : 'Focus'}
+              <Icon name={chromeFocus ? 'minimize' : 'maximize'} size={14} />
+              {chromeFocus ? 'Exit focus' : 'Focus'}
             </Button>
-            <Button variant="ghost" onClick={onShowOverview}>
-              Overview
-            </Button>
+            {!embedded && (
+              <Button variant="ghost" onClick={onShowOverview}>
+                Overview
+              </Button>
+            )}
             <Button
               variant="primary"
               disabled={!connected || terminalOpening}
-              onClick={() => terminalActionsRef.current?.openTerminal()}
+              onClick={openNewTerminal}
             >
               <Icon name="plus" size={14} />
               {terminalOpening ? 'Opening…' : 'New terminal'}
             </Button>
           </div>
-        </header>
+        </div>
+      </header>
+
+      {layoutGuardNotice && (
+        <Notice>
+          {layoutGuardNotice}
+          <div className="notice-action">
+            <Button onClick={() => setLayoutGuardNotice(null)}>Dismiss</Button>
+          </div>
+        </Notice>
       )}
+
+      {!effectivePanels.files &&
+        effectivePanels.editor &&
+        connected &&
+        !sftp &&
+        (sftpCoordinator.sftpError ||
+          (!sftpCoordinator.opening && sftpCoordinator.sftpStale)) && (
+          <Notice>
+            {sftpCoordinator.sftpError ??
+              'SFTP channel is unavailable or retired on this connection.'}
+            <div className="notice-action">
+              <Button disabled={sftpCoordinator.opening} onClick={sftpCoordinator.retryOpen}>
+                Retry SFTP
+              </Button>
+              {sftpCoordinator.sftpError && (
+                <Button onClick={sftpCoordinator.clearError}>Dismiss</Button>
+              )}
+            </div>
+          </Notice>
+        )}
+
+      {hostVisible && !effectivePanels.editor && hiddenEditorSummary.requiresAttention && (
+        <div
+          className="workspace-hidden-editor-banner"
+          role="status"
+          data-testid="hidden-editor-attention-banner"
+        >
+          <span>
+            Hidden Editor on <strong>{host.displayName}</strong>:{' '}
+            {hiddenEditorSummary.summaryText}
+          </span>
+          <Button onClick={revealEditorAttention}>Show Editor</Button>
+        </div>
+      )}
+
       {monitoringSlot}
-      <div
-        ref={root}
-        className={`ssh-layout ${split ? 'ssh-layout--split' : ''}`}
-        style={
-          split
-            ? { gridTemplateColumns: `${left}px ${SPLIT_HANDLE_WIDTH}px minmax(0, 1fr)` }
-            : undefined
+
+      <WorkspaceSplitLayout
+        requested={layoutState.requestedPanels}
+        maximizedPane={layoutState.maximizedPane}
+        leftFraction={layoutState.leftFraction}
+        editorFraction={layoutState.editorFraction}
+        forceEditorVisible={editorModalGuard}
+        forceFilesVisible={legacyModalGuard}
+        sidebarCollapsed={sidebarCollapsed}
+        onCollapseSidebar={onCollapseSidebar}
+        onMaximizePane={maximizePane}
+        onLeftFractionChange={(fraction) =>
+          onUpdateLayout(host.id, (current) => ({ ...current, leftFraction: fraction }))
         }
-      >
-        <div id={`${panelId}-files`} className="ssh-files-slot" hidden={!filesVisible}>
-          {(filesVisited || filesRequested) && (
+        onEditorFractionChange={(fraction) =>
+          onUpdateLayout(host.id, (current) => ({ ...current, editorFraction: fraction }))
+        }
+        onLeftFractionCommit={(fraction) => onCommitFractions({ leftFraction: fraction })}
+        onEditorFractionCommit={(fraction) => onCommitFractions({ editorFraction: fraction })}
+        onEffectiveVisibilityChange={handleEffectiveVisibilityChange}
+        onHiddenPaneHadFocus={handleHiddenPaneHadFocus}
+        filesSlot={
+          layoutState.filesVisited || effectivePanels.files ? (
             <FilesWorkspace
               host={host}
-              visible={filesVisible}
-              presentation={mode === 'files' ? 'full' : 'compact'}
-              viewerOpen={viewerOpen}
-              editorFocused={mode === 'files' && editorFocused}
-              onViewerOpenChange={onViewerOpenChange}
-              onTextEditorOpenChange={onTextEditorOpenChange}
-              onToggleEditorFocus={onToggleEditorFocus}
-              onExitEditorFocus={onExitEditorFocus}
-              onShowFull={onShowFiles}
+              visible={hostVisible && effectivePanels.files}
+              presentation={effectivePanels.editor || effectivePanels.terminal ? 'compact' : 'full'}
+              sftpCoordinator={sftpCoordinator}
+              editorHoisted
+              onRevealEditor={revealEditor}
+              onTextEditorOpenChange={setLegacyEditorOpen}
+              onLegacyModalGuardChange={handleFilesGuardChange}
+              onDirectorySnapshotChange={setDirectorySnapshot}
+              onTransfersCountChange={setTransfersCount}
+              onShowFull={() => maximizePane('files')}
               onShowOverview={onShowOverview}
             />
-          )}
-        </div>
-        <div
-          className="ssh-separator"
-          hidden={!split}
-          role="separator"
-          aria-label="Resize files panel"
-          aria-orientation="vertical"
-          aria-controls={`${panelId}-files ${panelId}-terminal`}
-          aria-valuemin={FILES_MIN_WIDTH}
-          aria-valuemax={Math.round(maximum)}
-          aria-valuenow={Math.round(left)}
-          aria-valuetext={`${Math.round(left)} pixels for files`}
-          tabIndex={split ? 0 : -1}
-          onKeyDown={(event) => {
-            const next =
-              event.key === 'ArrowLeft'
-                ? left - 16
-                : event.key === 'ArrowRight'
-                  ? left + 16
-                  : event.key === 'Home'
-                    ? FILES_MIN_WIDTH
-                    : event.key === 'End'
-                      ? maximum
-                      : null;
-            if (next !== null) {
-              event.preventDefault();
-              resize(next);
+          ) : null
+        }
+        editorSlot={
+          <ReadOnlyEditorPanel
+            hostDisplayName={host.displayName}
+            tabs={hostTabs}
+            totalOpenCount={editorRegistry.documents.length}
+            activeTab={activeHostTab}
+            pendingOpens={hostPending}
+            error={hostViewerError}
+            visible={hostVisible && effectivePanels.editor}
+            hostConnected={canMutateEditor}
+            canPromoteToEditable={canMutateEditor}
+            browseFilesLabel="Show Files"
+            onSelectTab={(documentId) => editorRegistry.selectDocument(host.id, documentId)}
+            onChangeLanguage={editorRegistry.setDocumentLanguage}
+            onCanCloseTab={(documentId) => editorRegistry.canCloseTab(documentId)}
+            onCloseTab={(documentId) => {
+              if (editorRegistry.closeDocument(documentId)) {
+                const remaining = hostTabs.filter((tab) => tab.id !== documentId);
+                if (remaining.length === 0 && hostPending.length === 0 && !hostViewerError) {
+                  // Keep Editor slot open cleanly with its empty state unless user hides it.
+                }
+              }
+            }}
+            onConfirmForceCloseTab={(documentId) => {
+              editorRegistry.closeDocument(documentId, { confirmDiscard: true });
+            }}
+            onCloseAllHostTabs={() => {
+              if (editorRegistry.closeHostDocuments(host.id)) {
+                editorRegistry.clearHostError(host.id);
+              }
+            }}
+            onConfirmForceCloseHostTabs={() => {
+              if (editorRegistry.closeHostDocuments(host.id, { confirmDiscard: true })) {
+                editorRegistry.clearHostError(host.id);
+              }
+            }}
+            onPromoteToEditable={(documentId) => {
+              if (sftp && canMutateEditor) {
+                void editorRegistry.promoteToEditable(documentId, sftp);
+              }
+            }}
+            onBufferChange={(documentId, nextLfText, undoRedo) => {
+              editorRegistry.updateEditableBuffer(documentId, nextLfText, undoRedo);
+            }}
+            onPrepareSave={(documentId) => {
+              if (!sftp || !canMutateEditor) return Promise.resolve(null);
+              return editorRegistry.prepareSave(documentId, sftp);
+            }}
+            onCancelSaveApproval={(documentId) => editorRegistry.cancelSavePreparation(documentId)}
+            onApproveSave={(documentId) => {
+              if (!sftp || !canMutateEditor) return Promise.resolve(null);
+              return editorRegistry.executeSave(documentId, sftp);
+            }}
+            onReloadDocument={(documentId, options) => {
+              if (!sftp || !canMutateEditor) return Promise.resolve(null);
+              return editorRegistry.reloadDocument(documentId, sftp, options);
+            }}
+            onDiscardChanges={(documentId) => editorRegistry.discardChanges(documentId)}
+            onStartConflictRecovery={(documentId, options) => {
+              if (!sftp || !canMutateEditor) return Promise.resolve(null);
+              return editorRegistry.startConflictRecovery(documentId, sftp, options);
+            }}
+            onApplyConflictRecovery={editorRegistry.applyConflictRecovery}
+            onCancelConflictRecovery={editorRegistry.cancelConflictRecovery}
+            onUpdateConflictRecoveryDraft={editorRegistry.updateConflictRecoveryDraft}
+            onCancelPending={(requestId) => {
+              void editorRegistry.cancelOpen(host.id, requestId);
+            }}
+            onDismissError={() => {
+              editorRegistry.clearHostError(host.id);
+            }}
+            onBrowseFiles={revealFiles}
+            onConfirmDialogChange={handleEditorConfirmChange}
+            maximized={layoutState.maximizedPane === 'editor'}
+            onToggleMaximize={() => toggleMaximizePane('editor')}
+            focused={chromeFocus}
+            onToggleFocus={onToggleChromeFocus}
+            availableFiles={directorySnapshot.files}
+            currentDirectoryPath={directorySnapshot.currentPath}
+            canOpenFiles={Boolean(sftp && canMutateEditor)}
+            onOpenFile={(path) => {
+              if (sftp && canMutateEditor) {
+                void editorRegistry.openDocument(sftp, path);
+              }
+            }}
+            activeTransferCount={transfersCount}
+            historyVersions={activeHostTab ? editorRegistry.getDocumentHistory(activeHostTab.id) : []}
+            historyBudget={editorRegistry.getHistoryBudgetStats()}
+            onRestoreHistoryVersion={(documentId, versionId, options) =>
+              editorRegistry.restoreHistoryVersion(documentId, versionId, options)
             }
-          }}
-          onPointerDown={(event) => {
-            if (!split || event.button !== 0) return;
-            event.preventDefault();
-            event.currentTarget.focus();
-            event.currentTarget.setPointerCapture(event.pointerId);
-            drag.current = {
-              pointer: event.pointerId,
-              element: event.currentTarget,
-              startX: event.clientX,
-              startLeft: left,
-            };
-          }}
-          onPointerMove={(event) => {
-            if (drag.current?.pointer === event.pointerId) {
-              resize(drag.current.startLeft + event.clientX - drag.current.startX);
-            }
-          }}
-          onPointerUp={stopDrag}
-          onPointerCancel={stopDrag}
-          onLostPointerCapture={stopDrag}
-        />
-        <div id={`${panelId}-terminal`} className="ssh-terminal-slot" hidden={mode !== 'terminal'}>
-          {terminalVisited && (
+          />
+        }
+        terminalSlot={
+          layoutState.terminalVisited || effectivePanels.terminal ? (
             <TerminalWorkspace
               host={host}
-              visible={mode === 'terminal'}
+              visible={hostVisible && effectivePanels.terminal}
               onShowOverview={onShowOverview}
-              combined={combined}
-              focused={focused}
-              embedded={embedded}
-              hideHeading={!embedded}
-              monitoringOpen={monitoringOpen}
-              onToggleMonitoring={onToggleMonitoring}
-              onToggleFocus={onToggleFocus}
-              onToggleFiles={toggleFiles}
+              focused={chromeFocus}
+              hideHeading
               actionsRef={terminalActionsRef}
               onOpeningChange={setTerminalOpening}
             />
-          )}
-        </div>
-      </div>
-      {mode === 'terminal' && combined && narrow && (
-        <div className="ssh-collapsed-files" role="status">
-          Files panel collapsed to keep the terminal usable.{' '}
-          <Button onClick={onShowFiles}>Open full Files view</Button>
-        </div>
-      )}
-      <CompactMonitorStrip
-        hostId={host.id}
-        hostSessionId={connection.data?.hostSessionId ?? null}
-        connected={connection.data?.state === 'connected'}
-        visible={showCompactMonitor && mode === 'terminal' && combined}
+          ) : null
+        }
       />
     </div>
   );
@@ -378,16 +917,106 @@ function AppShellContent({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [section, setSection] = useState<WorkspaceSection>(initialSection);
-  const [terminalHosts, setTerminalHosts] = useState<string[]>(() =>
-    initialSection === 'terminal' && hostId ? [hostId] : [],
+  const [globalLayoutPrefs, setGlobalLayoutPrefs] = useState<PersistedWorkspaceLayoutPreferences>(
+    () => loadWorkspaceLayoutPreferences(),
   );
-  const [fileHosts, setFileHosts] = useState<string[]>([]);
+  const globalLayoutPrefsRef = useRef<PersistedWorkspaceLayoutPreferences>(globalLayoutPrefs);
+  useLayoutEffect(() => {
+    globalLayoutPrefsRef.current = globalLayoutPrefs;
+  }, [globalLayoutPrefs]);
+
+  const persistGlobalLayoutPrefs = useCallback(
+    (
+      updater: (
+        current: PersistedWorkspaceLayoutPreferences,
+      ) => PersistedWorkspaceLayoutPreferences,
+    ) => {
+      const current = globalLayoutPrefsRef.current;
+      const candidate = sanitizeWorkspaceLayoutPreferences(updater(current));
+      if (sameWorkspaceLayoutPreferences(current, candidate)) {
+        return;
+      }
+      globalLayoutPrefsRef.current = candidate;
+      setGlobalLayoutPrefs(candidate);
+      saveWorkspaceLayoutPreferences(candidate);
+    },
+    [],
+  );
+
+  const persistDefaultPanels = useCallback(
+    (panels: WorkspaceVisibility) => {
+      persistGlobalLayoutPrefs((current) => ({
+        ...current,
+        defaultPanels: {
+          files: panels.files,
+          editor: panels.editor,
+          terminal: panels.terminal,
+        },
+      }));
+    },
+    [persistGlobalLayoutPrefs],
+  );
+
+  const commitGlobalFractions = useCallback(
+    (patch: { leftFraction?: number; editorFraction?: number }) => {
+      persistGlobalLayoutPrefs((current) => ({
+        ...current,
+        leftFraction:
+          patch.leftFraction !== undefined
+            ? clampLeftFraction(patch.leftFraction)
+            : current.leftFraction,
+        editorFraction:
+          patch.editorFraction !== undefined
+            ? clampEditorFraction(patch.editorFraction)
+            : current.editorFraction,
+      }));
+    },
+    [persistGlobalLayoutPrefs],
+  );
+
+  const [workspaceHosts, setWorkspaceHosts] = useState<string[]>(() =>
+    (initialSection === 'terminal' || initialSection === 'files') && hostId ? [hostId] : [],
+  );
+  const [layoutByHost, setLayoutByHost] = useState<Record<string, WorkspaceHostLayoutState>>(() =>
+    (initialSection === 'terminal' || initialSection === 'files') && hostId
+      ? {
+          [hostId]: createDefaultHostLayout(
+            sectionPresetPanels(initialSection, globalLayoutPrefs.defaultPanels),
+            globalLayoutPrefs,
+          ),
+        }
+      : {},
+  );
+  const [effectivePanelsByHost, setEffectivePanelsByHost] = useState<
+    Record<string, WorkspaceVisibility>
+  >({});
+  const handleHostEffectivePanelsChange = useCallback(
+    (targetHostId: string, next: WorkspaceVisibility) => {
+      setEffectivePanelsByHost((current) => {
+        const prev = current[targetHostId];
+        if (
+          prev &&
+          prev.files === next.files &&
+          prev.editor === next.editor &&
+          prev.terminal === next.terminal
+        ) {
+          return current;
+        }
+        return { ...current, [targetHostId]: next };
+      });
+    },
+    [],
+  );
+  const [modalGuardByHost, setModalGuardByHost] = useState<
+    Record<string, HostLocalGuardState>
+  >({});
+  const modalGuardByHostRef = useRef<Record<string, HostLocalGuardState>>({});
+  const documentsRef = useRef(documents);
+  const terminalHandlersByHostRef = useRef<Record<string, () => void>>({});
+  const [navigationBlockedNotice, setNavigationBlockedNotice] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [terminalFocus, setTerminalFocus] = useState(false);
-  const [editorFocus, setEditorFocus] = useState(false);
-  const [viewerOpenByHost, setViewerOpenByHost] = useState<Record<string, boolean>>({});
-  const [textEditorOpenByHost, setTextEditorOpenByHost] = useState<Record<string, boolean>>({});
+  const [chromeFocus, setChromeFocus] = useState(false);
   const [systemInfoOpen, setSystemInfoOpen] = useState(false);
   const [terminalMonitoringOpen, setTerminalMonitoringOpen] = useState(initialTerminalMonitoring);
   const [closeListenerReady, setCloseListenerReady] = useState(false);
@@ -450,44 +1079,135 @@ function AppShellContent({
       authoritative: true,
     });
   }, [selectedHost, selectedSession.data, selectedSession.isError, syncHostConnection]);
+  useLayoutEffect(() => {
+    documentsRef.current = documents;
+  }, [documents]);
+
   const isSelectedConnected = Boolean(selectedHost && selectedSession.data?.state === 'connected');
   const overviewUnifiedMode = Boolean(
     selectedHost && isSelectedConnected && section === 'overview',
   );
-  const selectedHostHasReadOnlyTabs = Boolean(
-    selectedHost && documents.some((doc) => doc.hostId === selectedHost.id),
-  );
-  const canEditorFocus = Boolean(
-    selectedHost &&
-      section === 'files' &&
-      viewerOpenByHost[selectedHost.id] &&
-      selectedHostHasReadOnlyTabs &&
-      !textEditorOpenByHost[selectedHost.id],
-  );
-  const activeEditorFocus = Boolean(editorFocus && canEditorFocus);
-  const activeTerminalFocus = Boolean(
-    !activeEditorFocus && terminalFocus && selectedHost && (section === 'terminal' || overviewUnifiedMode),
-  );
-  const terminalViewportLocked = Boolean(
+  useEffect(() => {
+    if (!overviewUnifiedMode || !selectedHost) return;
+    const targetHostId = selectedHost.id;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      setWorkspaceHosts((current) =>
+        current.includes(targetHostId) ? current : [...current, targetHostId],
+      );
+    });
+    return () => {
+      active = false;
+    };
+  }, [overviewUnifiedMode, selectedHost]);
+  const inIntegratedSection = Boolean(
     selectedHost && (section === 'terminal' || section === 'files' || overviewUnifiedMode),
   );
+  const activeChromeFocus = Boolean(chromeFocus && inIntegratedSection);
+  const terminalViewportLocked = inIntegratedSection;
 
-  const toggleTerminalFocus = useCallback(() => {
-    setTerminalFocus((current) => {
-      const next = !current;
-      if (next) setEditorFocus(false);
-      return next;
-    });
+  const selectedHostLayout: WorkspaceHostLayoutState | null = selectedHost
+    ? (layoutByHost[selectedHost.id] ??
+        createDefaultHostLayout(
+          sectionPresetPanels(section, globalLayoutPrefs.defaultPanels),
+          globalLayoutPrefs,
+        ))
+    : null;
+
+  const getLiveHostGuard = useCallback(
+    (targetHostId: string | null | undefined) =>
+      evaluateHostTransitionGuard(
+        targetHostId,
+        documentsRef.current,
+        targetHostId ? modalGuardByHostRef.current[targetHostId] : undefined,
+      ),
+    [],
+  );
+
+  const selectedModalGuard = evaluateHostTransitionGuard(
+    selectedHost?.id,
+    documents,
+    selectedHost ? modalGuardByHost[selectedHost.id] : undefined,
+  );
+  useEffect(() => {
+    if (!selectedModalGuard.active && navigationBlockedNotice !== null) {
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (active) setNavigationBlockedNotice(null);
+      });
+      return () => {
+        active = false;
+      };
+    }
+  }, [navigationBlockedNotice, selectedModalGuard.active]);
+
+  const updateHostLayout = useCallback(
+    (
+      targetHostId: string,
+      updater: (current: WorkspaceHostLayoutState) => WorkspaceHostLayoutState,
+      fallbackPanels: WorkspaceVisibility = globalLayoutPrefsRef.current.defaultPanels,
+    ) => {
+      setLayoutByHost((current) => {
+        const existing =
+          current[targetHostId] ??
+          createDefaultHostLayout(fallbackPanels, globalLayoutPrefsRef.current);
+        const next = updater(existing);
+        if (next === existing) return current;
+        return { ...current, [targetHostId]: next };
+      });
+    },
+    [],
+  );
+
+  const handleModalGuardChange = useCallback(
+    (targetHostId: string, guard: HostLocalGuardState) => {
+      const prevRef = modalGuardByHostRef.current[targetHostId];
+      if (!guard.editorConfirmOpen && !guard.filesGuardActive) {
+        if (prevRef) {
+          const nextRef = { ...modalGuardByHostRef.current };
+          delete nextRef[targetHostId];
+          modalGuardByHostRef.current = nextRef;
+        }
+      } else {
+        modalGuardByHostRef.current = { ...modalGuardByHostRef.current, [targetHostId]: guard };
+      }
+
+      setModalGuardByHost((current) => {
+        const prev = current[targetHostId];
+        if (
+          prev &&
+          prev.editorConfirmOpen === guard.editorConfirmOpen &&
+          prev.filesGuardActive === guard.filesGuardActive
+        ) {
+          return current;
+        }
+        if (!guard.editorConfirmOpen && !guard.filesGuardActive) {
+          if (!prev) return current;
+          const next = { ...current };
+          delete next[targetHostId];
+          return next;
+        }
+        return { ...current, [targetHostId]: guard };
+      });
+    },
+    [],
+  );
+
+  const registerHostTerminalHandler = useCallback(
+    (targetHostId: string, handler: (() => void) | null) => {
+      if (handler) {
+        terminalHandlersByHostRef.current[targetHostId] = handler;
+      } else {
+        delete terminalHandlersByHostRef.current[targetHostId];
+      }
+    },
+    [],
+  );
+
+  const toggleChromeFocus = useCallback(() => {
+    setChromeFocus((current) => !current);
   }, []);
-
-  const toggleEditorFocus = useCallback(() => {
-    setEditorFocus((current) => {
-      if (current) return false;
-      if (!canEditorFocus) return false;
-      setTerminalFocus(false);
-      return true;
-    });
-  }, [canEditorFocus]);
 
   const reconcileCloseChallenge = useCallback(
     async (originalRequestId?: number) => {
@@ -717,40 +1437,224 @@ function AppShellContent({
     return () => window.removeEventListener('keydown', handleGlobalKey, true);
   }, []);
 
-  function visitTerminal(host: Host) {
-    setTerminalHosts((current) => (current.includes(host.id) ? current : [...current, host.id]));
+  function visitWorkspace(targetHostId: string, presetSection: WorkspaceSection) {
+    setWorkspaceHosts((current) =>
+      current.includes(targetHostId) ? current : [...current, targetHostId],
+    );
+    setLayoutByHost((current) => {
+      if (current[targetHostId]) return current;
+      const prefs = globalLayoutPrefsRef.current;
+      return {
+        ...current,
+        [targetHostId]: createDefaultHostLayout(
+          sectionPresetPanels(presetSection, prefs.defaultPanels),
+          prefs,
+        ),
+      };
+    });
   }
 
-  function selectHost(id: string | null) {
-    if (overviewUnifiedMode && selectedHost) visitTerminal(selectedHost);
+  function applySectionPreset(targetHostId: string, nextSection: WorkspaceSection) {
+    if (nextSection !== 'terminal' && nextSection !== 'files' && nextSection !== 'overview') {
+      return;
+    }
+    const preset = sectionPresetPanels(nextSection, globalLayoutPrefsRef.current.defaultPanels);
+    setWorkspaceHosts((current) =>
+      current.includes(targetHostId) ? current : [...current, targetHostId],
+    );
+    updateHostLayout(
+      targetHostId,
+      (current) => ({
+        ...current,
+        requestedPanels: preset,
+        maximizedPane: null,
+        filesVisited: current.filesVisited || preset.files,
+        terminalVisited: current.terminalVisited || preset.terminal,
+      }),
+      preset,
+    );
+  }
+
+  function selectHost(id: string | null): boolean {
+    if (selectedHost && id !== selectedHost.id) {
+      const admission = admitHostSwitchTransition(
+        getLiveHostGuard(selectedHost.id),
+        selectedHost.id,
+        id,
+      );
+      if (!admission.allowed) {
+        setNavigationBlockedNotice(admission.reason);
+        return false;
+      }
+    }
+    setNavigationBlockedNotice(null);
+    if (overviewUnifiedMode && selectedHost) visitWorkspace(selectedHost.id, 'overview');
     select(id);
     setSystemInfoOpen(false);
-    setEditorFocus(false);
     const host = hosts.find((candidate) => candidate.id === id);
     if (!host) {
-      setTerminalFocus(false);
+      setChromeFocus(false);
       setTerminalMonitoringOpen(false);
+      return true;
     }
-    if (host && section === 'terminal') visitTerminal(host);
-    if (host && section === 'files') {
-      setFileHosts((current) => (current.includes(host.id) ? current : [...current, host.id]));
+    if (section === 'terminal' || section === 'files') {
+      visitWorkspace(host.id, section);
+    }
+    return true;
+  }
+
+  function showAllHosts() {
+    if (selectHost(null)) {
+      selectSection('overview');
     }
   }
 
   function selectSection(next: WorkspaceSection) {
-    if (overviewUnifiedMode && selectedHost) visitTerminal(selectedHost);
+    if (selectedHost) {
+      const targetPreset = sectionPresetPanels(next, globalLayoutPrefsRef.current.defaultPanels);
+      const admission = admitSectionTransition(
+        getLiveHostGuard(selectedHost.id),
+        section,
+        next,
+        targetPreset,
+      );
+      if (!admission.allowed) {
+        setNavigationBlockedNotice(admission.reason);
+        return;
+      }
+    }
+    setNavigationBlockedNotice(null);
+    if (overviewUnifiedMode && selectedHost) visitWorkspace(selectedHost.id, 'overview');
     setSection(next);
     if (next !== 'overview') setSystemInfoOpen(false);
-    if (next !== 'files') setEditorFocus(false);
-    if (next !== 'terminal' && !(next === 'overview' && isSelectedConnected)) {
-      setTerminalFocus(false);
+    if (next !== 'terminal' && next !== 'files' && !(next === 'overview' && isSelectedConnected)) {
+      setChromeFocus(false);
     }
-    if (next === 'terminal' && selectedHost) visitTerminal(selectedHost);
-    if (next === 'files' && selectedHost) {
-      setFileHosts((current) =>
-        current.includes(selectedHost.id) ? current : [...current, selectedHost.id],
-      );
+    if (selectedHost && (next === 'terminal' || next === 'files')) {
+      applySectionPreset(selectedHost.id, next);
+    } else if (selectedHost && next === 'overview' && isSelectedConnected) {
+      applySectionPreset(selectedHost.id, 'overview');
     }
+  }
+
+  function toggleSelectedHostPanel(pane: WorkspacePaneId) {
+    if (!selectedHost) return;
+    const guard = getLiveHostGuard(selectedHost.id);
+    const prefs = globalLayoutPrefsRef.current;
+    const current =
+      layoutByHost[selectedHost.id] ??
+      createDefaultHostLayout(sectionPresetPanels(section, prefs.defaultPanels), prefs);
+    if (current.maximizedPane !== null) {
+      if (current.maximizedPane === pane) return;
+      const nextPanels: WorkspaceVisibility = {
+        files: pane === 'files' || current.maximizedPane === 'files',
+        editor: pane === 'editor' || current.maximizedPane === 'editor',
+        terminal: pane === 'terminal' || current.maximizedPane === 'terminal',
+      };
+      const admission = admitPanelLayoutTransition(guard, nextPanels, null);
+      if (!admission.allowed) {
+        setNavigationBlockedNotice(admission.reason);
+        return;
+      }
+      setNavigationBlockedNotice(null);
+      updateHostLayout(selectedHost.id, (prev) => ({
+        ...prev,
+        requestedPanels: nextPanels,
+        maximizedPane: null,
+        filesVisited: prev.filesVisited || nextPanels.files,
+        terminalVisited: prev.terminalVisited || nextPanels.terminal,
+      }));
+      persistDefaultPanels(nextPanels);
+      return;
+    }
+    const nextPanels: WorkspaceVisibility = {
+      ...current.requestedPanels,
+      [pane]: !current.requestedPanels[pane],
+    };
+    if (!nextPanels.files && !nextPanels.editor && !nextPanels.terminal) return;
+    const admission = admitPanelLayoutTransition(guard, nextPanels, null);
+    if (!admission.allowed) {
+      setNavigationBlockedNotice(admission.reason);
+      return;
+    }
+    setNavigationBlockedNotice(null);
+    updateHostLayout(selectedHost.id, (prev) => ({
+      ...prev,
+      requestedPanels: nextPanels,
+      filesVisited: prev.filesVisited || nextPanels.files,
+      terminalVisited: prev.terminalVisited || nextPanels.terminal,
+    }));
+    persistDefaultPanels(nextPanels);
+  }
+
+  function showSelectedHostThreePane() {
+    if (!selectedHost) return;
+    const nextPanels: WorkspaceVisibility = { files: true, editor: true, terminal: true };
+    const admission = admitPanelLayoutTransition(
+      getLiveHostGuard(selectedHost.id),
+      nextPanels,
+      null,
+    );
+    if (!admission.allowed) {
+      setNavigationBlockedNotice(admission.reason);
+      return;
+    }
+    setNavigationBlockedNotice(null);
+    updateHostLayout(selectedHost.id, (prev) => ({
+      ...prev,
+      requestedPanels: nextPanels,
+      maximizedPane: null,
+      filesVisited: true,
+      terminalVisited: true,
+    }));
+    persistDefaultPanels(nextPanels);
+  }
+
+  function toggleSelectedHostMaximizePane(pane: WorkspacePaneId) {
+    if (!selectedHost) return;
+    const prefs = globalLayoutPrefsRef.current;
+    const current =
+      layoutByHost[selectedHost.id] ??
+      createDefaultHostLayout(sectionPresetPanels(section, prefs.defaultPanels), prefs);
+    const nextMaximized = current.maximizedPane === pane ? null : pane;
+    const admission = admitPanelLayoutTransition(
+      getLiveHostGuard(selectedHost.id),
+      current.requestedPanels,
+      nextMaximized,
+    );
+    if (!admission.allowed) {
+      setNavigationBlockedNotice(admission.reason);
+      return;
+    }
+    setNavigationBlockedNotice(null);
+    updateHostLayout(selectedHost.id, (prev) => ({
+      ...prev,
+      maximizedPane: prev.maximizedPane === pane ? null : pane,
+      filesVisited: prev.filesVisited || pane === 'files',
+      terminalVisited: prev.terminalVisited || pane === 'terminal',
+    }));
+  }
+
+  function restoreSelectedHostSplit() {
+    if (!selectedHost) return;
+    const prefs = globalLayoutPrefsRef.current;
+    const current =
+      layoutByHost[selectedHost.id] ??
+      createDefaultHostLayout(sectionPresetPanels(section, prefs.defaultPanels), prefs);
+    const admission = admitPanelLayoutTransition(
+      getLiveHostGuard(selectedHost.id),
+      current.requestedPanels,
+      null,
+    );
+    if (!admission.allowed) {
+      setNavigationBlockedNotice(admission.reason);
+      return;
+    }
+    setNavigationBlockedNotice(null);
+    updateHostLayout(selectedHost.id, (prev) => ({
+      ...prev,
+      maximizedPane: null,
+    }));
   }
 
   // Do not move this into useMutation: its cache retains mutation variables, including secrets.
@@ -759,8 +1663,25 @@ function AppShellContent({
     registerHost(saved.id);
     await queryClient.invalidateQueries({ queryKey: hostKeys.all });
     await queryClient.invalidateQueries({ queryKey: hostKeys.session(saved.id) });
+    const currentHostId = useSelection.getState().hostId;
+    if (currentHostId && currentHostId !== saved.id) {
+      const admission = admitHostSwitchTransition(
+        getLiveHostGuard(currentHostId),
+        currentHostId,
+        saved.id,
+      );
+      if (!admission.allowed) {
+        setNavigationBlockedNotice(
+          `Saved host "${saved.displayName}". Stayed on current host: ${admission.reason}`,
+        );
+        return;
+      }
+    }
+    setNavigationBlockedNotice(null);
     select(saved.id);
-    if (section === 'terminal') visitTerminal(saved);
+    if (section === 'terminal' || section === 'files') {
+      applySectionPreset(saved.id, section);
+    }
   }
   async function deleteHost(host: Host) {
     const purgeCheck = canPurgeHost(host.id);
@@ -777,15 +1698,22 @@ function AppShellContent({
       await hostApi.delete(host.id);
       purgeHost(host.id);
       if (hostId === host.id) {
-        setEditorFocus(false);
+        setChromeFocus(false);
       }
-      setViewerOpenByHost((current) => {
+      setWorkspaceHosts((current) => current.filter((id) => id !== host.id));
+      setLayoutByHost((current) => {
         if (!(host.id in current)) return current;
         const next = { ...current };
         delete next[host.id];
         return next;
       });
-      setTextEditorOpenByHost((current) => {
+      setEffectivePanelsByHost((current) => {
+        if (!(host.id in current)) return current;
+        const next = { ...current };
+        delete next[host.id];
+        return next;
+      });
+      setModalGuardByHost((current) => {
         if (!(host.id in current)) return current;
         const next = { ...current };
         delete next[host.id];
@@ -803,17 +1731,17 @@ function AppShellContent({
   }
 
   const showHostOverview = Boolean(selectedHost && section === 'overview');
-  const terminalMonitoringVisible = Boolean(
+  const workspaceMonitoringMounted = Boolean(
     selectedHost &&
       isSelectedConnected &&
-      section === 'terminal' &&
-      terminalMonitoringOpen &&
-      !activeTerminalFocus,
+      (section === 'terminal' || section === 'files') &&
+      terminalMonitoringOpen,
   );
+  const workspaceMonitoringVisible = Boolean(workspaceMonitoringMounted && !activeChromeFocus);
 
   return (
     <div
-      className={`app-shell ${terminalViewportLocked ? 'app-shell--viewport-locked' : ''} ${activeTerminalFocus ? 'app-shell--terminal-focus' : ''} ${activeEditorFocus ? 'app-shell--editor-focus' : ''}`}
+      className={`app-shell ${terminalViewportLocked ? 'app-shell--viewport-locked' : ''} ${activeChromeFocus ? 'app-shell--terminal-focus app-shell--workspace-focus' : ''}`}
     >
       <a className="skip-link" href="#main-content">
         Skip to main content
@@ -834,15 +1762,14 @@ function AppShellContent({
           <div className="breadcrumbs">
             <button
               type="button"
-              onClick={() => {
-                selectHost(null);
-                selectSection('overview');
-              }}
+              onClick={showAllHosts}
             >
               Workspace
             </button>
             <span className="breadcrumb-sep">/</span>
-            <span className="breadcrumb-host">{selectedHost?.displayName ?? 'Overview'}</span>
+            <span className="breadcrumb-host" title={selectedHost?.displayName ?? 'Overview'}>
+              {selectedHost?.displayName ?? 'Overview'}
+            </span>
             {selectedHost && (
               <>
                 <span className="breadcrumb-sep">/</span>
@@ -878,6 +1805,14 @@ function AppShellContent({
           tabIndex={-1}
           className={`main-content ${overviewUnifiedMode ? 'main-content--unified' : ''} ${section === 'terminal' ? 'main-content--terminal' : ''} ${section === 'files' ? 'main-content--files' : ''}`}
         >
+          {navigationBlockedNotice && (
+            <Notice>
+              {navigationBlockedNotice}
+              <div className="notice-action">
+                <Button onClick={() => setNavigationBlockedNotice(null)}>Dismiss</Button>
+              </div>
+            </Notice>
+          )}
           {hostsQuery.isPending ? (
             <div className="state-panel">
               <Spinner label="Loading your workspace…" />
@@ -908,7 +1843,7 @@ function AppShellContent({
               key={selectedHost.id}
               host={selectedHost}
               compactUnified={isSelectedConnected}
-              monitoringVisible={!activeTerminalFocus}
+              monitoringVisible={!activeChromeFocus}
               systemInfoOpen={systemInfoOpen}
               onToggleSystemInfo={() => setSystemInfoOpen((current) => !current)}
               onEdit={() => setDialog({ type: 'edit', host: selectedHost })}
@@ -926,8 +1861,7 @@ function AppShellContent({
           ) : null}
           {[
             ...new Set([
-              ...terminalHosts,
-              ...fileHosts,
+              ...workspaceHosts,
               ...(overviewUnifiedMode && selectedHost ? [selectedHost.id] : []),
             ]),
           ].map((id) => {
@@ -935,55 +1869,62 @@ function AppShellContent({
             if (!host) return null;
             const isSelected = selectedHost?.id === id;
             const hostUnified = isSelected && overviewUnifiedMode;
-            const mode: 'terminal' | 'files' | null = isSelected
-              ? section === 'files'
-                ? 'files'
-                : section === 'terminal' || hostUnified
-                  ? 'terminal'
-                  : null
-              : null;
-            const showMonitoringHere = isSelected && terminalMonitoringVisible && mode === 'terminal';
+            const hostGuard = evaluateHostTransitionGuard(
+              host.id,
+              documents,
+              modalGuardByHost[host.id],
+            );
+            const hostVisible = Boolean(
+              isSelected &&
+                (section === 'terminal' ||
+                  section === 'files' ||
+                  hostUnified ||
+                  hostGuard.active),
+            );
+            const hostLayout =
+              layoutByHost[host.id] ??
+              createDefaultHostLayout(
+                sectionPresetPanels(section, globalLayoutPrefs.defaultPanels),
+                globalLayoutPrefs,
+              );
+            const showMonitoringHere = isSelected && workspaceMonitoringMounted && !hostUnified;
             return (
               <SshWorkspace
                 key={host.id}
                 host={host}
-                mode={mode}
-                terminalVisited={terminalHosts.includes(id) || hostUnified}
-                filesVisited={fileHosts.includes(id)}
-                focused={activeTerminalFocus && isSelected}
-                editorFocused={activeEditorFocus && isSelected}
-                viewerOpen={Boolean(viewerOpenByHost[host.id])}
+                hostVisible={hostVisible}
                 embedded={hostUnified}
-                showCompactMonitor={false}
+                layoutState={hostLayout}
+                chromeFocus={activeChromeFocus && isSelected}
+                sidebarCollapsed={sidebarCollapsed}
+                onCollapseSidebar={() => setSidebarCollapsed(true)}
                 monitoringOpen={terminalMonitoringOpen}
                 monitoringSlot={
                   showMonitoringHere ? (
-                    <LiveMonitoring
-                      key={`term-mon:${host.id}`}
-                      hostId={host.id}
-                      hostSessionId={selectedSession.data?.hostSessionId ?? null}
-                      connected
-                      visible
-                      compact
-                    />
+                    <div
+                      hidden={!workspaceMonitoringVisible}
+                      aria-hidden={!workspaceMonitoringVisible || undefined}
+                    >
+                      <LiveMonitoring
+                        key={`term-mon:${host.id}`}
+                        hostId={host.id}
+                        hostSessionId={selectedSession.data?.hostSessionId ?? null}
+                        connected
+                        visible={workspaceMonitoringVisible}
+                        compact
+                      />
+                    </div>
                   ) : null
                 }
                 onToggleMonitoring={() => setTerminalMonitoringOpen((current) => !current)}
-                onToggleFocus={toggleTerminalFocus}
-                onToggleEditorFocus={toggleEditorFocus}
-                onExitEditorFocus={() => setEditorFocus(false)}
-                onViewerOpenChange={(open) =>
-                  setViewerOpenByHost((current) =>
-                    Boolean(current[host.id]) === open ? current : { ...current, [host.id]: open },
-                  )
-                }
-                onTextEditorOpenChange={(open) =>
-                  setTextEditorOpenByHost((current) =>
-                    Boolean(current[host.id]) === open ? current : { ...current, [host.id]: open },
-                  )
-                }
+                onToggleChromeFocus={toggleChromeFocus}
                 onShowOverview={() => selectSection('overview')}
-                onShowFiles={() => selectSection('files')}
+                onUpdateLayout={updateHostLayout}
+                onPersistDefaultPanels={persistDefaultPanels}
+                onCommitFractions={commitGlobalFractions}
+                onEffectivePanelsChange={handleHostEffectivePanelsChange}
+                onModalGuardChange={handleModalGuardChange}
+                onRegisterNewTerminal={registerHostTerminalHandler}
               />
             );
           })}
@@ -1045,20 +1986,43 @@ function AppShellContent({
         selectedHost={selectedHost}
         activeSection={section}
         sidebarCollapsed={sidebarCollapsed}
-        terminalFocus={activeTerminalFocus}
-        editorFocus={activeEditorFocus}
-        canEditorFocus={canEditorFocus}
+        terminalFocus={activeChromeFocus}
+        editorFocus={activeChromeFocus}
+        canEditorFocus={false}
         unifiedConnected={overviewUnifiedMode}
         systemInfoOpen={systemInfoOpen}
         terminalMonitoringOpen={terminalMonitoringOpen}
+        workspaceVisible={selectedHostLayout?.requestedPanels}
+        workspaceEffectiveVisible={
+          selectedHost ? effectivePanelsByHost[selectedHost.id] : undefined
+        }
+        maximizedPane={selectedHostLayout?.maximizedPane ?? null}
+        canNewTerminal={Boolean(selectedHost && isSelectedConnected && inIntegratedSection)}
+        canToggleMonitoring={Boolean(
+          selectedHost &&
+            isSelectedConnected &&
+            (section === 'terminal' || section === 'files') &&
+            !activeChromeFocus,
+        )}
         onSelectHost={selectHost}
         onSelectSection={selectSection}
+        onShowAllHosts={showAllHosts}
         onAddHost={() => setDialog({ type: 'add' })}
         onToggleSidebar={() => setSidebarCollapsed((current) => !current)}
-        onToggleTerminalFocus={toggleTerminalFocus}
-        onToggleEditorFocus={toggleEditorFocus}
+        onToggleTerminalFocus={toggleChromeFocus}
         onToggleSystemInfo={() => setSystemInfoOpen((current) => !current)}
         onToggleTerminalMonitoring={() => setTerminalMonitoringOpen((current) => !current)}
+        onToggleWorkspacePanel={toggleSelectedHostPanel}
+        onShowThreePane={showSelectedHostThreePane}
+        onToggleMaximizePane={toggleSelectedHostMaximizePane}
+        onRestoreSplit={restoreSelectedHostSplit}
+        onNewTerminal={
+          selectedHost && inIntegratedSection
+            ? () => {
+                terminalHandlersByHostRef.current[selectedHost.id]?.();
+              }
+            : undefined
+        }
       />
       {dialog && dialog.type !== 'delete' && (
         <HostForm

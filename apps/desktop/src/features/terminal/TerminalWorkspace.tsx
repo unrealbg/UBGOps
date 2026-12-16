@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import type { Host, TerminalSession } from '@ubgops/protocol';
 import { Button, Notice, Spinner } from '@ubgops/ui';
 import { applicationError, terminalApi } from '../../api/client';
@@ -9,7 +9,8 @@ import { TerminalPane } from './TerminalPane';
 import { mergeTerminalSession, type SessionUpdateSource } from './terminalFlow';
 
 export type TerminalWorkspaceHandle = {
-  openTerminal: () => void;
+  openTerminal: (focusOnOpen?: boolean) => void;
+  focusActiveTerminal?: () => void;
 };
 
 type SearchRequest = {
@@ -58,7 +59,21 @@ export function TerminalWorkspace({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [searchRequest, setSearchRequest] = useState<SearchRequest | null>(null);
+  const [focusRequest, setFocusRequest] = useState<{ sessionId: string; nonce: number } | null>(null);
   const mutationRevisions = useRef(new Map<string, number>());
+  const mountedRef = useRef(true);
+  const activeIdRef = useRef(activeId);
+
+  useLayoutEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const updateSession = useCallback((next: TerminalSession, source: SessionUpdateSource) => {
     setSessions((current) => {
@@ -107,7 +122,7 @@ export function TerminalWorkspace({
   );
   const connected = hostSession.data?.state === 'connected';
 
-  const openTerminal = useCallback(async () => {
+  const openTerminal = useCallback(async (focusOnOpen = true) => {
     if (!connected || opening) return;
     setOpening(true);
     setError(null);
@@ -118,22 +133,45 @@ export function TerminalWorkspace({
         pixelWidth: 0,
         pixelHeight: 0,
       });
+      if (!mountedRef.current) return;
       setSessions((current) => [...current, terminal]);
       setActiveId(terminal.id);
+      if (focusOnOpen) {
+        setFocusRequest((prev) => ({
+          sessionId: terminal.id,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+      }
     } catch (reason) {
-      setError(applicationError(reason).message);
+      if (mountedRef.current) {
+        setError(applicationError(reason).message);
+      }
     } finally {
-      setOpening(false);
+      if (mountedRef.current) {
+        setOpening(false);
+      }
     }
   }, [connected, host.id, opening]);
 
+  const focusActiveTerminal = useCallback(() => {
+    const targetId = activeIdRef.current;
+    if (!targetId) return;
+    setFocusRequest((prev) => ({
+      sessionId: targetId,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+  }, []);
+
   useEffect(() => {
     if (!actionsRef) return;
-    actionsRef.current = { openTerminal: () => void openTerminal() };
+    actionsRef.current = {
+      openTerminal: (focusOnOpen = true) => void openTerminal(focusOnOpen),
+      focusActiveTerminal,
+    };
     return () => {
       if (actionsRef.current) actionsRef.current = null;
     };
-  }, [actionsRef, openTerminal]);
+  }, [actionsRef, focusActiveTerminal, openTerminal]);
 
   useEffect(() => {
     onOpeningChange?.(opening);
@@ -424,10 +462,11 @@ export function TerminalWorkspace({
               active={session.id === activeId}
               visible={visible}
               search={session.id === activeId ? searchRequest : null}
+              focusRequestNonce={focusRequest && focusRequest.sessionId === session.id ? focusRequest.nonce : 0}
               onSession={acceptPolledSession}
               onError={reportError}
               onOpenSearch={() => setSearchOpen(true)}
-              onNew={() => void openTerminal()}
+              onNew={() => void openTerminal(false)}
               onClose={() => void closeTerminal(session)}
             />
           ))}

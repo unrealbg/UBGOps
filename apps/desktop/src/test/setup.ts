@@ -17,4 +17,11 @@ class TestResizeObserver {
 globalThis.ResizeObserver = TestResizeObserver;
 globalThis.requestAnimationFrame = (callback: FrameRequestCallback) => window.setTimeout(callback, 0);
 globalThis.cancelAnimationFrame = (handle: number) => window.clearTimeout(handle);
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  try {
+    window.localStorage?.clear();
+  } catch {
+    // Ignore storage errors when a test mocks unavailable/throwing localStorage.
+  }
+});

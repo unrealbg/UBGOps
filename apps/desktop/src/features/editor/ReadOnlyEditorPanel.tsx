@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Button, Modal, Notice, Spinner } from '@ubgops/ui';
 import { Icon } from '../../components/Icon';
 import {
@@ -281,8 +281,10 @@ export function ReadOnlyEditorPanel({
   activeTab,
   pendingOpens,
   error,
+  visible = true,
   hostConnected = true,
   canPromoteToEditable = true,
+  browseFilesLabel = 'Browse files',
   onSelectTab,
   onCloseTab,
   onCloseAllHostTabs,
@@ -292,6 +294,7 @@ export function ReadOnlyEditorPanel({
   onCancelPending,
   onDismissError,
   onBrowseFiles,
+  onConfirmDialogChange,
   onChangeLanguage,
   onPromoteToEditable,
   onBufferChange,
@@ -302,6 +305,8 @@ export function ReadOnlyEditorPanel({
   onDiscardChanges,
   focused = false,
   onToggleFocus,
+  maximized = false,
+  onToggleMaximize,
   availableFiles,
   currentDirectoryPath = null,
   canOpenFiles = true,
@@ -323,8 +328,10 @@ export function ReadOnlyEditorPanel({
   activeTab: ReadOnlyDocumentTab | null;
   pendingOpens: readonly PendingReadOnlyOpen[];
   error: string | null;
+  visible?: boolean;
   hostConnected?: boolean;
   canPromoteToEditable?: boolean;
+  browseFilesLabel?: string;
   onSelectTab: (documentId: string) => void;
   onCloseTab: (documentId: string) => void;
   onCloseAllHostTabs: () => void;
@@ -334,6 +341,7 @@ export function ReadOnlyEditorPanel({
   onCancelPending: (requestId: string) => void;
   onDismissError: () => void;
   onBrowseFiles: () => void;
+  onConfirmDialogChange?: (open: boolean) => void;
   onChangeLanguage?: (documentId: string, languageId: string) => void;
   onPromoteToEditable?: (documentId: string) => void;
   onBufferChange?: (
@@ -351,6 +359,8 @@ export function ReadOnlyEditorPanel({
   onDiscardChanges?: (documentId: string) => Promise<boolean> | unknown;
   focused?: boolean;
   onToggleFocus?: () => void;
+  maximized?: boolean;
+  onToggleMaximize?: () => void;
   availableFiles?: readonly QuickOpenRemoteFile[];
   currentDirectoryPath?: string | null;
   canOpenFiles?: boolean;
@@ -453,6 +463,53 @@ export function ReadOnlyEditorPanel({
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const presentationMode: EditorPresentationMode = focused ? 'focus' : 'docked';
+
+  const confirmDialogOpen = confirmDialog !== null;
+  useLayoutEffect(() => {
+    onConfirmDialogChange?.(confirmDialogOpen);
+  }, [confirmDialogOpen, onConfirmDialogChange]);
+
+  useEffect(
+    () => () => {
+      onConfirmDialogChange?.(false);
+    },
+    [onConfirmDialogChange],
+  );
+
+  const openConfirmDialog = useCallback(
+    (next: Exclude<ConfirmDialogState, null>) => {
+      onConfirmDialogChange?.(true);
+      setConfirmDialog(next);
+    },
+    [onConfirmDialogChange],
+  );
+
+  const closeConfirmDialog = useCallback(() => {
+    setConfirmDialog(null);
+    onConfirmDialogChange?.(false);
+  }, [onConfirmDialogChange]);
+
+  const liveConfirmTab = useMemo(() => {
+    if (!confirmDialog || confirmDialog.type === 'closeAll') return null;
+    return tabs.find((tab) => tab.id === confirmDialog.tab.id) ?? confirmDialog.tab;
+  }, [confirmDialog, tabs]);
+
+  const confirmDialogTabExists =
+    !confirmDialog ||
+    confirmDialog.type === 'closeAll' ||
+    tabs.some((tab) => tab.id === confirmDialog.tab.id);
+
+  useEffect(() => {
+    if (!confirmDialogTabExists) {
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (active) closeConfirmDialog();
+      });
+      return () => {
+        active = false;
+      };
+    }
+  }, [closeConfirmDialog, confirmDialogTabExists]);
 
   const effectiveViewMode: 'editor' | 'diff' | 'history' | 'recovery' =
     viewMode === 'recovery' && !activeTab?.conflictRecovery ? 'editor' : viewMode;
@@ -667,10 +724,10 @@ export function ReadOnlyEditorPanel({
     if (tab.dirty || tab.editState === 'outcomeUnknown' || tab.lastSaveOutcome === 'outcomeUnknown') {
       const check = onCanCloseTab?.(tab.id);
       if (check && !check.allowed) {
-        setConfirmDialog({ type: 'closeTab', tab });
+        openConfirmDialog({ type: 'closeTab', tab });
         return;
       }
-      setConfirmDialog({ type: 'closeTab', tab });
+      openConfirmDialog({ type: 'closeTab', tab });
       return;
     }
     onCloseTab(tab.id);
@@ -701,7 +758,7 @@ export function ReadOnlyEditorPanel({
         tab.lastSaveOutcome === 'outcomeUnknown',
     );
     if (needsConfirm) {
-      setConfirmDialog({ type: 'closeAll' });
+      openConfirmDialog({ type: 'closeAll' });
       return;
     }
     onCloseAllHostTabs();
@@ -759,18 +816,27 @@ export function ReadOnlyEditorPanel({
   const showEditableActions = Boolean(
     activeTab && (activeTab.editable || (onPrepareSave && hostConnected && !activeTab.disconnected)),
   );
-  const pendingApproval =
+  const pendingApprovalTab =
     activeTab &&
     !activeTab.disconnected &&
     activeTab.editState === 'savePreparation' &&
     activeTab.savePlan
-      ? activeTab.savePlan
-      : null;
+      ? activeTab
+      : (tabs.find(
+          (tab) =>
+            !tab.disconnected &&
+            tab.editState === 'savePreparation' &&
+            tab.savePlan !== null,
+        ) ?? null);
+  const pendingApproval = pendingApprovalTab?.savePlan ?? null;
+  const otherConflictRecoveryTab =
+    tabs.find((tab) => tab.id !== activeTab?.id && Boolean(tab.conflictRecovery)) ?? null;
 
-  const reviewBaselineText = pendingApproval?.baselineText ?? activeTab?.baselineText ?? '';
+  const reviewBaselineText =
+    pendingApproval?.baselineText ?? pendingApprovalTab?.baselineText ?? '';
   const reviewSnapshotText = pendingApproval?.snapshotText ?? '';
-  const reviewNewline = pendingApproval?.newline ?? activeTab?.newline ?? 'lf';
-  const reviewBom = pendingApproval?.bom ?? activeTab?.bom ?? false;
+  const reviewNewline = pendingApproval?.newline ?? pendingApprovalTab?.newline ?? 'lf';
+  const reviewBom = pendingApproval?.bom ?? pendingApprovalTab?.bom ?? false;
 
   const reviewEncoding = useMemo(
     () =>
@@ -1124,7 +1190,7 @@ export function ReadOnlyEditorPanel({
                   activeTab.editState === 'outcomeUnknown' ||
                   activeTab.lastSaveOutcome === 'outcomeUnknown'
                 ) {
-                  setConfirmDialog({ type: 'reload', tab: activeTab });
+                  openConfirmDialog({ type: 'reload', tab: activeTab });
                 } else {
                   void onReloadDocument(activeTab.id);
                 }
@@ -1140,7 +1206,7 @@ export function ReadOnlyEditorPanel({
               title="Revert local unsaved edits back to last saved baseline"
               onClick={() => {
                 if (activeTab) {
-                  setConfirmDialog({ type: 'discardChanges', tab: activeTab });
+                  openConfirmDialog({ type: 'discardChanges', tab: activeTab });
                 }
               }}
             >
@@ -1171,6 +1237,17 @@ export function ReadOnlyEditorPanel({
               A+
             </Button>
           </div>
+          {onToggleMaximize && (
+            <Button
+              variant="ghost"
+              aria-pressed={maximized}
+              title={maximized ? 'Restore workspace split' : 'Maximize editor panel'}
+              onClick={onToggleMaximize}
+            >
+              <Icon name={maximized ? 'minimize' : 'maximize'} size={14} />
+              {maximized ? 'Restore split' : 'Maximize'}
+            </Button>
+          )}
           {onToggleFocus && (
             <Button
               variant="ghost"
@@ -1187,7 +1264,7 @@ export function ReadOnlyEditorPanel({
               Transfers ({activeTransferCount})
             </Button>
           )}
-          <Button onClick={onBrowseFiles}>Browse files</Button>
+          <Button onClick={onBrowseFiles}>{browseFilesLabel}</Button>
           {tabs.length > 1 && (
             <Button variant="ghost" onClick={requestCloseAllTabs}>
               Close all
@@ -1237,6 +1314,24 @@ export function ReadOnlyEditorPanel({
           <span data-testid="conflict-apply-notice">{conflictNotice.message}</span>
           <div className="notice-action">
             <Button onClick={() => setConflictNotice(null)}>Dismiss</Button>
+          </div>
+        </Notice>
+      )}
+
+      {otherConflictRecoveryTab && (
+        <Notice tone="warning" data-testid="background-conflict-recovery-notice">
+          Conflict recovery is active on{' '}
+          <strong>{basenameDisplay(otherConflictRecoveryTab.displayName)}</strong> (
+          <code className="mono">{otherConflictRecoveryTab.path}</code>).
+          <div className="notice-action">
+            <Button
+              onClick={() => {
+                onSelectTab(otherConflictRecoveryTab.id);
+                setViewMode('recovery');
+              }}
+            >
+              Switch to conflict recovery
+            </Button>
           </div>
         </Notice>
       )}
@@ -1447,6 +1542,20 @@ export function ReadOnlyEditorPanel({
         </div>
       )}
 
+      {!activeTab && pendingOpens.length === 0 && !error && (
+        <div className="readonly-editor-empty" data-testid="readonly-editor-empty">
+          <span className="large-icon">
+            <Icon name="files" size={26} />
+          </span>
+          <h2>No open documents</h2>
+          <p>
+            Select a file in the Files panel and choose <strong>Edit in Monaco</strong> or{' '}
+            <strong>View</strong> to open it here.
+          </p>
+          <Button onClick={onBrowseFiles}>{browseFilesLabel}</Button>
+        </div>
+      )}
+
       {activeTab && (
         <>
           <div className="readonly-meta" data-testid="readonly-document-meta">
@@ -1531,7 +1640,7 @@ export function ReadOnlyEditorPanel({
                     )}
                     {onReloadDocument && (
                       <Button
-                        onClick={() => setConfirmDialog({ type: 'reload', tab: activeTab })}
+                        onClick={() => openConfirmDialog({ type: 'reload', tab: activeTab })}
                       >
                         Reload remote file…
                       </Button>
@@ -1768,6 +1877,7 @@ export function ReadOnlyEditorPanel({
                               languageId={activeTab.languageId}
                               fontSize={fontSize}
                               wordWrap={wordWrap}
+                              visible={visible}
                               ariaLabel={`Read-only historical diff for ${basenameDisplay(activeTab.displayName)}`}
                               diffRef={historyDiffRef}
                               editable={false}
@@ -1817,6 +1927,7 @@ export function ReadOnlyEditorPanel({
                   languageId={activeTab.languageId}
                   fontSize={fontSize}
                   wordWrap={wordWrap}
+                  visible={visible}
                   ariaLabel={`${activeTab.editable ? 'Editable diff view for' : 'Read-only diff view of'} ${basenameDisplay(activeTab.displayName)}`}
                   diffRef={diffViewerRef}
                   editable={canEditBufferNow}
@@ -1853,6 +1964,7 @@ export function ReadOnlyEditorPanel({
                   languageId={activeTab.languageId}
                   fontSize={fontSize}
                   wordWrap={wordWrap}
+                  visible={visible}
                   ariaLabel={`${activeTab.editable ? 'Editable Monaco buffer for' : 'Read-only view of'} ${basenameDisplay(activeTab.displayName)}`}
                   viewerRef={viewerRef}
                   editable={canEditBufferNow}
@@ -1880,26 +1992,36 @@ export function ReadOnlyEditorPanel({
         </>
       )}
 
-      {pendingApproval && activeTab && onApproveSave && onCancelSaveApproval && (
+      {pendingApproval && pendingApprovalTab && onApproveSave && onCancelSaveApproval && (
         <Modal
           title="Approve remote text save"
           wide
           onClose={() => {
             setSaveAndCloseIntent(null);
-            void onCancelSaveApproval(activeTab.id);
+            void onCancelSaveApproval(pendingApprovalTab.id);
           }}
         >
           <div className="save-review-diff-shell" data-testid="save-review-modal-body">
+            {activeTab && pendingApprovalTab.id !== activeTab.id && (
+              <div data-testid="background-tab-approval-indicator">
+                <Notice tone="neutral">
+                  Save approval belongs to{' '}
+                  <strong>{basenameDisplay(pendingApprovalTab.displayName)}</strong> (
+                  <code className="mono">{pendingApprovalTab.path}</code>). Your selected tab (
+                  <strong>{basenameDisplay(activeTab.displayName)}</strong>) remains unchanged.
+                </Notice>
+              </div>
+            )}
             <p className="dialog-description">
               Host: <strong>{hostDisplayName}</strong> · Target path:{' '}
-              <code className="mono">{activeTab.path}</code>
+              <code className="mono">{pendingApprovalTab.path}</code>
             </p>
             <dl className="properties">
               <dt>Operation</dt>
               <dd>Safe-save remote text replace ({pendingApproval.plan.risk} risk)</dd>
               <dt>Revision validation</dt>
               <dd>
-                Valid against opened baseline ({activeTab.originalBytes} B remote →{' '}
+                Valid against opened baseline ({pendingApprovalTab.originalBytes} B remote →{' '}
                 {pendingApproval.plan.items[0]?.sizeBytes ?? '0'} B new)
               </dd>
               <dt>Encoding &amp; newlines</dt>
@@ -1942,10 +2064,10 @@ export function ReadOnlyEditorPanel({
                   documentId={`save-review-${pendingApproval.plan.id}`}
                   originalText={reviewBaselineText}
                   modifiedText={reviewSnapshotText}
-                  languageId={activeTab.languageId}
+                  languageId={pendingApprovalTab.languageId}
                   fontSize={fontSize}
                   wordWrap={wordWrap}
-                  ariaLabel={`Frozen snapshot diff for ${basenameDisplay(activeTab.displayName)}`}
+                  ariaLabel={`Frozen snapshot diff for ${basenameDisplay(pendingApprovalTab.displayName)}`}
                   diffRef={reviewDiffRef}
                   editable={false}
                   newline={reviewNewline}
@@ -1963,7 +2085,7 @@ export function ReadOnlyEditorPanel({
             <Notice tone="neutral">
               SFTP v3 safe-save replaces file content atomically where supported; remote permissions, ownership (UID/GID), ACLs/xattrs, and timestamps depend on remote server behavior. Concurrent edits made after approval remain local and will not alter this approved snapshot.
             </Notice>
-            {saveAndCloseIntent?.tabId === activeTab.id && (
+            {saveAndCloseIntent?.tabId === pendingApprovalTab.id && (
               <p className="dialog-description">
                 Save and close requested: this tab will close only after confirmed settlement.
               </p>
@@ -1972,7 +2094,7 @@ export function ReadOnlyEditorPanel({
               <Button
                 onClick={() => {
                   setSaveAndCloseIntent(null);
-                  void onCancelSaveApproval(activeTab.id);
+                  void onCancelSaveApproval(pendingApprovalTab.id);
                 }}
               >
                 Cancel
@@ -1983,19 +2105,19 @@ export function ReadOnlyEditorPanel({
                   setSaveAndCloseIntent((current) =>
                     current &&
                     current.phase === 'preparing' &&
-                    current.tabId === activeTab.id &&
+                    current.tabId === pendingApprovalTab.id &&
                     current.baselineBufferGeneration === pendingApproval.bufferGeneration
                       ? {
                           phase: 'executing',
-                          tabId: activeTab.id,
+                          tabId: pendingApprovalTab.id,
                           approvedBufferGeneration: pendingApproval.bufferGeneration,
                           approvedSnapshotText: pendingApproval.snapshotText,
-                          authorityDocumentId: activeTab.editDocumentId,
+                          authorityDocumentId: pendingApprovalTab.editDocumentId,
                           initialLastSaveOpId: current.initialLastSaveOpId,
                         }
                       : null,
                   );
-                  void onApproveSave(activeTab.id);
+                  void onApproveSave(pendingApprovalTab.id);
                 }}
               >
                 Approve and Save
@@ -2008,9 +2130,9 @@ export function ReadOnlyEditorPanel({
       {confirmDialog && (
         <Modal
           title={
-            confirmDialog.type === 'closeTab'
-              ? confirmDialog.tab.editState === 'outcomeUnknown' ||
-                confirmDialog.tab.lastSaveOutcome === 'outcomeUnknown'
+            confirmDialog.type === 'closeTab' && liveConfirmTab
+              ? liveConfirmTab.editState === 'outcomeUnknown' ||
+                liveConfirmTab.lastSaveOutcome === 'outcomeUnknown'
                 ? 'Close document with uncertain save outcome?'
                 : 'Discard unsaved changes?'
               : confirmDialog.type === 'closeAll'
@@ -2019,39 +2141,39 @@ export function ReadOnlyEditorPanel({
                   ? 'Reload remote file?'
                   : 'Discard local edits?'
           }
-          onClose={() => setConfirmDialog(null)}
+          onClose={closeConfirmDialog}
         >
-          {confirmDialog.type === 'closeTab' && (
+          {confirmDialog.type === 'closeTab' && liveConfirmTab && (
             <>
-              {confirmDialog.tab.editState === 'outcomeUnknown' ||
-              confirmDialog.tab.lastSaveOutcome === 'outcomeUnknown' ? (
+              {liveConfirmTab.editState === 'outcomeUnknown' ||
+              liveConfirmTab.lastSaveOutcome === 'outcomeUnknown' ? (
                 <p className="dialog-description">
                   The outcome of the previous remote save for{' '}
-                  <code className="mono">{confirmDialog.tab.path}</code> could not be confirmed.
+                  <code className="mono">{liveConfirmTab.path}</code> could not be confirmed.
                   Closing this tab discards the local buffer without proving whether the remote file
                   was modified; destination fencing remains active while this session lives.
                 </p>
               ) : (
                 <p className="dialog-description">
-                  <code className="mono">{confirmDialog.tab.path}</code> has unsaved local edits
+                  <code className="mono">{liveConfirmTab.path}</code> has unsaved local edits
                   that will be lost if you close this tab without saving.
                 </p>
               )}
               <div className="modal-actions">
-                <Button onClick={() => setConfirmDialog(null)}>Keep editing</Button>
+                <Button onClick={closeConfirmDialog}>Keep editing</Button>
                 {onPrepareSave &&
-                  confirmDialog.tab.editable &&
-                  confirmDialog.tab.dirty &&
-                  !confirmDialog.tab.disconnected &&
+                  liveConfirmTab.editable &&
+                  liveConfirmTab.dirty &&
+                  !liveConfirmTab.disconnected &&
                   hostConnected &&
-                  !confirmDialog.tab.staleRevision &&
-                  confirmDialog.tab.editState !== 'outcomeUnknown' &&
-                  confirmDialog.tab.lastSaveOutcome !== 'outcomeUnknown' && (
+                  !liveConfirmTab.staleRevision &&
+                  liveConfirmTab.editState !== 'outcomeUnknown' &&
+                  liveConfirmTab.lastSaveOutcome !== 'outcomeUnknown' && (
                     <Button
                       variant="primary"
                       onClick={() => {
-                        const targetTab = confirmDialog.tab;
-                        setConfirmDialog(null);
+                        const targetTab = liveConfirmTab;
+                        closeConfirmDialog();
                         setSaveAndCloseIntent({
                           phase: 'preparing',
                           tabId: targetTab.id,
@@ -2068,8 +2190,8 @@ export function ReadOnlyEditorPanel({
                 <Button
                   variant="danger"
                   onClick={() => {
-                    const id = confirmDialog.tab.id;
-                    setConfirmDialog(null);
+                    const id = liveConfirmTab.id;
+                    closeConfirmDialog();
                     if (onConfirmForceCloseTab) onConfirmForceCloseTab(id);
                     else onCloseTab(id);
                   }}
@@ -2088,11 +2210,11 @@ export function ReadOnlyEditorPanel({
                 saving or settling remote state.
               </p>
               <div className="modal-actions">
-                <Button onClick={() => setConfirmDialog(null)}>Keep editing</Button>
+                <Button onClick={closeConfirmDialog}>Keep editing</Button>
                 <Button
                   variant="danger"
                   onClick={() => {
-                    setConfirmDialog(null);
+                    closeConfirmDialog();
                     if (onConfirmForceCloseHostTabs) onConfirmForceCloseHostTabs();
                     else onCloseAllHostTabs();
                   }}
@@ -2103,24 +2225,30 @@ export function ReadOnlyEditorPanel({
             </>
           )}
 
-          {confirmDialog.type === 'reload' && (
+          {confirmDialog.type === 'reload' && liveConfirmTab && (
             <>
               <p className="dialog-description">
-                Reloading <code className="mono">{confirmDialog.tab.path}</code> fetches fresh
+                Reloading <code className="mono">{liveConfirmTab.path}</code> fetches fresh
                 remote content and discards local edits
-                {confirmDialog.tab.editState === 'outcomeUnknown' ||
-                confirmDialog.tab.lastSaveOutcome === 'outcomeUnknown'
+                {liveConfirmTab.editState === 'outcomeUnknown' ||
+                liveConfirmTab.lastSaveOutcome === 'outcomeUnknown'
                   ? ' without proving earlier remote save settlement'
                   : ''}
                 .
               </p>
+              {(!hostConnected || liveConfirmTab.disconnected) && (
+                <Notice tone="warning">
+                  Host disconnected. Reconnect before reloading from remote; your local draft is preserved.
+                </Notice>
+              )}
               <div className="modal-actions">
-                <Button onClick={() => setConfirmDialog(null)}>Keep editing</Button>
+                <Button onClick={closeConfirmDialog}>Keep editing</Button>
                 <Button
                   variant="danger"
+                  disabled={!hostConnected || liveConfirmTab.disconnected}
                   onClick={() => {
-                    const id = confirmDialog.tab.id;
-                    setConfirmDialog(null);
+                    const id = liveConfirmTab.id;
+                    closeConfirmDialog();
                     if (onReloadDocument) {
                       void onReloadDocument(id, { allowDirtyDiscard: true });
                     }
@@ -2132,19 +2260,19 @@ export function ReadOnlyEditorPanel({
             </>
           )}
 
-          {confirmDialog.type === 'discardChanges' && (
+          {confirmDialog.type === 'discardChanges' && liveConfirmTab && (
             <>
               <p className="dialog-description">
-                Revert local edits in <code className="mono">{confirmDialog.tab.path}</code> back
+                Revert local edits in <code className="mono">{liveConfirmTab.path}</code> back
                 to the last confirmed baseline?
               </p>
               <div className="modal-actions">
-                <Button onClick={() => setConfirmDialog(null)}>Keep editing</Button>
+                <Button onClick={closeConfirmDialog}>Keep editing</Button>
                 <Button
                   variant="danger"
                   onClick={() => {
-                    const id = confirmDialog.tab.id;
-                    setConfirmDialog(null);
+                    const id = liveConfirmTab.id;
+                    closeConfirmDialog();
                     if (onDiscardChanges) {
                       void onDiscardChanges(id);
                     }

@@ -30,6 +30,7 @@ export interface MonacoViewerSurfaceProps {
   fontSize: number;
   wordWrap: 'off' | 'on';
   ariaLabel: string;
+  visible?: boolean;
   viewerRef?: Ref<MonacoViewerHandle>;
   editable?: boolean;
   modelRevision?: number;
@@ -53,6 +54,7 @@ export default function MonacoViewerSurface({
   fontSize,
   wordWrap,
   ariaLabel,
+  visible = true,
   viewerRef,
   editable = false,
   modelRevision = 0,
@@ -192,6 +194,23 @@ export default function MonacoViewerSurface({
     }
     guard.syncInitialCursor();
   }, [documentId, modelRevision, text, languageId, editable, newline, bom]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const frame = window.requestAnimationFrame(() => {
+      const container = containerRef.current;
+      const editor = editorRef.current;
+      if (!container || !editor) return;
+      const w = Math.floor(container.clientWidth);
+      const h = Math.floor(container.clientHeight);
+      if (w > 0 && h > 0) {
+        editor.layout({ width: w, height: h });
+      } else {
+        editor.layout();
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [visible]);
 
   useEffect(() => {
     editorRef.current?.updateOptions({

@@ -40,6 +40,7 @@ export interface MonacoDiffSurfaceProps {
   fontSize: number;
   wordWrap: 'off' | 'on';
   ariaLabel: string;
+  visible?: boolean;
   diffRef?: Ref<MonacoDiffHandle>;
   editable?: boolean;
   modelRevision?: number;
@@ -75,6 +76,7 @@ export default function MonacoDiffSurface({
   fontSize,
   wordWrap,
   ariaLabel,
+  visible = true,
   diffRef,
   editable = false,
   modelRevision = 0,
@@ -521,6 +523,28 @@ export default function MonacoDiffSurface({
     // DiffEditor instance is created once per mount; option/model updates flow through dedicated effects.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clearWatchdog, publishSnapshot, scheduleDiffComputationTracking]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const frame = window.requestAnimationFrame(() => {
+      const container = containerRef.current;
+      const diffEditor = diffEditorRef.current;
+      if (!container || !diffEditor || !mountedRef.current) return;
+      const w = Math.floor(container.clientWidth);
+      const h = Math.floor(container.clientHeight);
+      if (w > 0 && h > 0) {
+        diffEditor.layout({ width: w, height: h });
+      } else {
+        diffEditor.layout();
+      }
+      const requested = latestPropsRef.current.layoutMode;
+      const bp = latestPropsRef.current.effectiveBreakpoint;
+      const effective: DiffLayoutMode =
+        requested === 'inline' || (w > 0 && w < bp) ? 'inline' : 'side-by-side';
+      latestPropsRef.current.onEffectiveLayoutChange?.(effective);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [visible]);
 
   useEffect(() => {
     const diffEditor = diffEditorRef.current;

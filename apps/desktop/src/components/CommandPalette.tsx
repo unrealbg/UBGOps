@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { Host } from '@ubgops/protocol';
 import { Icon, type IconName } from './Icon';
 import type { WorkspaceSection } from './HostSidebar';
+import type { WorkspacePaneId, WorkspaceVisibility } from '../features/workspace/WorkspaceSplitLayout';
 
 export type PaletteAction = {
   id: string;
@@ -23,18 +24,29 @@ export function CommandPalette({
   sidebarCollapsed,
   terminalFocus,
   editorFocus = false,
-  canEditorFocus = false,
+  canEditorFocus: _canEditorFocus = false,
   unifiedConnected = false,
   systemInfoOpen = false,
   terminalMonitoringOpen = false,
+  workspaceVisible,
+  workspaceEffectiveVisible,
+  maximizedPane = null,
+  canNewTerminal = false,
+  canToggleMonitoring = true,
   onSelectHost,
   onSelectSection,
+  onShowAllHosts,
   onAddHost,
   onToggleSidebar,
   onToggleTerminalFocus,
-  onToggleEditorFocus,
+  onToggleEditorFocus: _onToggleEditorFocus,
   onToggleSystemInfo,
   onToggleTerminalMonitoring,
+  onToggleWorkspacePanel,
+  onShowThreePane,
+  onToggleMaximizePane,
+  onRestoreSplit,
+  onNewTerminal,
 }: {
   open: boolean;
   onClose: () => void;
@@ -48,14 +60,25 @@ export function CommandPalette({
   unifiedConnected?: boolean;
   systemInfoOpen?: boolean;
   terminalMonitoringOpen?: boolean;
+  workspaceVisible?: WorkspaceVisibility;
+  workspaceEffectiveVisible?: WorkspaceVisibility;
+  maximizedPane?: WorkspacePaneId | null;
+  canNewTerminal?: boolean;
+  canToggleMonitoring?: boolean;
   onSelectHost: (id: string | null) => void;
   onSelectSection: (section: WorkspaceSection) => void;
+  onShowAllHosts?: () => void;
   onAddHost: () => void;
   onToggleSidebar: () => void;
   onToggleTerminalFocus: () => void;
   onToggleEditorFocus?: () => void;
   onToggleSystemInfo?: () => void;
   onToggleTerminalMonitoring?: () => void;
+  onToggleWorkspacePanel?: (pane: WorkspacePaneId) => void;
+  onShowThreePane?: () => void;
+  onToggleMaximizePane?: (pane: WorkspacePaneId) => void;
+  onRestoreSplit?: () => void;
+  onNewTerminal?: () => void;
 }) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -128,6 +151,10 @@ export function CommandPalette({
       icon: 'overview',
       keywords: 'all hosts workspace inventory list',
       run: () => {
+        if (onShowAllHosts) {
+          onShowAllHosts();
+          return;
+        }
         onSelectHost(null);
         onSelectSection('overview');
       },
@@ -153,38 +180,167 @@ export function CommandPalette({
       run: onToggleSidebar,
     });
 
-    if (selectedHost && (activeSection === 'terminal' || unifiedConnected)) {
+    const inIntegratedWorkspace = Boolean(
+      selectedHost && (activeSection === 'terminal' || activeSection === 'files' || unifiedConnected),
+    );
+
+    if (inIntegratedWorkspace) {
+      if (onShowThreePane) {
+        items.push({
+          id: 'action:workspace-3pane',
+          category: 'Workspace Layout',
+          label: 'Show 3-pane workspace',
+          detail: 'Display Files, Editor, and Terminal simultaneously',
+          icon: 'overview',
+          keywords: '3-pane split layout files editor terminal workspace',
+          run: onShowThreePane,
+        });
+      }
+      if (onToggleWorkspacePanel && workspaceVisible) {
+        const visibleCount =
+          Number(workspaceVisible.files) +
+          Number(workspaceVisible.editor) +
+          Number(workspaceVisible.terminal);
+        const describePaneToggle = (pane: WorkspacePaneId, paneLabel: string) => {
+          const isMaximized = maximizedPane === pane;
+          const isLastVisible =
+            maximizedPane === null && visibleCount <= 1 && workspaceVisible[pane];
+          const isShown = isMaximized || (maximizedPane === null && workspaceVisible[pane]);
+          const isCollapsedNow =
+            maximizedPane === null &&
+            workspaceVisible[pane] &&
+            workspaceEffectiveVisible !== undefined &&
+            !workspaceEffectiveVisible[pane];
+          return {
+            label: isCollapsedNow
+              ? `Hide ${paneLabel} panel (collapsed)`
+              : isShown
+                ? `Hide ${paneLabel} panel`
+                : `Show ${paneLabel} panel`,
+            detail: isMaximized
+              ? `Currently maximized (${paneLabel})`
+              : isLastVisible
+                ? 'Cannot hide the only visible panel'
+                : isCollapsedNow
+                  ? `Requested, currently collapsed by narrow viewport — select to disable ${paneLabel}`
+                  : `Toggle ${paneLabel} panel in workspace`,
+            disabled: isMaximized || isLastVisible,
+          };
+        };
+        const filesToggle = describePaneToggle('files', 'Files');
+        const editorToggle = describePaneToggle('editor', 'Editor');
+        const terminalToggle = describePaneToggle('terminal', 'Terminal');
+        items.push(
+          {
+            id: 'action:toggle-files-panel',
+            category: 'Workspace Layout',
+            label: filesToggle.label,
+            detail: filesToggle.detail,
+            icon: 'files',
+            keywords: 'files panel toggle split',
+            disabled: filesToggle.disabled,
+            run: () => onToggleWorkspacePanel('files'),
+          },
+          {
+            id: 'action:toggle-editor-panel',
+            category: 'Workspace Layout',
+            label: editorToggle.label,
+            detail: editorToggle.detail,
+            icon: 'files',
+            keywords: 'editor monaco panel toggle split',
+            disabled: editorToggle.disabled,
+            run: () => onToggleWorkspacePanel('editor'),
+          },
+          {
+            id: 'action:toggle-terminal-panel',
+            category: 'Workspace Layout',
+            label: terminalToggle.label,
+            detail: terminalToggle.detail,
+            icon: 'terminal',
+            keywords: 'terminal pty panel toggle split',
+            disabled: terminalToggle.disabled,
+            run: () => onToggleWorkspacePanel('terminal'),
+          },
+        );
+      }
+      if (maximizedPane && onRestoreSplit) {
+        items.push({
+          id: 'action:restore-split',
+          category: 'Workspace Layout',
+          label: 'Restore split layout',
+          detail: `Exit maximized ${maximizedPane} panel`,
+          icon: 'minimize',
+          keywords: 'restore split unmaximize layout',
+          run: onRestoreSplit,
+        });
+      } else if (onToggleMaximizePane) {
+        items.push(
+          {
+            id: 'action:maximize-files',
+            category: 'Workspace Layout',
+            label: 'Maximize Files panel',
+            detail: 'Expand Files panel across the workspace',
+            icon: 'maximize',
+            keywords: 'maximize files panel',
+            run: () => onToggleMaximizePane('files'),
+          },
+          {
+            id: 'action:maximize-editor',
+            category: 'Workspace Layout',
+            label: 'Maximize Editor panel',
+            detail: 'Expand Monaco Editor panel across the workspace',
+            icon: 'maximize',
+            keywords: 'maximize editor monaco panel',
+            run: () => onToggleMaximizePane('editor'),
+          },
+          {
+            id: 'action:maximize-terminal',
+            category: 'Workspace Layout',
+            label: 'Maximize Terminal panel',
+            detail: 'Expand Terminal panel across the workspace',
+            icon: 'maximize',
+            keywords: 'maximize terminal panel',
+            run: () => onToggleMaximizePane('terminal'),
+          },
+        );
+      }
+      if (onNewTerminal) {
+        items.push({
+          id: 'action:new-terminal',
+          category: 'Workspace Layout',
+          label: 'New terminal',
+          detail: canNewTerminal ? 'Open a new SSH terminal session' : 'Connect this host first',
+          icon: 'plus',
+          keywords: 'new terminal shell pty open',
+          disabled: !canNewTerminal,
+          run: onNewTerminal,
+        });
+      }
       items.push({
-        id: 'action:terminal-focus',
-        category: 'Terminal',
-        label: terminalFocus ? 'Exit terminal focus mode' : 'Enter terminal focus mode',
-        detail: terminalFocus ? 'Restore sidebar and command chrome' : 'Expand terminal canvas',
-        icon: terminalFocus ? 'minimize' : 'maximize',
-        keywords: 'focus maximize terminal fullscreen',
+        id: 'action:workspace-focus',
+        category: 'Workspace Layout',
+        label: terminalFocus || editorFocus ? 'Exit focus mode' : 'Enter focus mode',
+        detail:
+          terminalFocus || editorFocus
+            ? 'Restore sidebar and command chrome'
+            : 'Hide sidebar and chrome to expand active workspace',
+        icon: terminalFocus || editorFocus ? 'minimize' : 'maximize',
+        keywords: 'focus maximize terminal editor fullscreen',
         run: onToggleTerminalFocus,
       });
     }
 
-    if (selectedHost && activeSection === 'files' && canEditorFocus && onToggleEditorFocus) {
-      items.push({
-        id: 'action:editor-focus',
-        category: 'Files & Viewer',
-        label: editorFocus ? 'Exit editor focus mode' : 'Enter editor focus mode',
-        detail: editorFocus ? 'Restore workspace navigation and header' : 'Expand read-only Monaco viewer',
-        icon: editorFocus ? 'minimize' : 'maximize',
-        keywords: 'focus maximize editor monaco fullscreen files',
-        run: onToggleEditorFocus,
-      });
-    }
-
-    if (selectedHost && activeSection === 'terminal' && onToggleTerminalMonitoring) {
+    if (selectedHost && (activeSection === 'terminal' || activeSection === 'files') && onToggleTerminalMonitoring) {
       items.push({
         id: 'action:terminal-monitoring',
-        category: 'Terminal',
+        category: 'Monitoring',
         label: terminalMonitoringOpen ? 'Hide live monitoring' : 'Show live monitoring',
-        detail: 'Toggle the 6-card telemetry strip above Terminal',
+        detail: canToggleMonitoring
+          ? 'Toggle the opt-in telemetry strip in workspace'
+          : 'Unavailable while host is disconnected or focused',
         icon: 'activity',
         keywords: 'monitoring telemetry charts cpu memory disk network',
+        disabled: !canToggleMonitoring,
         run: onToggleTerminalMonitoring,
       });
     }
@@ -216,23 +372,32 @@ export function CommandPalette({
     return items;
   }, [
     activeSection,
-    canEditorFocus,
+    canNewTerminal,
+    canToggleMonitoring,
     editorFocus,
     hosts,
+    maximizedPane,
     onAddHost,
+    onNewTerminal,
+    onRestoreSplit,
     onSelectHost,
     onSelectSection,
-    onToggleEditorFocus,
+    onShowAllHosts,
+    onShowThreePane,
+    onToggleMaximizePane,
     onToggleSidebar,
     onToggleSystemInfo,
     onToggleTerminalFocus,
     onToggleTerminalMonitoring,
+    onToggleWorkspacePanel,
     selectedHost,
     sidebarCollapsed,
     systemInfoOpen,
     terminalFocus,
     terminalMonitoringOpen,
     unifiedConnected,
+    workspaceEffectiveVisible,
+    workspaceVisible,
   ]);
 
   const filtered = useMemo(() => {

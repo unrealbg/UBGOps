@@ -138,7 +138,7 @@ describe('unified SSH workspace', () => {
     return client;
   }
   async function combine() {
-    await userEvent.click(screen.getByRole('button', { name: 'Combine Terminal + Files' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Files panel' }));
     await screen.findByDisplayValue('/synthetic');
   }
 
@@ -153,14 +153,16 @@ describe('unified SSH workspace', () => {
       const files = screen.getByRole('region', { name: `Files on ${host.displayName}` });
       const selected = screen.getByRole('checkbox', { name: 'Select synthetic-file' });
       await userEvent.click(selected);
-      await userEvent.click(screen.getByRole('button', { name: 'Open full Files view' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Maximize Files' }));
       expect(terminal).not.toBeVisible();
       expect(selected).toBeChecked();
       await userEvent.click(screen.getByRole('button', { name: 'Terminal' }));
       expect(screen.getByTestId(`${host.id}-pty`)).toBe(terminal);
       expect(text).toHaveValue('Synthetic local scrollback retained');
-      expect(screen.getByRole('region', { name: `Files on ${host.displayName}` })).toBe(files);
-      await userEvent.click(screen.getByRole('button', { name: 'Hide files panel' }));
+      expect(files).not.toBeVisible();
+      await combine();
+      expect(files).toBeVisible();
+      await userEvent.click(screen.getByRole('button', { name: 'Files panel' }));
       expect(files).not.toBeVisible();
       await combine();
       expect(selected).toBeChecked();
@@ -170,7 +172,13 @@ describe('unified SSH workspace', () => {
       expect(filesApi.list).toHaveBeenCalledOnce();
       expect(JSON.stringify(client.getQueryCache().getAll().map((query) => query.state))).not.toContain('synthetic-file');
       expect(JSON.stringify(useSelection.getState())).not.toContain('synthetic-file');
-      expect(storage).not.toHaveBeenCalled();
+      expect(storage).toHaveBeenCalled();
+      for (const [key, value] of storage.mock.calls) {
+        expect(key).toBe('ubgops.workspace.layout.v1');
+        expect(value).not.toContain('synthetic-file');
+        expect(value).not.toContain(host.id);
+        expect(value).not.toContain('/synthetic');
+      }
     } finally { storage.mockRestore(); }
   });
 
@@ -179,16 +187,16 @@ describe('unified SSH workspace', () => {
     await combine();
     const separator = screen.getByRole('separator', { name: 'Resize files panel' });
     expect(separator).toHaveAttribute('aria-orientation', 'vertical');
-    expect(Number(separator.getAttribute('aria-valuenow'))).toBeCloseTo(327, 0);
+    expect(Number(separator.getAttribute('aria-valuenow'))).toBeCloseTo(258, 0);
     fireEvent.keyDown(separator, { key: 'End' });
-    expect(separator).toHaveAttribute('aria-valuenow', '592');
+    expect(separator).toHaveAttribute('aria-valuenow', '612');
     fireEvent.keyDown(separator, { key: 'ArrowRight' });
-    expect(separator).toHaveAttribute('aria-valuenow', '592');
+    expect(separator).toHaveAttribute('aria-valuenow', '612');
     fireEvent.keyDown(separator, { key: 'Home' });
     fireEvent.keyDown(separator, { key: 'ArrowLeft' });
-    expect(separator).toHaveAttribute('aria-valuenow', '280');
+    expect(separator).toHaveAttribute('aria-valuenow', '240');
     fireEvent.keyDown(separator, { key: 'ArrowRight' });
-    expect(separator).toHaveAttribute('aria-valuenow', '296');
+    expect(separator).toHaveAttribute('aria-valuenow', '256');
     let captured = false;
     separator.setPointerCapture = vi.fn(() => { captured = true; });
     separator.hasPointerCapture = vi.fn(() => captured);
@@ -196,8 +204,8 @@ describe('unified SSH workspace', () => {
     fireEvent.pointerDown(separator, { pointerId: 4, button: 0, clientX: 300 });
     expect(separator.setPointerCapture).toHaveBeenCalledWith(4);
     fireEvent.pointerMove(separator, { pointerId: 4, clientX: 5_000 });
-    expect(separator).toHaveAttribute('aria-valuenow', '592');
-    await userEvent.click(screen.getByRole('button', { name: 'Hide files panel' }));
+    expect(separator).toHaveAttribute('aria-valuenow', '612');
+    await userEvent.click(screen.getByRole('button', { name: 'Files panel' }));
     expect(separator.releasePointerCapture).toHaveBeenCalledWith(4);
     const prior = separator.getAttribute('aria-valuenow');
     fireEvent.pointerMove(separator, { pointerId: 4, clientX: 0 });
@@ -252,17 +260,18 @@ describe('unified SSH workspace', () => {
     await combine();
     const terminal = screen.getByTestId(`${host.id}-pty`);
     const files = screen.getByRole('region', { name: `Files on ${host.displayName}` });
-    act(() => { width = 640; observers.forEach((observer) => observer.notify()); });
+    act(() => { width = 600; observers.forEach((observer) => observer.notify()); });
     expect(files).not.toBeVisible();
     expect(screen.queryByRole('separator')).not.toBeInTheDocument();
-    expect(screen.getByText(/Files panel collapsed/)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: 'Open full Files view' }));
+    expect(screen.getByText(/Files panel auto-collapsed/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Show Files' }));
     expect(files).toBeVisible();
     await userEvent.click(screen.getByRole('button', { name: 'Terminal' }));
     expect(screen.getByTestId(`${host.id}-pty`)).toBe(terminal);
+    await userEvent.click(screen.getByRole('button', { name: 'Files panel' }));
     act(() => { width = 900; observers.forEach((observer) => observer.notify()); });
     expect(files).toBeVisible();
-    expect(Number(screen.getByRole('separator').getAttribute('aria-valuenow'))).toBeLessThanOrEqual(492);
+    expect(Number(screen.getByRole('separator').getAttribute('aria-valuenow'))).toBeLessThanOrEqual(512);
     expect(filesApi.open).toHaveBeenCalledOnce();
   });
 
@@ -320,6 +329,7 @@ describe('unified SSH workspace', () => {
     expect(screen.getByRole('textbox', { name: 'Synthetic Shell' })).toHaveValue(
       'Synthetic local scrollback persisted',
     );
+    await combine();
     expect(screen.getByDisplayValue('/synthetic')).toBeVisible();
 
     // Show & Hide monitoring toggle in Terminal without disturbing PTY or SFTP.
@@ -373,7 +383,7 @@ describe('unified SSH workspace', () => {
     await userEvent.type(ptyInput, ' stable');
     await combine();
 
-    const toolbar = screen.getByRole('banner', { name: `${host.displayName} terminal toolbar` });
+    const toolbar = screen.getByRole('banner', { name: `${host.displayName} workspace toolbar` });
     await userEvent.click(within(toolbar).getByRole('button', { name: 'Show monitoring' }));
 
     const monitoring = screen.getByRole('region', { name: 'Live monitoring' });
@@ -825,7 +835,7 @@ describe('workspace flows', () => {
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
     const palette = screen.getByRole('dialog', { name: 'Command palette' });
     expect(palette).toBeInTheDocument();
-    await userEvent.click(within(palette).getByRole('option', { name: /Exit terminal focus mode/i }));
+    await userEvent.click(within(palette).getByRole('option', { name: /Exit focus mode/i }));
     expect(container.querySelector('.app-shell')).not.toHaveClass('app-shell--terminal-focus');
     expect(screen.getByRole('region', { name: 'Live monitoring' })).toBeInTheDocument();
     expect(vi.mocked(monitorApi.sample).mock.calls.length).toBeGreaterThan(callsBeforeFocus);
@@ -1019,32 +1029,31 @@ describe('workspace flows', () => {
 
     await userEvent.click(screen.getByRole('button', { name: 'Files' }));
     await screen.findByDisplayValue('/synthetic');
-
-    // Command Palette must NOT offer Editor Focus when no viewer is open.
-    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
-    const preOpenPalette = screen.getByRole('dialog', { name: 'Command palette' });
-    expect(
-      within(preOpenPalette).queryByRole('option', { name: /Enter editor focus mode/i }),
-    ).not.toBeInTheDocument();
-    await userEvent.click(within(preOpenPalette).getByRole('button', { name: 'Close command palette' }));
-    expect(shellRoot).not.toHaveClass('app-shell--editor-focus');
+    const filesRegion = screen.getByRole('region', { name: `Files on ${host.displayName}` });
 
     await userEvent.click(screen.getByRole('button', { name: 'View' }));
     await screen.findByTestId('mock-monaco-surface');
 
-    await userEvent.click(screen.getByRole('button', { name: 'Focus' }));
-    expect(shellRoot).toHaveClass('app-shell--editor-focus');
+    await userEvent.click(screen.getByRole('button', { name: 'Maximize' }));
+    expect(filesRegion).not.toBeVisible();
+    await userEvent.click(within(screen.getByTestId('readonly-editor-panel')).getByRole('button', { name: 'Restore split' }));
+    expect(filesRegion).toBeVisible();
+
+    await userEvent.click(within(screen.getByRole('banner', { name: `${host.displayName} workspace toolbar` })).getByRole('button', { name: 'Focus' }));
+    expect(shellRoot).toHaveClass('app-shell--workspace-focus');
 
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
     const palette = screen.getByRole('dialog', { name: 'Command palette' });
-    await userEvent.click(within(palette).getByRole('option', { name: /Exit editor focus mode/i }));
-    expect(shellRoot).not.toHaveClass('app-shell--editor-focus');
+    await userEvent.click(within(palette).getByRole('option', { name: /Exit focus mode/i }));
+    expect(shellRoot).not.toHaveClass('app-shell--workspace-focus');
 
-    // Closing the last document while focused restores the workspace and shell chrome.
-    await userEvent.click(screen.getByRole('button', { name: 'Focus' }));
-    expect(shellRoot).toHaveClass('app-shell--editor-focus');
+    // Closing the last document while focused restores the workspace and shell chrome cleanly.
+    await userEvent.click(within(screen.getByRole('banner', { name: `${host.displayName} workspace toolbar` })).getByRole('button', { name: 'Focus' }));
+    expect(shellRoot).toHaveClass('app-shell--workspace-focus');
     await userEvent.click(screen.getByRole('button', { name: 'Close Program.cs' }));
-    expect(shellRoot).not.toHaveClass('app-shell--editor-focus');
+    await screen.findByTestId('readonly-editor-empty');
+    await userEvent.click(within(screen.getByRole('banner', { name: `${host.displayName} workspace toolbar` })).getByRole('button', { name: 'Exit focus' }));
+    expect(shellRoot).not.toHaveClass('app-shell--workspace-focus');
 
     await userEvent.click(
       within(screen.getByRole('navigation', { name: 'Host navigation' })).getByRole('button', {
@@ -1147,8 +1156,8 @@ describe('workspace flows', () => {
     await screen.findByDisplayValue('/synthetic');
     await userEvent.click(screen.getByRole('button', { name: 'View' }));
     await screen.findByTestId('mock-monaco-surface');
-    await userEvent.click(screen.getByRole('button', { name: 'Focus' }));
-    expect(shellRoot).toHaveClass('app-shell--editor-focus');
+    await userEvent.click(within(screen.getByRole('banner', { name: `${host.displayName} workspace toolbar` })).getByRole('button', { name: 'Focus' }));
+    expect(shellRoot).toHaveClass('app-shell--workspace-focus');
 
     // Disconnect and reconnect while focused: visible Exit focus control remains accessible.
     sessionsByHost[host.id] = { ...disconnected, observationRevision: 4 };
@@ -1156,8 +1165,8 @@ describe('workspace flows', () => {
       await client.invalidateQueries({ queryKey: ['sessions', host.id] });
     });
     expect(await screen.findByText(/Disconnected read-only snapshot/)).toBeInTheDocument();
-    expect(shellRoot).toHaveClass('app-shell--editor-focus');
-    expect(screen.getByRole('button', { name: 'Exit focus' })).toBeInTheDocument();
+    expect(shellRoot).toHaveClass('app-shell--workspace-focus');
+    expect(within(screen.getByRole('banner', { name: `${host.displayName} workspace toolbar` })).getByRole('button', { name: 'Exit focus' })).toBeInTheDocument();
 
     sessionsByHost[host.id] = {
       ...connected,
@@ -1167,24 +1176,18 @@ describe('workspace flows', () => {
     await act(async () => {
       await client.invalidateQueries({ queryKey: ['sessions', host.id] });
     });
-    expect(screen.getByRole('button', { name: 'Exit focus' })).toBeInTheDocument();
+    expect(within(screen.getByRole('banner', { name: `${host.displayName} workspace toolbar` })).getByRole('button', { name: 'Exit focus' })).toBeInTheDocument();
 
-    // Clicking Browse files exits Editor Focus and restores chrome.
-    await userEvent.click(screen.getByRole('button', { name: 'Browse files' }));
-    expect(shellRoot).not.toHaveClass('app-shell--editor-focus');
+    // Clicking Show Files ensures Files stays visible without unmounting the editor tab.
+    await userEvent.click(screen.getByRole('button', { name: 'Show Files' }));
+    expect(screen.getByRole('region', { name: `Files on ${host.displayName}` })).toBeVisible();
 
-    // Switching hosts resets Editor Focus and hides Enter editor focus mode on host-2 without open viewer.
-    await userEvent.click(screen.getByRole('button', { name: 'Open viewer (1)' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Focus' }));
-    expect(shellRoot).toHaveClass('app-shell--editor-focus');
-    await userEvent.click(screen.getByRole('button', { name: 'Exit focus' }));
+    // Switching hosts keeps chromeFocus scoped or exits cleanly without leaking host-1 viewer to host-2.
+    await userEvent.click(within(screen.getByRole('banner', { name: `${host.displayName} workspace toolbar` })).getByRole('button', { name: 'Exit focus' }));
+    expect(shellRoot).not.toHaveClass('app-shell--workspace-focus');
     await userEvent.selectOptions(screen.getByLabelText('Select a host'), secondHost.id);
-    expect(shellRoot).not.toHaveClass('app-shell--editor-focus');
-    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
-    expect(
-      within(screen.getByRole('dialog', { name: 'Command palette' })).queryByRole('option', {
-        name: /Enter editor focus mode/i,
-      }),
-    ).not.toBeInTheDocument();
+    expect(shellRoot).not.toHaveClass('app-shell--workspace-focus');
+    expect(screen.getByText('Program.cs')).not.toBeVisible();
+    expect(screen.queryByRole('tab', { name: /Program\.cs/ })).not.toBeInTheDocument();
   });
 });
