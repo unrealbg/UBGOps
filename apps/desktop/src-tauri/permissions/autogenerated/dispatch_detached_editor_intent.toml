@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dispatch-detached-editor-intent"
+description = "Enables the dispatch_detached_editor_intent command without any pre-configured scope."
+commands.allow = ["dispatch_detached_editor_intent"]
+
+[[permission]]
+identifier = "deny-dispatch-detached-editor-intent"
+description = "Denies the dispatch_detached_editor_intent command without any pre-configured scope."
+commands.deny = ["dispatch_detached_editor_intent"]

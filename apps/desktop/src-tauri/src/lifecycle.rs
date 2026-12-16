@@ -896,6 +896,9 @@ pub async fn run_tauri_exit_attempt(app: AppHandle) -> Result<(), ExitCleanupFai
         &app.state::<ExitCoordinator>(),
         &TauriExitCleanup { app: cleanup_app },
         move || {
+            exit_app
+                .state::<crate::editor_window::EditorWindowCoordinator>()
+                .authorize_and_close_for_main_exit(&exit_app);
             complete_guard.mark_exit_complete();
             exit_app.exit(0);
         },

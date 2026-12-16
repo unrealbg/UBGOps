@@ -21,7 +21,16 @@ import { TerminalWorkspace, type TerminalWorkspaceHandle } from './features/term
 import { FilesWorkspace } from './features/files/FilesWorkspace';
 import type { ProtectedWorkSnapshot } from './features/editor/editorLifecycle';
 import { ReadOnlyEditorProvider, useReadOnlyEditor } from './features/editor/ReadOnlyEditorRegistry';
-import { ReadOnlyEditorPanel, type QuickOpenRemoteFile } from './features/editor/ReadOnlyEditorPanel';
+import {
+  ReadOnlyEditorPanel,
+  type QuickOpenRemoteFile,
+  type ReadOnlyEditorPanelHandle,
+  type ReadOnlyEditorPanelUiState,
+} from './features/editor/ReadOnlyEditorPanel';
+import {
+  useDetachedEditorBridge,
+  type HostDetachedContext,
+} from './features/editor/useDetachedEditorBridge';
 import {
   WorkspaceSplitLayout,
   type WorkspacePaneId,
@@ -137,6 +146,14 @@ function SshWorkspace({
   onEffectivePanelsChange,
   onModalGuardChange,
   onRegisterNewTerminal,
+  detachedHostId = null,
+  detachedPhase = 'docked',
+  detachedInitialUiState,
+  onRegisterDetachedContext,
+  onNotifyDetachedContextUpdated,
+  onRequestDetach,
+  onRequestReattach,
+  onFocusDetachedWindow,
 }: {
   host: Host;
   hostVisible: boolean;
@@ -162,6 +179,14 @@ function SshWorkspace({
     guard: HostLocalGuardState,
   ) => void;
   onRegisterNewTerminal?: (hostId: string, handler: (() => void) | null) => void;
+  detachedHostId?: string | null;
+  detachedPhase?: 'docked' | 'detaching' | 'detached' | 'reattaching';
+  detachedInitialUiState?: Partial<ReadOnlyEditorPanelUiState>;
+  onRegisterDetachedContext?: (hostId: string, ctx: HostDetachedContext | null) => void;
+  onNotifyDetachedContextUpdated?: (hostId: string) => void;
+  onRequestDetach?: (hostId: string) => void;
+  onRequestReattach?: () => void;
+  onFocusDetachedWindow?: () => void;
 }) {
   const editorRegistry = useReadOnlyEditor();
   const connection = useHostSession(host.id);
@@ -179,6 +204,11 @@ function SshWorkspace({
   const [transfersCount, setTransfersCount] = useState(0);
   const [terminalOpening, setTerminalOpening] = useState(false);
   const terminalActionsRef = useRef<TerminalWorkspaceHandle | null>(null);
+  const editorPanelRef = useRef<ReadOnlyEditorPanelHandle | null>(null);
+  const isDetachedForHost = detachedHostId === host.id;
+  const isDetachedActive =
+    isDetachedForHost && (detachedPhase === 'detached' || detachedPhase === 'reattaching');
+  const editingFrozenInDocked = isDetachedForHost && detachedPhase === 'detaching';
   const documentsRef = useRef(editorRegistry.documents);
   const editorConfirmOpenRef = useRef(false);
   const filesGuardActiveRef = useRef(false);
@@ -461,6 +491,10 @@ function SshWorkspace({
   }, [host.id, onRegisterNewTerminal, openNewTerminal]);
 
   const revealEditor = useCallback((): boolean => {
+    if (isDetachedActive) {
+      onFocusDetachedWindow?.();
+      return true;
+    }
     const nextPanels: WorkspaceVisibility = {
       ...layoutState.requestedPanels,
       editor: true,
@@ -484,8 +518,10 @@ function SshWorkspace({
   }, [
     guardTransition,
     host.id,
+    isDetachedActive,
     layoutState.maximizedPane,
     layoutState.requestedPanels,
+    onFocusDetachedWindow,
     onUpdateLayout,
   ]);
 
@@ -496,7 +532,7 @@ function SshWorkspace({
     }
   }, [editorRegistry, hiddenEditorSummary.attentionTabId, host.id, revealEditor]);
 
-  const revealFiles = () => {
+  const revealFiles = useCallback(() => {
     const nextPanels: WorkspaceVisibility = { ...layoutState.requestedPanels, files: true };
     const nextMaximized: WorkspacePaneId | null =
       layoutState.maximizedPane !== null && layoutState.maximizedPane !== 'files'
@@ -512,7 +548,55 @@ function SshWorkspace({
           : current.maximizedPane,
       filesVisited: true,
     }));
-  };
+  }, [guardTransition, host.id, layoutState.maximizedPane, layoutState.requestedPanels, onUpdateLayout]);
+
+  const revealDockedEditorOnReattach = useCallback(() => {
+    onUpdateLayout(host.id, (current) => ({
+      ...current,
+      requestedPanels: { ...current.requestedPanels, editor: true },
+      maximizedPane:
+        current.maximizedPane !== null && current.maximizedPane !== 'editor'
+          ? null
+          : current.maximizedPane,
+    }));
+  }, [host.id, onUpdateLayout]);
+
+  useEffect(() => {
+    onRegisterDetachedContext?.(host.id, {
+      host,
+      hostConnected: canMutateEditor,
+      canMutateEditor,
+      sftp,
+      currentDirectoryPath: directorySnapshot.currentPath,
+      availableFiles: directorySnapshot.files,
+      activeTransferCount: transfersCount,
+      hasUnbypassableGuard: editorModalGuard || legacyModalGuard,
+      panelRef: editorPanelRef,
+      onRevealFiles: revealFiles,
+      onRevealDockedEditor: revealDockedEditorOnReattach,
+    });
+    onNotifyDetachedContextUpdated?.(host.id);
+  }, [
+    canMutateEditor,
+    directorySnapshot.currentPath,
+    directorySnapshot.files,
+    editorModalGuard,
+    host,
+    legacyModalGuard,
+    onNotifyDetachedContextUpdated,
+    onRegisterDetachedContext,
+    revealDockedEditorOnReattach,
+    revealFiles,
+    sftp,
+    transfersCount,
+  ]);
+
+  useEffect(
+    () => () => {
+      onRegisterDetachedContext?.(host.id, null);
+    },
+    [host.id, onRegisterDetachedContext],
+  );
 
   const threePaneActive =
     layoutState.maximizedPane === null &&
@@ -716,10 +800,13 @@ function SshWorkspace({
           data-testid="hidden-editor-attention-banner"
         >
           <span>
-            Hidden Editor on <strong>{host.displayName}</strong>:{' '}
+            {isDetachedActive ? 'Detached Editor on ' : 'Hidden Editor on '}
+            <strong>{host.displayName}</strong>:{' '}
             {hiddenEditorSummary.summaryText}
           </span>
-          <Button onClick={revealEditorAttention}>Show Editor</Button>
+          <Button onClick={revealEditorAttention}>
+            {isDetachedActive ? 'Focus Editor Window' : 'Show Editor'}
+          </Button>
         </div>
       )}
 
@@ -730,7 +817,7 @@ function SshWorkspace({
         maximizedPane={layoutState.maximizedPane}
         leftFraction={layoutState.leftFraction}
         editorFraction={layoutState.editorFraction}
-        forceEditorVisible={editorModalGuard}
+        forceEditorVisible={editorModalGuard && !isDetachedActive}
         forceFilesVisible={legacyModalGuard}
         sidebarCollapsed={sidebarCollapsed}
         onCollapseSidebar={onCollapseSidebar}
@@ -764,97 +851,143 @@ function SshWorkspace({
           ) : null
         }
         editorSlot={
-          <ReadOnlyEditorPanel
-            hostDisplayName={host.displayName}
-            tabs={hostTabs}
-            totalOpenCount={editorRegistry.documents.length}
-            activeTab={activeHostTab}
-            pendingOpens={hostPending}
-            error={hostViewerError}
-            visible={hostVisible && effectivePanels.editor}
-            hostConnected={canMutateEditor}
-            canPromoteToEditable={canMutateEditor}
-            browseFilesLabel="Show Files"
-            onSelectTab={(documentId) => editorRegistry.selectDocument(host.id, documentId)}
-            onChangeLanguage={editorRegistry.setDocumentLanguage}
-            onCanCloseTab={(documentId) => editorRegistry.canCloseTab(documentId)}
-            onCloseTab={(documentId) => {
-              if (editorRegistry.closeDocument(documentId)) {
-                const remaining = hostTabs.filter((tab) => tab.id !== documentId);
-                if (remaining.length === 0 && hostPending.length === 0 && !hostViewerError) {
-                  // Keep Editor slot open cleanly with its empty state unless user hides it.
+          isDetachedActive ? (
+            <div className="editor-detached-placeholder" data-testid="editor-detached-placeholder">
+              <div className="editor-detached-placeholder-card">
+                <div className="eyebrow">SECONDARY EDITOR WINDOW</div>
+                <h3>
+                  {host.displayName} — Detached Monaco Window
+                </h3>
+                <p>
+                  {hostTabs.length} open document{hostTabs.length === 1 ? '' : 's'}
+                  {hiddenEditorSummary.dirtyCount > 0
+                    ? ` · ${hiddenEditorSummary.dirtyCount} modified`
+                    : ''}
+                  {activeHostTab ? ` · Active: ${activeHostTab.displayName}` : ''}
+                </p>
+                <div className="editor-detached-placeholder-actions">
+                  <Button
+                    variant="primary"
+                    data-testid="focus-detached-editor-btn"
+                    onClick={() => onFocusDetachedWindow?.()}
+                  >
+                    Focus Editor Window
+                  </Button>
+                  <Button
+                    data-testid="dock-detached-editor-btn"
+                    disabled={detachedPhase === 'reattaching'}
+                    onClick={() => onRequestReattach?.()}
+                  >
+                    {detachedPhase === 'reattaching' ? 'Docking…' : 'Dock into Main'}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <ReadOnlyEditorPanel
+              hostDisplayName={host.displayName}
+              tabs={hostTabs}
+              totalOpenCount={editorRegistry.documents.length}
+              activeTab={activeHostTab}
+              pendingOpens={hostPending}
+              error={hostViewerError}
+              visible={hostVisible && effectivePanels.editor}
+              hostConnected={canMutateEditor}
+              canPromoteToEditable={canMutateEditor}
+              browseFilesLabel="Show Files"
+              editingFrozen={editingFrozenInDocked}
+              canDetach={isTauri()}
+              detachDisabledReason={
+                editorModalGuard
+                  ? 'Complete or cancel active Save Approval or Conflict Recovery before detaching.'
+                  : editingFrozenInDocked
+                    ? 'Detaching editor window…'
+                    : null
+              }
+              onDetach={() => onRequestDetach?.(host.id)}
+              initialUiState={detachedInitialUiState}
+              panelActionsRef={editorPanelRef}
+              onSelectTab={(documentId) => editorRegistry.selectDocument(host.id, documentId)}
+              onChangeLanguage={editorRegistry.setDocumentLanguage}
+              onCanCloseTab={(documentId) => editorRegistry.canCloseTab(documentId)}
+              onCloseTab={(documentId) => {
+                if (editorRegistry.closeDocument(documentId)) {
+                  const remaining = hostTabs.filter((tab) => tab.id !== documentId);
+                  if (remaining.length === 0 && hostPending.length === 0 && !hostViewerError) {
+                    // Keep Editor slot open cleanly with its empty state unless user hides it.
+                  }
                 }
-              }
-            }}
-            onConfirmForceCloseTab={(documentId) => {
-              editorRegistry.closeDocument(documentId, { confirmDiscard: true });
-            }}
-            onCloseAllHostTabs={() => {
-              if (editorRegistry.closeHostDocuments(host.id)) {
+              }}
+              onConfirmForceCloseTab={(documentId) => {
+                editorRegistry.closeDocument(documentId, { confirmDiscard: true });
+              }}
+              onCloseAllHostTabs={() => {
+                if (editorRegistry.closeHostDocuments(host.id)) {
+                  editorRegistry.clearHostError(host.id);
+                }
+              }}
+              onConfirmForceCloseHostTabs={() => {
+                if (editorRegistry.closeHostDocuments(host.id, { confirmDiscard: true })) {
+                  editorRegistry.clearHostError(host.id);
+                }
+              }}
+              onPromoteToEditable={(documentId) => {
+                if (sftp && canMutateEditor) {
+                  void editorRegistry.promoteToEditable(documentId, sftp);
+                }
+              }}
+              onBufferChange={(documentId, nextLfText, undoRedo) => {
+                editorRegistry.updateEditableBuffer(documentId, nextLfText, undoRedo);
+              }}
+              onPrepareSave={(documentId) => {
+                if (!sftp || !canMutateEditor) return Promise.resolve(null);
+                return editorRegistry.prepareSave(documentId, sftp);
+              }}
+              onCancelSaveApproval={(documentId) => editorRegistry.cancelSavePreparation(documentId)}
+              onApproveSave={(documentId) => {
+                if (!sftp || !canMutateEditor) return Promise.resolve(null);
+                return editorRegistry.executeSave(documentId, sftp);
+              }}
+              onReloadDocument={(documentId, options) => {
+                if (!sftp || !canMutateEditor) return Promise.resolve(null);
+                return editorRegistry.reloadDocument(documentId, sftp, options);
+              }}
+              onDiscardChanges={(documentId) => editorRegistry.discardChanges(documentId)}
+              onStartConflictRecovery={(documentId, options) => {
+                if (!sftp || !canMutateEditor) return Promise.resolve(null);
+                return editorRegistry.startConflictRecovery(documentId, sftp, options);
+              }}
+              onApplyConflictRecovery={editorRegistry.applyConflictRecovery}
+              onCancelConflictRecovery={editorRegistry.cancelConflictRecovery}
+              onUpdateConflictRecoveryDraft={editorRegistry.updateConflictRecoveryDraft}
+              onCancelPending={(requestId) => {
+                void editorRegistry.cancelOpen(host.id, requestId);
+              }}
+              onDismissError={() => {
                 editorRegistry.clearHostError(host.id);
+              }}
+              onBrowseFiles={revealFiles}
+              onConfirmDialogChange={handleEditorConfirmChange}
+              maximized={layoutState.maximizedPane === 'editor'}
+              onToggleMaximize={() => toggleMaximizePane('editor')}
+              focused={chromeFocus}
+              onToggleFocus={onToggleChromeFocus}
+              availableFiles={directorySnapshot.files}
+              currentDirectoryPath={directorySnapshot.currentPath}
+              canOpenFiles={Boolean(sftp && canMutateEditor)}
+              onOpenFile={(path) => {
+                if (sftp && canMutateEditor) {
+                  void editorRegistry.openDocument(sftp, path);
+                }
+              }}
+              activeTransferCount={transfersCount}
+              historyVersions={activeHostTab ? editorRegistry.getDocumentHistory(activeHostTab.id) : []}
+              historyBudget={editorRegistry.getHistoryBudgetStats()}
+              onRestoreHistoryVersion={(documentId, versionId, options) =>
+                editorRegistry.restoreHistoryVersion(documentId, versionId, options)
               }
-            }}
-            onConfirmForceCloseHostTabs={() => {
-              if (editorRegistry.closeHostDocuments(host.id, { confirmDiscard: true })) {
-                editorRegistry.clearHostError(host.id);
-              }
-            }}
-            onPromoteToEditable={(documentId) => {
-              if (sftp && canMutateEditor) {
-                void editorRegistry.promoteToEditable(documentId, sftp);
-              }
-            }}
-            onBufferChange={(documentId, nextLfText, undoRedo) => {
-              editorRegistry.updateEditableBuffer(documentId, nextLfText, undoRedo);
-            }}
-            onPrepareSave={(documentId) => {
-              if (!sftp || !canMutateEditor) return Promise.resolve(null);
-              return editorRegistry.prepareSave(documentId, sftp);
-            }}
-            onCancelSaveApproval={(documentId) => editorRegistry.cancelSavePreparation(documentId)}
-            onApproveSave={(documentId) => {
-              if (!sftp || !canMutateEditor) return Promise.resolve(null);
-              return editorRegistry.executeSave(documentId, sftp);
-            }}
-            onReloadDocument={(documentId, options) => {
-              if (!sftp || !canMutateEditor) return Promise.resolve(null);
-              return editorRegistry.reloadDocument(documentId, sftp, options);
-            }}
-            onDiscardChanges={(documentId) => editorRegistry.discardChanges(documentId)}
-            onStartConflictRecovery={(documentId, options) => {
-              if (!sftp || !canMutateEditor) return Promise.resolve(null);
-              return editorRegistry.startConflictRecovery(documentId, sftp, options);
-            }}
-            onApplyConflictRecovery={editorRegistry.applyConflictRecovery}
-            onCancelConflictRecovery={editorRegistry.cancelConflictRecovery}
-            onUpdateConflictRecoveryDraft={editorRegistry.updateConflictRecoveryDraft}
-            onCancelPending={(requestId) => {
-              void editorRegistry.cancelOpen(host.id, requestId);
-            }}
-            onDismissError={() => {
-              editorRegistry.clearHostError(host.id);
-            }}
-            onBrowseFiles={revealFiles}
-            onConfirmDialogChange={handleEditorConfirmChange}
-            maximized={layoutState.maximizedPane === 'editor'}
-            onToggleMaximize={() => toggleMaximizePane('editor')}
-            focused={chromeFocus}
-            onToggleFocus={onToggleChromeFocus}
-            availableFiles={directorySnapshot.files}
-            currentDirectoryPath={directorySnapshot.currentPath}
-            canOpenFiles={Boolean(sftp && canMutateEditor)}
-            onOpenFile={(path) => {
-              if (sftp && canMutateEditor) {
-                void editorRegistry.openDocument(sftp, path);
-              }
-            }}
-            activeTransferCount={transfersCount}
-            historyVersions={activeHostTab ? editorRegistry.getDocumentHistory(activeHostTab.id) : []}
-            historyBudget={editorRegistry.getHistoryBudgetStats()}
-            onRestoreHistoryVersion={(documentId, versionId, options) =>
-              editorRegistry.restoreHistoryVersion(documentId, versionId, options)
-            }
-          />
+            />
+          )
         }
         terminalSlot={
           layoutState.terminalVisited || effectivePanels.terminal ? (
@@ -1014,6 +1147,11 @@ function AppShellContent({
   const documentsRef = useRef(documents);
   const terminalHandlersByHostRef = useRef<Record<string, () => void>>({});
   const [navigationBlockedNotice, setNavigationBlockedNotice] = useState<string | null>(null);
+  const detachedBridge = useDetachedEditorBridge({
+    onClearHostEditorNotice: () => setNavigationBlockedNotice(null),
+  });
+  const detachedBridgeRef = useRef(detachedBridge);
+  detachedBridgeRef.current = detachedBridge;
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [chromeFocus, setChromeFocus] = useState(false);
@@ -1286,6 +1424,16 @@ function AppShellContent({
       latestCloseRequestIdRef.current = incomingChallenge.requestId;
 
       setCloseAdmissionFrozen(true);
+      let detachedFlushError: string | null = null;
+      if (detachedBridgeRef.current.detachedHostId !== null) {
+        const flushRes = await detachedBridgeRef.current.flushDetachedForWindowClose();
+        if (disposed) return;
+        if (!flushRes.ok) {
+          detachedFlushError =
+            flushRes.reason ??
+            'Could not verify detached editor changes before closing. Confirm discarding or return to the editor.';
+        }
+      }
       let activeChallenge: WindowCloseChallenge = incomingChallenge;
       let syncedRevision =
         typeof incomingChallenge.protectedWorkRevision === 'number'
@@ -1324,7 +1472,7 @@ function AppShellContent({
       if (disposed) return;
 
       const latestSnapshot = getProtectedWorkSnapshot();
-      if (!latestSnapshot.hasAnyProtectedWork) {
+      if (!latestSnapshot.hasAnyProtectedWork && detachedFlushError === null) {
         let timerId: number | null = null;
         try {
           const raceOutcome = await Promise.race([
@@ -1401,7 +1549,7 @@ function AppShellContent({
         snapshot: latestSnapshot,
         protectedWorkRevision: syncedRevision,
         phase: 'confirm',
-        error: null,
+        error: detachedFlushError,
       });
     })
       .then((unlisten) => {
@@ -1696,6 +1844,7 @@ function AppShellContent({
     setDeleteError(null);
     try {
       await hostApi.delete(host.id);
+      await detachedBridge.closeIfBoundToDeletedHost(host.id);
       purgeHost(host.id);
       if (hostId === host.id) {
         setChromeFocus(false);
@@ -1813,6 +1962,14 @@ function AppShellContent({
               </div>
             </Notice>
           )}
+          {detachedBridge.notice && (
+            <Notice tone="neutral">
+              <span data-testid="detached-bridge-notice">{detachedBridge.notice}</span>
+              <div className="notice-action">
+                <Button onClick={detachedBridge.dismissNotice}>Dismiss</Button>
+              </div>
+            </Notice>
+          )}
           {hostsQuery.isPending ? (
             <div className="state-panel">
               <Spinner label="Loading your workspace…" />
@@ -1925,6 +2082,20 @@ function AppShellContent({
                 onEffectivePanelsChange={handleHostEffectivePanelsChange}
                 onModalGuardChange={handleModalGuardChange}
                 onRegisterNewTerminal={registerHostTerminalHandler}
+                detachedHostId={detachedBridge.detachedHostId}
+                detachedPhase={detachedBridge.phase}
+                detachedInitialUiState={detachedBridge.initialUiStateByHost[host.id]}
+                onRegisterDetachedContext={detachedBridge.registerHostContext}
+                onNotifyDetachedContextUpdated={detachedBridge.notifyHostContextUpdated}
+                onRequestDetach={(targetHostId) => {
+                  void detachedBridge.requestDetach(targetHostId);
+                }}
+                onRequestReattach={() => {
+                  void detachedBridge.requestReattach('dock', true);
+                }}
+                onFocusDetachedWindow={() => {
+                  void detachedBridge.focusDetachedWindow();
+                }}
               />
             );
           })}

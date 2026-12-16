@@ -20,7 +20,8 @@ export type VersionCaptureReason =
   | 'preReloadCheckpoint'
   | 'outcomeUnknown'
   | 'conflictRemoteAcquired'
-  | 'preConflictApplyCheckpoint';
+  | 'preConflictApplyCheckpoint'
+  | 'preWindowTransferCheckpoint';
 
 export interface SessionHistoryVersion {
   readonly versionId: string;
@@ -107,6 +108,8 @@ export function defaultVersionLabel(reason: VersionCaptureReason): string {
       return 'Conflict remote baseline';
     case 'preConflictApplyCheckpoint':
       return 'Pre-conflict local draft';
+    case 'preWindowTransferCheckpoint':
+      return 'Pre-window transfer local draft';
   }
 }
 

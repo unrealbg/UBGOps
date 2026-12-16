@@ -266,6 +266,12 @@ export default function MonacoDiffSurface({
         }
         return null;
       },
+      saveViewState: () => {
+        if (latestPropsRef.current.mode === 'live') {
+          return liveGuardRef.current?.saveViewStateSnapshot() ?? null;
+        }
+        return null;
+      },
       goToNextChange: () => {
         const diffEditor = diffEditorRef.current;
         const snap = snapshotRef.current;

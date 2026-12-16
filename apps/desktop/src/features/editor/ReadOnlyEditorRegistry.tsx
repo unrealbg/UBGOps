@@ -73,6 +73,7 @@ import {
 } from './textCodec';
 import { parentRemotePath } from '../files/remotePath';
 import {
+  type DetachedPresentationProtectionState,
   isPathSameOrDescendant,
   isSafeAbsoluteRemotePath,
 } from '../files/filesWorkspaceSync';
@@ -196,6 +197,7 @@ export interface SessionProtectionSnapshot {
   readonly globalOccupiedHostCapacityCount?: number;
   readonly globalHostCapacityLimit?: number;
   readonly globalHostCapacityInvariantViolated?: boolean;
+  readonly detachedPresentation?: DetachedPresentationProtectionState | null;
 }
 
 export type ConflictAcquisitionFailureKind =
@@ -651,6 +653,24 @@ interface RegistryApi {
   readonly setExternalEditDirty: (externalDocumentId: string, dirty: boolean) => void;
   readonly protectedWorkVersion: number;
   readonly setCloseAdmissionFrozen: (frozen: boolean) => void;
+  readonly captureLocalDraftCheckpoint: (documentId: string) => boolean;
+  readonly applyDetachedDraftSync: (input: {
+    readonly documentId: string;
+    readonly hostId: string;
+    readonly hostSessionId: string;
+    readonly sftpSessionId: string;
+    readonly nextLfText: string;
+    readonly canUndo: boolean;
+    readonly canRedo: boolean;
+    readonly forceFlush?: boolean;
+  }) => {
+    readonly ok: boolean;
+    readonly appliedBufferGeneration: number | null;
+    readonly reason: string | null;
+  };
+  readonly setDetachedPresentationState: (
+    state: DetachedPresentationProtectionState | null,
+  ) => void;
   readonly getLifecycleDiagnostics: () => EditorLifecycleDiagnostics;
   readonly cancelOpen: (hostId: string, requestId: string) => Promise<void>;
   readonly selectDocument: (hostId: string, documentId: string) => void;
@@ -1002,6 +1022,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const [activeExternalTransferCount, setActiveExternalTransferCount] = useState(0);
 
   const confirmedSaveSeqRef = useRef<number>(0);
+  const detachedPresentationRef = useRef<DetachedPresentationProtectionState | null>(null);
   const confirmedDirInvalidationsBySessionRef = useRef<
     Map<string, ConfirmedSessionInvalidationBucket>
   >(new Map());
@@ -3649,6 +3670,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         globalOccupiedHostCapacityCount: occupiedHostCount,
         globalHostCapacityLimit: MAX_TRACKED_RETAINED_MUTATION_HOSTS,
         globalHostCapacityInvariantViolated: globalHostCapacityInvariantViolatedRef.current,
+        detachedPresentation:
+          detachedPresentationRef.current &&
+          detachedPresentationRef.current.hostId === owner.hostId
+            ? detachedPresentationRef.current
+            : null,
       };
     },
     [countOccupiedCapacityHosts, countRetainedHostBuckets, getHostReservedMutationSlots],
@@ -6195,13 +6221,14 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     ],
   );
 
-  const updateEditableBuffer = useCallback(
+  const applyEditableBufferUpdate = useCallback(
     (
       documentId: string,
       nextLfText: string,
       undoRedo?: { canUndo: boolean; canRedo: boolean },
+      allowDuringCloseFlush = false,
     ) => {
-      if (closeAdmissionFrozenRef.current) return;
+      if (closeAdmissionFrozenRef.current && !allowDuringCloseFlush) return;
       const target = documentsRef.current.find((doc) => doc.id === documentId);
       if (
         !target ||
@@ -6326,6 +6353,173 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
     },
     [updateTab],
+  );
+
+  const updateEditableBuffer = useCallback(
+    (
+      documentId: string,
+      nextLfText: string,
+      undoRedo?: { canUndo: boolean; canRedo: boolean },
+    ) => {
+      applyEditableBufferUpdate(documentId, nextLfText, undoRedo, false);
+    },
+    [applyEditableBufferUpdate],
+  );
+
+  const captureLocalDraftCheckpoint = useCallback(
+    (documentId: string): boolean => {
+      const target = documentsRef.current.find((doc) => doc.id === documentId);
+      if (!target || !target.dirty || target.disconnected) {
+        return false;
+      }
+      const existing = historyStoreRef.current.getDocumentVersions(target.id, {
+        hostId: target.hostId,
+        hostSessionId: target.hostSessionId,
+        sftpSessionId: target.sftpSessionId,
+        path: target.path,
+      });
+      if (existing.length > 0 && existing[0]?.text === target.draftText) {
+        return false;
+      }
+      return (
+        recordTabHistoryVersion({
+          documentId: target.id,
+          hostId: target.hostId,
+          hostSessionId: target.hostSessionId,
+          sftpSessionId: target.sftpSessionId,
+          path: target.path,
+          provenance: 'localDraft',
+          captureReason: 'preWindowTransferCheckpoint',
+          text: target.draftText,
+          newline: target.newline,
+          bom: target.bom,
+          revisionDocumentId: target.editDocumentId,
+          bufferGeneration: target.bufferGeneration,
+          modelRevision: target.modelRevision,
+        }) !== null
+      );
+    },
+    [recordTabHistoryVersion],
+  );
+
+  const applyDetachedDraftSync = useCallback(
+    (input: {
+      readonly documentId: string;
+      readonly hostId: string;
+      readonly hostSessionId: string;
+      readonly sftpSessionId: string;
+      readonly nextLfText: string;
+      readonly canUndo: boolean;
+      readonly canRedo: boolean;
+      readonly forceFlush?: boolean;
+    }): {
+      readonly ok: boolean;
+      readonly appliedBufferGeneration: number | null;
+      readonly reason: string | null;
+    } => {
+      if (closeAdmissionFrozenRef.current && !input.forceFlush) {
+        return {
+          ok: false,
+          appliedBufferGeneration: null,
+          reason: 'Application close verification is active; draft sync rejected.',
+        };
+      }
+      const target = documentsRef.current.find((doc) => doc.id === input.documentId);
+      if (!target) {
+        return {
+          ok: false,
+          appliedBufferGeneration: null,
+          reason: 'Target document is no longer open.',
+        };
+      }
+      if (
+        target.hostId !== input.hostId ||
+        target.hostSessionId !== input.hostSessionId ||
+        target.sftpSessionId !== input.sftpSessionId
+      ) {
+        return {
+          ok: false,
+          appliedBufferGeneration: target.bufferGeneration,
+          reason: 'Detached document session identity does not match current authority.',
+        };
+      }
+      if (
+        !target.editable ||
+        target.disconnected ||
+        target.editState === 'disconnected' ||
+        target.editState === 'outcomeUnknown' ||
+        target.reloadPending ||
+        target.editState === 'reloading'
+      ) {
+        return {
+          ok: false,
+          appliedBufferGeneration: target.bufferGeneration,
+          reason: 'Detached document is currently read-only, reloading, or locked.',
+        };
+      }
+      const validation = validateEditableText(input.nextLfText, target.newline, target.bom);
+      if (!validation.canHoldLocally) {
+        return {
+          ok: false,
+          appliedBufferGeneration: target.bufferGeneration,
+          reason: validation.reason ?? 'Detached buffer exceeds local editor limits.',
+        };
+      }
+      if (target.draftText === input.nextLfText) {
+        if (target.canUndo !== input.canUndo || target.canRedo !== input.canRedo) {
+          updateTab(input.documentId, (doc) => ({
+            ...doc,
+            canUndo: input.canUndo,
+            canRedo: input.canRedo,
+          }));
+        }
+        return {
+          ok: true,
+          appliedBufferGeneration: target.bufferGeneration,
+          reason: null,
+        };
+      }
+      applyEditableBufferUpdate(
+        input.documentId,
+        input.nextLfText,
+        {
+          canUndo: input.canUndo,
+          canRedo: input.canRedo,
+        },
+        Boolean(input.forceFlush),
+      );
+      const updated = documentsRef.current.find((doc) => doc.id === input.documentId);
+      return {
+        ok: true,
+        appliedBufferGeneration: updated?.bufferGeneration ?? target.bufferGeneration + 1,
+        reason: null,
+      };
+    },
+    [applyEditableBufferUpdate, updateTab],
+  );
+
+  const setDetachedPresentationState = useCallback(
+    (state: DetachedPresentationProtectionState | null) => {
+      const prev = detachedPresentationRef.current;
+      const unchanged =
+        prev === state ||
+        (prev !== null &&
+          state !== null &&
+          prev.hostId === state.hostId &&
+          prev.windowEpoch === state.windowEpoch &&
+          prev.phase === state.phase &&
+          prev.syncUncertain === state.syncUncertain &&
+          prev.pendingSyncDocIds.length === state.pendingSyncDocIds.length &&
+          prev.pendingSyncDocIds.every((id, idx) => id === state.pendingSyncDocIds[idx]));
+      if (unchanged) {
+        return;
+      }
+      detachedPresentationRef.current = state;
+      if (mountedRef.current) {
+        setProtectedWorkVersion((version) => version + 1);
+      }
+    },
+    [],
   );
 
   const prepareSave = useCallback(
@@ -9091,6 +9285,9 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       setExternalEditDirty,
       protectedWorkVersion,
       setCloseAdmissionFrozen,
+      captureLocalDraftCheckpoint,
+      applyDetachedDraftSync,
+      setDetachedPresentationState,
       getLifecycleDiagnostics,
       cancelOpen,
       selectDocument,
@@ -9164,6 +9361,9 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       setExternalEditDirty,
       protectedWorkVersion,
       setCloseAdmissionFrozen,
+      captureLocalDraftCheckpoint,
+      applyDetachedDraftSync,
+      setDetachedPresentationState,
       getLifecycleDiagnostics,
       cancelOpen,
       selectDocument,

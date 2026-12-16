@@ -49,11 +49,23 @@ export function commandDefinitions(source) {
   return commands;
 }
 
+const EDITOR_WINDOW_COMMAND_PERMISSIONS = new Set([
+  'allow-detached-editor-ready',
+  'allow-dispatch-detached-editor-intent',
+]);
+const EDITOR_WINDOW_ALLOWED_BASE_PERMISSIONS = new Set([
+  'core:event:allow-listen',
+  'core:event:allow-unlisten',
+  'clipboard-manager:allow-read-text',
+  'clipboard-manager:allow-write-text',
+]);
+
 export function verifyLifecycleSourceText({
   commandsSource,
   mainSource,
   buildSource,
   capability,
+  editorCapability = null,
   lifecycleSource,
   updaterSources,
   installationSource,
@@ -76,23 +88,61 @@ export function verifyLifecycleSourceText({
       fail(`${name} must retain its lifecycle permit for the complete invocation`);
   }
 
+  if (!Array.isArray(capability?.windows) || capability.windows.length !== 1 || capability.windows[0] !== 'main') {
+    fail('main capability must target strictly the main window');
+  }
+  const editorPermissions = Array.isArray(editorCapability?.permissions) ? editorCapability.permissions : [];
+  if (editorCapability !== null) {
+    if (
+      !Array.isArray(editorCapability.windows) ||
+      editorCapability.windows.length !== 1 ||
+      editorCapability.windows[0] !== 'editor'
+    ) {
+      fail('editor-window capability must target strictly the editor window');
+    }
+    if (new Set(editorPermissions).size !== editorPermissions.length) {
+      fail('editor-window capability permissions must not be duplicated');
+    }
+    for (const permission of editorPermissions) {
+      if (
+        !EDITOR_WINDOW_COMMAND_PERMISSIONS.has(permission) &&
+        !EDITOR_WINDOW_ALLOWED_BASE_PERMISSIONS.has(permission)
+      ) {
+        fail(`editor-window capability permission is outside the reviewed allowlist: ${permission}`);
+      }
+    }
+    for (const required of EDITOR_WINDOW_COMMAND_PERMISSIONS) {
+      if (!editorPermissions.includes(required)) {
+        fail(`editor-window capability is missing ${required}`);
+      }
+    }
+  }
+
   for (const name of names) {
     if ((mainSource.match(new RegExp(`commands::${name}\\b`, 'g')) ?? []).length !== 1)
       fail(`${name} must be registered exactly once in the Tauri invoke handler`);
     if ((buildSource.match(new RegExp(`"${name}"`, 'g')) ?? []).length !== 1)
       fail(`${name} must be registered exactly once in the Tauri app manifest`);
     const permission = `allow-${name.replaceAll('_', '-')}`;
-    if (capability.permissions.filter((value) => value === permission).length !== 1)
+    const mainMatches = capability.permissions.filter((value) => value === permission).length;
+    const editorMatches = editorPermissions.filter((value) => value === permission).length;
+    if (EDITOR_WINDOW_COMMAND_PERMISSIONS.has(permission)) {
+      if (mainMatches !== 0 || editorMatches !== 1) {
+        fail(`${name} must be granted exclusively to the editor window`);
+      }
+    } else if (mainMatches !== 1 || editorMatches !== 0) {
       fail(`${name} must have exactly one matching custom capability permission`);
+    }
   }
 
+  const allPermissions = [...capability.permissions, ...editorPermissions];
   const lifecycleWords = /(lifecycle|seal|drain|shutdown|quiesc|exit)/i;
   if (names.some((name) => lifecycleWords.test(name)))
     fail('renderer lifecycle-control commands are forbidden');
-  if (capability.permissions.some((permission) => lifecycleWords.test(permission)))
+  if (allPermissions.some((permission) => lifecycleWords.test(permission)))
     fail('renderer lifecycle-control permissions are forbidden');
-  for (const prefix of ['updater:', 'process:', 'shell:', 'fs:']) {
-    if (capability.permissions.some((permission) => permission.startsWith(prefix)))
+  for (const prefix of ['updater:', 'process:', 'shell:', 'fs:', 'core:window:', 'core:webview:', 'core:event:allow-emit']) {
+    if (allPermissions.some((permission) => permission.startsWith(prefix)))
       fail(`generic ${prefix} renderer permissions are forbidden`);
   }
 
@@ -194,22 +244,33 @@ export function verifyLifecycleSourceText({
 
 export async function verifyLifecycleSource(root) {
   const desktop = join(root, 'apps/desktop/src-tauri');
-  const [commandsSource, mainSource, buildSource, capabilityText, lifecycleSource, updates, download, installation] =
-    await Promise.all([
-      readFile(join(desktop, 'src/commands.rs'), 'utf8'),
-      readFile(join(desktop, 'src/main.rs'), 'utf8'),
-      readFile(join(desktop, 'build.rs'), 'utf8'),
-      readFile(join(desktop, 'capabilities/main.json'), 'utf8'),
-      readFile(join(desktop, 'src/lifecycle.rs'), 'utf8'),
-      readFile(join(desktop, 'src/updates.rs'), 'utf8'),
-      readFile(join(desktop, 'src/update_download.rs'), 'utf8'),
-      readFile(join(desktop, 'src/update_install.rs'), 'utf8'),
-    ]);
+  const [
+    commandsSource,
+    mainSource,
+    buildSource,
+    capabilityText,
+    editorCapabilityText,
+    lifecycleSource,
+    updates,
+    download,
+    installation,
+  ] = await Promise.all([
+    readFile(join(desktop, 'src/commands.rs'), 'utf8'),
+    readFile(join(desktop, 'src/main.rs'), 'utf8'),
+    readFile(join(desktop, 'build.rs'), 'utf8'),
+    readFile(join(desktop, 'capabilities/main.json'), 'utf8'),
+    readFile(join(desktop, 'capabilities/editor-window.json'), 'utf8'),
+    readFile(join(desktop, 'src/lifecycle.rs'), 'utf8'),
+    readFile(join(desktop, 'src/updates.rs'), 'utf8'),
+    readFile(join(desktop, 'src/update_download.rs'), 'utf8'),
+    readFile(join(desktop, 'src/update_install.rs'), 'utf8'),
+  ]);
   return verifyLifecycleSourceText({
     commandsSource,
     mainSource,
     buildSource,
     capability: JSON.parse(capabilityText),
+    editorCapability: JSON.parse(editorCapabilityText),
     lifecycleSource,
     updaterSources: [updates, download],
     installationSource: installation,

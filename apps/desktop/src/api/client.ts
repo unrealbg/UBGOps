@@ -1,5 +1,12 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type {
+  DetachedEditorIntentEnvelope,
+  DetachedEditorReadyAck,
+  DetachedEditorStateEnvelope,
+  OpenDetachedEditorWindowRequest,
+  OpenDetachedEditorWindowResult,
+} from '../features/editor/detachedEditorProtocol';
+import type {
   AppError,
   CredentialInput,
   Host,
@@ -343,4 +350,17 @@ export const windowCloseApi = {
       resolution,
       expectedProtectedWorkRevision,
     }),
+};
+
+/** Strictly partitioned Rust-brokered IPC bridge for singleton secondary Monaco editor window. */
+export const detachedEditorApi = {
+  openWindow: (req: OpenDetachedEditorWindowRequest) =>
+    request<OpenDetachedEditorWindowResult>('open_detached_editor_window', { request: req }),
+  syncState: (envelope: DetachedEditorStateEnvelope, clearCloseRequest = false) =>
+    request<void>('sync_detached_editor_state', { envelope, clearCloseRequest }),
+  closeWindow: (expectedWindowEpoch: number, focusMain = true) =>
+    request<boolean>('close_detached_editor_window', { expectedWindowEpoch, focusMain }),
+  signalReady: () => request<DetachedEditorReadyAck>('detached_editor_ready'),
+  dispatchIntent: (envelope: DetachedEditorIntentEnvelope) =>
+    request<void>('dispatch_detached_editor_intent', { envelope }),
 };

@@ -63,6 +63,17 @@ import {
   registerReadOnlyModelRestorer,
 } from './ReadOnlyEditorRegistry';
 import { beginProgrammaticRestore, endProgrammaticRestore } from './sessionVersionHistory';
+import {
+  clearAllRetainedViewStates,
+  clearRetainedViewStateMirror,
+  exportRetainedViewState as exportCachedRetainedViewState,
+  registerLazyAllModelsDisposer,
+  registerLazyModelCountPeeker,
+  registerLazyModelDisposer,
+  registerLazyViewStateUpdater,
+  seedRetainedViewState as seedCachedRetainedViewState,
+  setRetainedViewStateMirror,
+} from './monacoViewStateCache';
 import { MAX_UNDO_HISTORY_BYTES, MAX_UNDO_STEPS, validateEditableText } from './textCodec';
 import { registerTomlLanguage } from './tomlGrammar';
 
@@ -89,6 +100,15 @@ export function ensureMonacoConfigured(): void {
   registerReadOnlyModelDisposer(disposeReadOnlyModel);
   registerReadOnlyModelRestorer(applyHistoryRestoreToRetainedModel);
   registerReadOnlyModelGenerationPeeker(peekRetainedModelGeneration);
+  registerLazyModelDisposer(disposeReadOnlyModel);
+  registerLazyAllModelsDisposer(disposeAllDetachedModels);
+  registerLazyModelCountPeeker(getRetainedModelCount);
+  registerLazyViewStateUpdater((documentId, viewState) => {
+    const existing = retainedDocumentMetadata.get(documentId);
+    if (existing) {
+      existing.viewState = viewState as monaco.editor.ICodeEditorViewState | null;
+    }
+  });
   if (initialized) return;
   initialized = true;
 
@@ -296,7 +316,9 @@ export function getRetainedDocumentMetadata(documentId: string): RetainedDocumen
       undoSteps: 0,
       restoreEpoch: 0,
       pendingInvalidRecovery: null,
-      viewState: null,
+      viewState:
+        (exportCachedRetainedViewState(documentId) as monaco.editor.ICodeEditorViewState | null) ??
+        null,
     };
     retainedDocumentMetadata.set(documentId, entry);
   }
@@ -321,7 +343,27 @@ export function saveRetainedViewStateIfLive(
     return false;
   }
   entry.viewState = viewState;
+  setRetainedViewStateMirror(documentId, viewState);
   return true;
+}
+
+export function exportRetainedViewState(documentId: string): unknown | null {
+  return (
+    retainedDocumentMetadata.get(documentId)?.viewState ??
+    exportCachedRetainedViewState(documentId)
+  );
+}
+
+export function seedRetainedViewState(
+  documentId: string,
+  viewState: unknown | null | undefined,
+): void {
+  seedCachedRetainedViewState(documentId, viewState);
+  const entry = getRetainedDocumentMetadata(documentId);
+  entry.viewState =
+    viewState && typeof viewState === 'object' && !Array.isArray(viewState)
+      ? (viewState as monaco.editor.ICodeEditorViewState)
+      : null;
 }
 
 /**
@@ -560,6 +602,7 @@ export function applyHistoryRestoreToRetainedModel(
 
 export function disposeReadOnlyModel(documentId: string): void {
   retainedDocumentMetadata.delete(documentId);
+  clearRetainedViewStateMirror(documentId);
   const uri = opaqueReadOnlyModelUri(documentId);
   const model = monaco.editor.getModel(uri);
   if (model && !(typeof (model as { isDisposed?: () => boolean }).isDisposed === 'function' && (model as { isDisposed: () => boolean }).isDisposed())) {
@@ -625,6 +668,25 @@ export function getEphemeralDiffModelCount(): number {
 
 export function getRetainedModelCount(): number {
   return monaco.editor.getModels().length;
+}
+
+export function disposeAllDetachedModels(): void {
+  retainedDocumentMetadata.clear();
+  clearAllRetainedViewStates();
+  for (const model of Array.from(activeEphemeralDiffModels)) {
+    disposeEphemeralDiffModel(model);
+  }
+  activeEphemeralDiffModels.clear();
+  for (const model of monaco.editor.getModels()) {
+    if (
+      !(
+        typeof (model as { isDisposed?: () => boolean }).isDisposed === 'function' &&
+        (model as { isDisposed: () => boolean }).isDisposed()
+      )
+    ) {
+      model.dispose();
+    }
+  }
 }
 
 export { monaco };
