@@ -474,7 +474,12 @@ pub struct DetachedDocumentFlushEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum DetachedEditorIntent {
     ActivationAck {
         flush_id: Option<String>,
@@ -1494,5 +1499,33 @@ mod tests {
                 window_epoch: epoch
             }
         );
+    }
+
+    #[test]
+    fn roundtrips_camel_case_typescript_intent_json() {
+        let payloads = [
+            r#"{"windowEpoch":2,"seq":1,"intent":{"kind":"activationAck","flushId":null}}"#,
+            r#"{"windowEpoch":2,"seq":2,"intent":{"kind":"syncDraftBuffer","documentId":"doc-1","hostSessionId":"hs-1","sftpSessionId":"sftp-1","draftTextLf":"hello\n","baseBufferGeneration":1,"canUndo":true,"canRedo":false,"viewState":{"cursor":{"lineNumber":1,"column":1}},"flushId":"f-1"}}"#,
+            r#"{"windowEpoch":2,"seq":3,"intent":{"kind":"flushResponse","flushId":"f-2","documents":[{"documentId":"doc-1","hostSessionId":"hs-1","sftpSessionId":"sftp-1","draftTextLf":"x","baseBufferGeneration":2,"canUndo":false,"canRedo":false,"viewState":null}],"activeTabId":"doc-1","viewMode":"edit","fontSize":14,"wordWrap":"off"}}"#,
+            r#"{"windowEpoch":2,"seq":4,"intent":{"kind":"selectTab","documentId":"doc-1"}}"#,
+            r#"{"windowEpoch":2,"seq":5,"intent":{"kind":"prepareSave","documentId":"doc-1","hostSessionId":"hs-1","sftpSessionId":"sftp-1","expectedBufferGeneration":2,"flushId":"f-3","draftTextLf":"y","canUndo":true,"canRedo":false}}"#,
+            r#"{"windowEpoch":2,"seq":6,"intent":{"kind":"approveSave","documentId":"doc-1","hostSessionId":"hs-1","sftpSessionId":"sftp-1","expectedBufferGeneration":2}}"#,
+            r#"{"windowEpoch":2,"seq":7,"intent":{"kind":"closeTab","documentId":"doc-1","forceDiscard":false,"expectedBufferGeneration":2}}"#,
+            r#"{"windowEpoch":2,"seq":8,"intent":{"kind":"applyConflictRecovery","documentId":"doc-1","recoveryId":"rec-1","resolvedText":"ok","unresolvedCount":0,"expectedBufferGeneration":2,"expectedHostSessionId":"hs-1","expectedSftpSessionId":"sftp-1","expectedRemoteDocumentId":"rem-1"}}"#,
+            r#"{"windowEpoch":2,"seq":9,"intent":{"kind":"requestReattach","reason":"user-reattach","flushId":"f-4","documents":[],"activeTabId":null,"viewMode":"edit","fontSize":13,"wordWrap":"on"}}"#,
+        ];
+
+        for json in payloads {
+            let parsed: DetachedEditorIntentEnvelope =
+                serde_json::from_str(json).unwrap_or_else(|e| panic!("failed {json}: {e}"));
+            let roundtrip = serde_json::to_string(&parsed).unwrap();
+            let reparsed: DetachedEditorIntentEnvelope = serde_json::from_str(&roundtrip).unwrap();
+            assert_eq!(parsed, reparsed);
+        }
+
+        // Snake-case field name from TypeScript bug / mismatch must be rejected under deny_unknown_fields.
+        let snake_json =
+            r#"{"windowEpoch":2,"seq":1,"intent":{"kind":"selectTab","document_id":"d1"}}"#;
+        assert!(serde_json::from_str::<DetachedEditorIntentEnvelope>(snake_json).is_err());
     }
 }

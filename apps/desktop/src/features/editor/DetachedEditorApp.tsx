@@ -378,7 +378,11 @@ export default function DetachedEditorApp({
 
       if (ackedEpochSentRef.current !== incoming.windowEpoch) {
         ackedEpochSentRef.current = incoming.windowEpoch;
-        void sendIntent({ kind: 'activationAck', flushId: null }).catch(() => undefined);
+        void sendIntent({ kind: 'activationAck', flushId: null }).catch((err) => {
+          if (mountedRef.current) {
+            setLocalSyncError(applicationError(err).message);
+          }
+        });
       }
     },
     [clearDocSyncTimer, respondToMainFlushRequest, sendIntent],
