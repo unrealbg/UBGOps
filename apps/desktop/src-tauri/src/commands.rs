@@ -938,7 +938,7 @@ pub async fn resolve_window_close(
 }
 
 #[tauri::command]
-pub fn open_detached_editor_window(
+pub async fn open_detached_editor_window(
     lifecycle: State<'_, LifecycleCoordinator>,
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
@@ -982,7 +982,7 @@ pub fn sync_detached_editor_state(
 }
 
 #[tauri::command]
-pub fn close_detached_editor_window(
+pub async fn close_detached_editor_window(
     lifecycle: State<'_, LifecycleCoordinator>,
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
