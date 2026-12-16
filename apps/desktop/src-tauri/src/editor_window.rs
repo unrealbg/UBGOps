@@ -722,6 +722,43 @@ pub struct EditorWindowCloseRequestedPayload {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowReusePolicy {
+    #[cfg_attr(all(not(test), target_os = "linux"), allow(dead_code))]
+    DestroyOnClose,
+    #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+    HideAndReuse,
+}
+
+impl WindowReusePolicy {
+    pub fn platform_default() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::HideAndReuse
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::DestroyOnClose
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OpenWindowAction {
+    RefocusActive,
+    ReuseHidden {
+        envelope: Box<DetachedEditorStateEnvelope>,
+    },
+    CreateNew,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseWindowAction {
+    NoOp,
+    HideReusable { window_epoch: u64 },
+    DestroyWindow { window_epoch: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorCloseGateDecision {
     AllowNonEditor,
     AllowAuthorizedClose,
@@ -730,17 +767,48 @@ pub enum EditorCloseGateDecision {
     PreventAndNotify { window_epoch: u64 },
 }
 
-#[derive(Default)]
 struct EditorWindowState {
+    reuse_policy: WindowReusePolicy,
+    physical_window_present: bool,
+    window_visible: bool,
+    renderer_booted: bool,
+    logical_active: bool,
     active_epoch: u64,
-    window_open: bool,
-    renderer_ready: bool,
+    physical_window_create_count: u64,
     bound_host_id: Option<String>,
     last_state_seq: u64,
     last_intent_seq: u64,
     close_requested_epoch: Option<u64>,
     close_authorized_epoch: Option<u64>,
+    destroy_authorized: bool,
     latest_snapshot: Option<DetachedEditorStateEnvelope>,
+}
+
+impl Default for EditorWindowState {
+    fn default() -> Self {
+        Self::with_reuse_policy(WindowReusePolicy::platform_default())
+    }
+}
+
+impl EditorWindowState {
+    fn with_reuse_policy(reuse_policy: WindowReusePolicy) -> Self {
+        Self {
+            reuse_policy,
+            physical_window_present: false,
+            window_visible: false,
+            renderer_booted: false,
+            logical_active: false,
+            active_epoch: 0,
+            physical_window_create_count: 0,
+            bound_host_id: None,
+            last_state_seq: 0,
+            last_intent_seq: 0,
+            close_requested_epoch: None,
+            close_authorized_epoch: None,
+            destroy_authorized: false,
+            latest_snapshot: None,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -749,6 +817,15 @@ pub struct EditorWindowCoordinator {
 }
 
 impl EditorWindowCoordinator {
+    #[cfg(test)]
+    pub fn with_reuse_policy(reuse_policy: WindowReusePolicy) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(EditorWindowState::with_reuse_policy(
+                reuse_policy,
+            ))),
+        }
+    }
+
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, EditorWindowState>, AppError> {
         self.state.lock().map_err(|_| {
             AppError::new(
@@ -763,7 +840,7 @@ impl EditorWindowCoordinator {
         caller_label: &str,
         request: OpenDetachedEditorWindowRequest,
         has_existing_window: bool,
-    ) -> Result<(u64, String, bool), AppError> {
+    ) -> Result<(u64, String, OpenWindowAction), AppError> {
         if caller_label != MAIN_WINDOW_LABEL {
             return Err(AppError::new(
                 ErrorCode::Policy,
@@ -779,14 +856,17 @@ impl EditorWindowCoordinator {
         }
         let mut guard = self.lock_state()?;
         if has_existing_window
-            && guard.window_open
-            && guard.renderer_ready
+            && !guard.destroy_authorized
+            && guard.logical_active
+            && guard.renderer_booted
             && guard.active_epoch > 0
             && guard.bound_host_id.as_deref() == Some(request.host_id.as_str())
             && request.initial_state.window_epoch == guard.active_epoch
         {
+            guard.window_visible = true;
+            guard.physical_window_present = true;
             let title = sanitize_editor_window_title(&request.host_display_name);
-            return Ok((guard.active_epoch, title, false));
+            return Ok((guard.active_epoch, title, OpenWindowAction::RefocusActive));
         }
         let next_epoch = guard
             .active_epoch
@@ -804,30 +884,64 @@ impl EditorWindowCoordinator {
         envelope.validate()?;
 
         let title = sanitize_editor_window_title(&request.host_display_name);
-        let recreate = !has_existing_window;
+        let reuse_existing =
+            has_existing_window && !guard.destroy_authorized && guard.renderer_booted;
         guard.active_epoch = next_epoch;
-        guard.window_open = true;
-        guard.renderer_ready = has_existing_window && guard.renderer_ready;
+        guard.logical_active = true;
         guard.bound_host_id = Some(request.host_id);
         guard.last_state_seq = 1;
         guard.last_intent_seq = 0;
         guard.close_requested_epoch = None;
         guard.close_authorized_epoch = None;
-        guard.latest_snapshot = Some(envelope);
+        guard.destroy_authorized = false;
+        guard.latest_snapshot = Some(envelope.clone());
 
-        Ok((next_epoch, title, recreate))
+        if reuse_existing {
+            guard.physical_window_present = true;
+            guard.window_visible = true;
+            Ok((
+                next_epoch,
+                title,
+                OpenWindowAction::ReuseHidden {
+                    envelope: Box::new(envelope),
+                },
+            ))
+        } else {
+            guard.physical_window_present = false;
+            guard.window_visible = false;
+            guard.renderer_booted = false;
+            Ok((next_epoch, title, OpenWindowAction::CreateNew))
+        }
     }
 
-    pub fn rollback_failed_open(&self, failed_epoch: u64) {
+    pub fn mark_window_created(&self, created_epoch: u64) -> u64 {
+        if let Ok(mut guard) = self.lock_state() {
+            guard.physical_window_create_count =
+                guard.physical_window_create_count.saturating_add(1);
+            if guard.active_epoch == created_epoch && guard.logical_active {
+                guard.physical_window_present = true;
+                guard.window_visible = true;
+            }
+            return guard.physical_window_create_count;
+        }
+        0
+    }
+
+    pub fn rollback_failed_open(&self, failed_epoch: u64, physical_still_exists: bool) {
         if let Ok(mut guard) = self.lock_state()
             && guard.active_epoch == failed_epoch
         {
-            guard.window_open = false;
-            guard.renderer_ready = false;
+            guard.logical_active = false;
+            guard.window_visible = false;
             guard.bound_host_id = None;
             guard.close_requested_epoch = None;
             guard.close_authorized_epoch = Some(failed_epoch);
             guard.latest_snapshot = None;
+            if !physical_still_exists {
+                guard.physical_window_present = false;
+                guard.renderer_booted = false;
+                guard.destroy_authorized = true;
+            }
         }
     }
 
@@ -839,7 +953,7 @@ impl EditorWindowCoordinator {
             ));
         }
         let mut guard = self.lock_state()?;
-        if !guard.window_open || guard.active_epoch == 0 {
+        if !guard.logical_active || guard.active_epoch == 0 {
             return Err(AppError::new(
                 ErrorCode::Conflict,
                 "Detached editor window is no longer active.",
@@ -851,7 +965,8 @@ impl EditorWindowCoordinator {
                 "Detached editor initial state is unavailable.",
             ));
         };
-        guard.renderer_ready = true;
+        guard.renderer_booted = true;
+        guard.physical_window_present = true;
         Ok(DetachedEditorReadyAck {
             window_epoch: guard.active_epoch,
             initial_state: snapshot,
@@ -872,7 +987,7 @@ impl EditorWindowCoordinator {
         }
         envelope.validate()?;
         let mut guard = self.lock_state()?;
-        if !guard.window_open
+        if !guard.logical_active
             || guard.active_epoch == 0
             || envelope.window_epoch != guard.active_epoch
         {
@@ -917,7 +1032,7 @@ impl EditorWindowCoordinator {
         }
         envelope.validate()?;
         let mut guard = self.lock_state()?;
-        if !guard.window_open
+        if !guard.logical_active
             || guard.active_epoch == 0
             || envelope.window_epoch != guard.active_epoch
         {
@@ -936,11 +1051,11 @@ impl EditorWindowCoordinator {
         Ok(envelope)
     }
 
-    pub fn authorize_close(
+    pub fn authorize_close_or_retire(
         &self,
         caller_label: &str,
         expected_window_epoch: u64,
-    ) -> Result<bool, AppError> {
+    ) -> Result<CloseWindowAction, AppError> {
         if caller_label != MAIN_WINDOW_LABEL {
             return Err(AppError::new(
                 ErrorCode::Policy,
@@ -948,22 +1063,59 @@ impl EditorWindowCoordinator {
             ));
         }
         let mut guard = self.lock_state()?;
-        if !guard.window_open || guard.active_epoch != expected_window_epoch {
-            return Ok(false);
+        if !guard.logical_active || guard.active_epoch != expected_window_epoch {
+            return Ok(CloseWindowAction::NoOp);
         }
+        guard.logical_active = false;
+        guard.window_visible = false;
+        guard.bound_host_id = None;
+        guard.close_requested_epoch = None;
         guard.close_authorized_epoch = Some(expected_window_epoch);
-        Ok(true)
+        guard.latest_snapshot = None;
+
+        match guard.reuse_policy {
+            WindowReusePolicy::HideAndReuse
+                if guard.physical_window_present && guard.renderer_booted =>
+            {
+                guard.destroy_authorized = false;
+                Ok(CloseWindowAction::HideReusable {
+                    window_epoch: expected_window_epoch,
+                })
+            }
+            WindowReusePolicy::HideAndReuse | WindowReusePolicy::DestroyOnClose => {
+                guard.destroy_authorized = true;
+                Ok(CloseWindowAction::DestroyWindow {
+                    window_epoch: expected_window_epoch,
+                })
+            }
+        }
+    }
+
+    pub fn on_hide_failed(&self, window_epoch: u64) {
+        if let Ok(mut guard) = self.lock_state()
+            && guard.active_epoch == window_epoch
+        {
+            guard.window_visible = false;
+            guard.destroy_authorized = true;
+        }
     }
 
     pub fn authorize_and_close_for_main_exit(&self, app: &AppHandle) {
-        if let Ok(mut guard) = self.lock_state()
-            && guard.window_open
-            && guard.active_epoch > 0
-        {
-            guard.close_authorized_epoch = Some(guard.active_epoch);
+        if let Ok(mut guard) = self.lock_state() {
+            guard.logical_active = false;
+            guard.window_visible = false;
+            guard.bound_host_id = None;
+            guard.close_requested_epoch = None;
+            guard.latest_snapshot = None;
+            guard.destroy_authorized = true;
+            if guard.active_epoch > 0 {
+                guard.close_authorized_epoch = Some(guard.active_epoch);
+            }
         }
-        if let Some(editor_win) = app.get_webview_window(EDITOR_WINDOW_LABEL) {
-            let _ = editor_win.close();
+        if let Some(editor_win) = app.get_webview_window(EDITOR_WINDOW_LABEL)
+            && editor_win.close().is_err()
+        {
+            let _ = editor_win.destroy();
         }
     }
 
@@ -975,10 +1127,20 @@ impl EditorWindowCoordinator {
             return EditorCloseGateDecision::AllowAuthorizedClose;
         };
         let epoch = guard.active_epoch;
-        if !guard.window_open || epoch == 0 || guard.close_authorized_epoch == Some(epoch) {
+        if guard.destroy_authorized {
             return EditorCloseGateDecision::AllowAuthorizedClose;
         }
-        if !guard.renderer_ready {
+        if !guard.logical_active {
+            // An already-retired hidden window receiving a native WM close can destroy safely
+            // without triggering Reattach or emitting an unexpected-destroy notice.
+            guard.destroy_authorized = true;
+            return EditorCloseGateDecision::AllowAuthorizedClose;
+        }
+        if epoch == 0 || guard.close_authorized_epoch == Some(epoch) {
+            return EditorCloseGateDecision::AllowAuthorizedClose;
+        }
+        if !guard.renderer_booted {
+            guard.destroy_authorized = true;
             guard.close_authorized_epoch = Some(epoch);
             return EditorCloseGateDecision::AllowUninitializedClose {
                 window_epoch: epoch,
@@ -1012,15 +1174,21 @@ impl EditorWindowCoordinator {
             return None;
         };
         let epoch = guard.active_epoch;
-        if epoch == 0 && !guard.window_open {
-            return None;
-        }
-        let expected = guard.close_authorized_epoch == Some(epoch);
-        guard.window_open = false;
-        guard.renderer_ready = false;
+        let was_logical_active = guard.logical_active;
+        let expected = guard.destroy_authorized || guard.close_authorized_epoch == Some(epoch);
+
+        guard.logical_active = false;
+        guard.physical_window_present = false;
+        guard.window_visible = false;
+        guard.renderer_booted = false;
+        guard.destroy_authorized = false;
         guard.bound_host_id = None;
         guard.close_requested_epoch = None;
         guard.latest_snapshot = None;
+
+        if !was_logical_active || epoch == 0 {
+            return None;
+        }
         Some((epoch, expected))
     }
 }
@@ -1032,72 +1200,189 @@ pub fn create_or_rebind_editor_window(
     request: OpenDetachedEditorWindowRequest,
 ) -> Result<OpenDetachedEditorWindowResult, AppError> {
     let existing_window = app.get_webview_window(EDITOR_WINDOW_LABEL);
-    let requested_epoch = request.initial_state.window_epoch;
-    let (epoch, title, recreate) =
+    let (epoch, title, action) =
         coordinator.prepare_open(caller_label, request, existing_window.is_some())?;
 
-    if !recreate && let Some(win) = existing_window {
-        let _ = win.set_title(&title);
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-        let should_emit = requested_epoch != epoch;
-        if should_emit {
-            let snapshot = coordinator
-                .lock_state()
-                .ok()
-                .and_then(|guard| guard.latest_snapshot.clone());
-            if let Some(envelope) = snapshot
-                && let Err(error) =
-                    app.emit_to(EDITOR_WINDOW_LABEL, EDITOR_WINDOW_STATE_EVENT, envelope)
-            {
-                tracing::error!(?error, "Failed to rebind existing detached editor window");
-                coordinator.rollback_failed_open(epoch);
-                return Err(AppError::new(
-                    ErrorCode::Conflict,
-                    "Failed to synchronize existing detached editor window.",
-                ));
+    match action {
+        OpenWindowAction::RefocusActive => {
+            if let Some(win) = existing_window {
+                let _ = win.set_title(&title);
+                let _ = win.set_skip_taskbar(false);
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
             }
-        }
-        return Ok(OpenDetachedEditorWindowResult {
-            window_epoch: epoch,
-            title,
-            created: false,
-        });
-    }
-
-    let builder = WebviewWindowBuilder::new(
-        app,
-        EDITOR_WINDOW_LABEL,
-        WebviewUrl::App("editor.html".into()),
-    )
-    .title(&title)
-    .inner_size(EDITOR_INITIAL_WIDTH, EDITOR_INITIAL_HEIGHT)
-    .min_inner_size(EDITOR_MIN_WIDTH, EDITOR_MIN_HEIGHT)
-    .resizable(true)
-    .minimizable(true)
-    .maximizable(true)
-    .decorations(true)
-    .focused(true);
-
-    match builder.build() {
-        Ok(win) => {
-            let _ = win.set_focus();
             Ok(OpenDetachedEditorWindowResult {
                 window_epoch: epoch,
                 title,
-                created: true,
+                created: false,
             })
         }
-        Err(error) => {
-            tracing::error!(?error, "Failed to build detached Monaco editor window");
-            coordinator.rollback_failed_open(epoch);
-            Err(AppError::new(
-                ErrorCode::Conflict,
-                "Could not open secondary Monaco editor window.",
-            ))
+        OpenWindowAction::ReuseHidden { envelope } => {
+            let Some(win) = existing_window else {
+                coordinator.rollback_failed_open(epoch, false);
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "Reusable detached editor window is no longer available.",
+                ));
+            };
+            let _ = win.set_title(&title);
+            let _ = win.set_skip_taskbar(false);
+            let _ = win.unminimize();
+            if let Err(error) = win.show() {
+                tracing::error!(
+                    ?error,
+                    epoch,
+                    "Failed to show reusable detached editor window"
+                );
+                coordinator.rollback_failed_open(epoch, true);
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "Failed to show reusable detached editor window.",
+                ));
+            }
+            let _ = win.set_focus();
+            if let Err(error) =
+                app.emit_to(EDITOR_WINDOW_LABEL, EDITOR_WINDOW_STATE_EVENT, *envelope)
+            {
+                tracing::error!(
+                    ?error,
+                    epoch,
+                    "Failed to synchronize reusable detached editor window"
+                );
+                let _ = win.hide();
+                let _ = win.set_skip_taskbar(true);
+                coordinator.rollback_failed_open(epoch, true);
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "Failed to synchronize reusable detached editor window.",
+                ));
+            }
+            tracing::info!(
+                epoch,
+                reused = true,
+                "Reused singleton detached editor window"
+            );
+            Ok(OpenDetachedEditorWindowResult {
+                window_epoch: epoch,
+                title,
+                created: false,
+            })
+        }
+        OpenWindowAction::CreateNew => {
+            if let Some(leftover) = existing_window {
+                let _ = leftover.destroy();
+            }
+            let builder = WebviewWindowBuilder::new(
+                app,
+                EDITOR_WINDOW_LABEL,
+                WebviewUrl::App("editor.html".into()),
+            )
+            .title(&title)
+            .inner_size(EDITOR_INITIAL_WIDTH, EDITOR_INITIAL_HEIGHT)
+            .min_inner_size(EDITOR_MIN_WIDTH, EDITOR_MIN_HEIGHT)
+            .resizable(true)
+            .minimizable(true)
+            .maximizable(true)
+            .decorations(true)
+            .focused(true);
+
+            match builder.build() {
+                Ok(win) => {
+                    let create_count = coordinator.mark_window_created(epoch);
+                    let _ = win.set_focus();
+                    tracing::info!(
+                        epoch,
+                        physical_window_create_count = create_count,
+                        reused = false,
+                        "Created detached editor window"
+                    );
+                    Ok(OpenDetachedEditorWindowResult {
+                        window_epoch: epoch,
+                        title,
+                        created: true,
+                    })
+                }
+                Err(error) => {
+                    tracing::error!(
+                        ?error,
+                        epoch,
+                        "Failed to build detached Monaco editor window"
+                    );
+                    coordinator.rollback_failed_open(epoch, false);
+                    Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "Could not open secondary Monaco editor window.",
+                    ))
+                }
+            }
         }
     }
+}
+
+pub fn close_or_hide_editor_window(
+    app: &AppHandle,
+    coordinator: &EditorWindowCoordinator,
+    caller_label: &str,
+    expected_window_epoch: u64,
+    focus_main: Option<bool>,
+) -> Result<bool, AppError> {
+    let action = coordinator.authorize_close_or_retire(caller_label, expected_window_epoch)?;
+    match action {
+        CloseWindowAction::NoOp => return Ok(false),
+        CloseWindowAction::HideReusable { window_epoch } => {
+            let lifecycle_event = EditorWindowLifecycleEvent {
+                window_epoch,
+                kind: EditorWindowLifecycleKind::Closed,
+            };
+            let _ = app.emit_to(
+                EDITOR_WINDOW_LABEL,
+                EDITOR_WINDOW_LIFECYCLE_EVENT,
+                lifecycle_event.clone(),
+            );
+            let _ = app.emit_to(
+                MAIN_WINDOW_LABEL,
+                EDITOR_WINDOW_LIFECYCLE_EVENT,
+                lifecycle_event,
+            );
+            if let Some(editor_win) = app.get_webview_window(EDITOR_WINDOW_LABEL) {
+                let _ = editor_win.set_skip_taskbar(true);
+                if let Err(error) = editor_win.hide() {
+                    tracing::error!(
+                        ?error,
+                        window_epoch,
+                        "Failed to hide reusable detached editor window; falling back to close"
+                    );
+                    coordinator.on_hide_failed(window_epoch);
+                    let _ = editor_win.close();
+                }
+            }
+            tracing::info!(
+                window_epoch,
+                hidden = true,
+                "Retired logical detached session and hid reusable editor window"
+            );
+        }
+        CloseWindowAction::DestroyWindow { window_epoch } => {
+            let _ = app.emit_to(
+                EDITOR_WINDOW_LABEL,
+                EDITOR_WINDOW_LIFECYCLE_EVENT,
+                EditorWindowLifecycleEvent {
+                    window_epoch,
+                    kind: EditorWindowLifecycleKind::Closed,
+                },
+            );
+            if let Some(editor_win) = app.get_webview_window(EDITOR_WINDOW_LABEL) {
+                let _ = editor_win.close();
+            }
+        }
+    }
+    if focus_main.unwrap_or(true)
+        && let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL)
+    {
+        let _ = main_win.set_focus();
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1273,9 +1558,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Policy);
 
-        let (epoch, _, recreate) = coord.prepare_open(MAIN_WINDOW_LABEL, req, false).unwrap();
+        let (epoch, _, action) = coord.prepare_open(MAIN_WINDOW_LABEL, req, false).unwrap();
         assert_eq!(epoch, 1);
-        assert!(recreate);
+        assert_eq!(action, OpenWindowAction::CreateNew);
+        coord.mark_window_created(epoch);
 
         let ready_err = coord.mark_ready(MAIN_WINDOW_LABEL).unwrap_err();
         assert_eq!(ready_err.code, ErrorCode::Policy);
@@ -1341,6 +1627,7 @@ mod tests {
             .prepare_open(MAIN_WINDOW_LABEL, valid_req, false)
             .unwrap();
         assert_eq!(epoch, 1);
+        coord.mark_window_created(epoch);
 
         // Stale epoch sync rejected
         let stale_sync = coord
@@ -1391,13 +1678,14 @@ mod tests {
 
     #[test]
     fn close_gate_and_unexpected_destroy_transitions() {
-        let coord = EditorWindowCoordinator::default();
+        let coord = EditorWindowCoordinator::with_reuse_policy(WindowReusePolicy::DestroyOnClose);
         let req = OpenDetachedEditorWindowRequest {
             host_id: "host-a".into(),
             host_display_name: "Host A".into(),
             initial_state: sample_envelope("host-a", 1, 1),
         };
         let (epoch, _, _) = coord.prepare_open(MAIN_WINDOW_LABEL, req, false).unwrap();
+        coord.mark_window_created(epoch);
 
         // Non-editor ignored
         assert_eq!(
@@ -1412,6 +1700,10 @@ mod tests {
                 window_epoch: epoch
             }
         );
+        assert_eq!(
+            coord.on_editor_destroyed(EDITOR_WINDOW_LABEL),
+            Some((epoch, true))
+        );
 
         // Reopen & signal ready
         let req2 = OpenDetachedEditorWindowRequest {
@@ -1420,6 +1712,7 @@ mod tests {
             initial_state: sample_envelope("host-a", 2, 1),
         };
         let (epoch2, _, _) = coord.prepare_open(MAIN_WINDOW_LABEL, req2, false).unwrap();
+        coord.mark_window_created(epoch2);
         coord.mark_ready(EDITOR_WINDOW_LABEL).unwrap();
 
         assert_eq!(
@@ -1448,16 +1741,21 @@ mod tests {
             initial_state: sample_envelope("host-a", 3, 1),
         };
         let (epoch3, _, _) = coord.prepare_open(MAIN_WINDOW_LABEL, req3, false).unwrap();
+        coord.mark_window_created(epoch3);
         coord.mark_ready(EDITOR_WINDOW_LABEL).unwrap();
-        assert!(coord.authorize_close(MAIN_WINDOW_LABEL, epoch3).unwrap());
+        assert_eq!(
+            coord
+                .authorize_close_or_retire(MAIN_WINDOW_LABEL, epoch3)
+                .unwrap(),
+            CloseWindowAction::DestroyWindow {
+                window_epoch: epoch3
+            }
+        );
         assert_eq!(
             coord.on_editor_close_requested(EDITOR_WINDOW_LABEL),
             EditorCloseGateDecision::AllowAuthorizedClose
         );
-        assert_eq!(
-            coord.on_editor_destroyed(EDITOR_WINDOW_LABEL),
-            Some((epoch3, true))
-        );
+        assert_eq!(coord.on_editor_destroyed(EDITOR_WINDOW_LABEL), None);
     }
 
     #[test]
@@ -1469,6 +1767,7 @@ mod tests {
             initial_state: sample_envelope("host-a", 1, 1),
         };
         let (epoch, _, _) = coord.prepare_open(MAIN_WINDOW_LABEL, req, false).unwrap();
+        coord.mark_window_created(epoch);
         coord.mark_ready(EDITOR_WINDOW_LABEL).unwrap();
 
         assert_eq!(
@@ -1527,5 +1826,268 @@ mod tests {
         let snake_json =
             r#"{"windowEpoch":2,"seq":1,"intent":{"kind":"selectTab","document_id":"d1"}}"#;
         assert!(serde_json::from_str::<DetachedEditorIntentEnvelope>(snake_json).is_err());
+    }
+
+    #[test]
+    fn linux_hide_and_reuse_separates_physical_window_from_logical_epochs() {
+        let coord = EditorWindowCoordinator::with_reuse_policy(WindowReusePolicy::HideAndReuse);
+
+        // Cycle 1: Detach Host A creates physical window once
+        let (e1, _, a1) = coord
+            .prepare_open(
+                MAIN_WINDOW_LABEL,
+                OpenDetachedEditorWindowRequest {
+                    host_id: "host-a".into(),
+                    host_display_name: "Host A".into(),
+                    initial_state: sample_envelope("host-a", 1, 1),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(e1, 1);
+        assert_eq!(a1, OpenWindowAction::CreateNew);
+        assert_eq!(coord.mark_window_created(e1), 1);
+        coord.mark_ready(EDITOR_WINDOW_LABEL).unwrap();
+
+        // Reattach hides physical window and retires epoch 1 immediately
+        assert_eq!(
+            coord
+                .authorize_close_or_retire(MAIN_WINDOW_LABEL, e1)
+                .unwrap(),
+            CloseWindowAction::HideReusable { window_epoch: e1 }
+        );
+
+        // Hidden window cannot re-acquire readiness, send intents, or accept syncs
+        assert_eq!(
+            coord.mark_ready(EDITOR_WINDOW_LABEL).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        let stale_intent = DetachedEditorIntentEnvelope {
+            window_epoch: e1,
+            seq: 1,
+            intent: DetachedEditorIntent::SelectTab {
+                document_id: "doc-1".into(),
+            },
+        };
+        assert_eq!(
+            coord
+                .validate_and_record_intent(EDITOR_WINDOW_LABEL, stale_intent.clone())
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            coord
+                .validate_and_record_state_sync(
+                    MAIN_WINDOW_LABEL,
+                    sample_envelope("host-a", e1, 2),
+                    false,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+
+        // Cycle 2: Detach Host B reuses existing window without increment of physical create count
+        let (e2, _, a2) = coord
+            .prepare_open(
+                MAIN_WINDOW_LABEL,
+                OpenDetachedEditorWindowRequest {
+                    host_id: "host-b".into(),
+                    host_display_name: "Host B".into(),
+                    initial_state: sample_envelope("host-b", 1, 1),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(e2, 2);
+        assert!(matches!(a2, OpenWindowAction::ReuseHidden { .. }));
+
+        // Late epoch-1 intent & epoch-1 Host A sync rejected while epoch 2 is active
+        assert_eq!(
+            coord
+                .validate_and_record_intent(EDITOR_WINDOW_LABEL, stale_intent)
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            coord
+                .validate_and_record_state_sync(
+                    MAIN_WINDOW_LABEL,
+                    sample_envelope("host-a", e1, 2),
+                    false,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+
+        // Epoch 2 intents succeed from sequence 1
+        assert!(
+            coord
+                .validate_and_record_intent(
+                    EDITOR_WINDOW_LABEL,
+                    DetachedEditorIntentEnvelope {
+                        window_epoch: e2,
+                        seq: 1,
+                        intent: DetachedEditorIntent::ActivationAck { flush_id: None },
+                    },
+                )
+                .is_ok()
+        );
+        assert_eq!(coord.lock_state().unwrap().physical_window_create_count, 1);
+    }
+
+    #[test]
+    fn linux_hide_and_reuse_handles_failed_show_failed_hide_and_unbooted_close() {
+        let coord = EditorWindowCoordinator::with_reuse_policy(WindowReusePolicy::HideAndReuse);
+
+        // Closing before renderer_booted destroys rather than hiding an unbooted window
+        let (e1, _, _) = coord
+            .prepare_open(
+                MAIN_WINDOW_LABEL,
+                OpenDetachedEditorWindowRequest {
+                    host_id: "host-a".into(),
+                    host_display_name: "Host A".into(),
+                    initial_state: sample_envelope("host-a", 1, 1),
+                },
+                false,
+            )
+            .unwrap();
+        coord.mark_window_created(e1);
+        assert_eq!(
+            coord
+                .authorize_close_or_retire(MAIN_WINDOW_LABEL, e1)
+                .unwrap(),
+            CloseWindowAction::DestroyWindow { window_epoch: e1 }
+        );
+        assert_eq!(coord.on_editor_destroyed(EDITOR_WINDOW_LABEL), None);
+
+        // Recreate cleanly and boot
+        let (e2, _, a2) = coord
+            .prepare_open(
+                MAIN_WINDOW_LABEL,
+                OpenDetachedEditorWindowRequest {
+                    host_id: "host-a".into(),
+                    host_display_name: "Host A".into(),
+                    initial_state: sample_envelope("host-a", 1, 1),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(a2, OpenWindowAction::CreateNew);
+        coord.mark_window_created(e2);
+        coord.mark_ready(EDITOR_WINDOW_LABEL).unwrap();
+        assert_eq!(
+            coord
+                .authorize_close_or_retire(MAIN_WINDOW_LABEL, e2)
+                .unwrap(),
+            CloseWindowAction::HideReusable { window_epoch: e2 }
+        );
+
+        // Failed show rollback keeps physical_window_present & renderer_booted when physical remains
+        let (e3, _, a3) = coord
+            .prepare_open(
+                MAIN_WINDOW_LABEL,
+                OpenDetachedEditorWindowRequest {
+                    host_id: "host-b".into(),
+                    host_display_name: "Host B".into(),
+                    initial_state: sample_envelope("host-b", 1, 1),
+                },
+                true,
+            )
+            .unwrap();
+        assert!(matches!(a3, OpenWindowAction::ReuseHidden { .. }));
+        coord.rollback_failed_open(e3, true);
+        {
+            let guard = coord.lock_state().unwrap();
+            assert!(!guard.logical_active);
+            assert!(guard.physical_window_present);
+            assert!(guard.renderer_booted);
+        }
+
+        // Next Detach still reuses the intact physical window
+        let (e4, _, a4) = coord
+            .prepare_open(
+                MAIN_WINDOW_LABEL,
+                OpenDetachedEditorWindowRequest {
+                    host_id: "host-b".into(),
+                    host_display_name: "Host B".into(),
+                    initial_state: sample_envelope("host-b", 1, 1),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(e4, 4);
+        assert!(matches!(a4, OpenWindowAction::ReuseHidden { .. }));
+
+        // If hide() fails, on_hide_failed authorizes fallback close cleanly
+        assert_eq!(
+            coord
+                .authorize_close_or_retire(MAIN_WINDOW_LABEL, e4)
+                .unwrap(),
+            CloseWindowAction::HideReusable { window_epoch: e4 }
+        );
+        coord.on_hide_failed(e4);
+        assert_eq!(
+            coord.on_editor_close_requested(EDITOR_WINDOW_LABEL),
+            EditorCloseGateDecision::AllowAuthorizedClose
+        );
+        assert_eq!(coord.on_editor_destroyed(EDITOR_WINDOW_LABEL), None);
+    }
+
+    #[test]
+    fn linux_hide_and_reuse_main_exit_and_unexpected_destroy() {
+        let coord = EditorWindowCoordinator::with_reuse_policy(WindowReusePolicy::HideAndReuse);
+
+        let (e1, _, _) = coord
+            .prepare_open(
+                MAIN_WINDOW_LABEL,
+                OpenDetachedEditorWindowRequest {
+                    host_id: "host-a".into(),
+                    host_display_name: "Host A".into(),
+                    initial_state: sample_envelope("host-a", 1, 1),
+                },
+                false,
+            )
+            .unwrap();
+        coord.mark_window_created(e1);
+        coord.mark_ready(EDITOR_WINDOW_LABEL).unwrap();
+
+        // Hide on Reattach -> physical window remains hidden and logically inactive
+        assert_eq!(
+            coord
+                .authorize_close_or_retire(MAIN_WINDOW_LABEL, e1)
+                .unwrap(),
+            CloseWindowAction::HideReusable { window_epoch: e1 }
+        );
+
+        // Destroying an already-hidden inactive window (e.g. main shutdown or WM teardown)
+        // must NOT emit DestroyedUnexpectedly.
+        assert_eq!(
+            coord.on_editor_close_requested(EDITOR_WINDOW_LABEL),
+            EditorCloseGateDecision::AllowAuthorizedClose
+        );
+        assert_eq!(coord.on_editor_destroyed(EDITOR_WINDOW_LABEL), None);
+
+        // Active detached crash without authorization DOES report DestroyedUnexpectedly (expected = false)
+        let (e2, _, _) = coord
+            .prepare_open(
+                MAIN_WINDOW_LABEL,
+                OpenDetachedEditorWindowRequest {
+                    host_id: "host-a".into(),
+                    host_display_name: "Host A".into(),
+                    initial_state: sample_envelope("host-a", 1, 1),
+                },
+                false,
+            )
+            .unwrap();
+        coord.mark_window_created(e2);
+        coord.mark_ready(EDITOR_WINDOW_LABEL).unwrap();
+        assert_eq!(
+            coord.on_editor_destroyed(EDITOR_WINDOW_LABEL),
+            Some((e2, false))
+        );
     }
 }

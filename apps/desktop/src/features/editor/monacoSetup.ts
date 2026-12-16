@@ -64,8 +64,11 @@ import {
 } from './ReadOnlyEditorRegistry';
 import { beginProgrammaticRestore, endProgrammaticRestore } from './sessionVersionHistory';
 import {
+  clearAllRetainedViewStates,
   clearRetainedViewStateMirror,
   exportRetainedViewState as exportCachedRetainedViewState,
+  registerLazyAllModelsDisposer,
+  registerLazyModelCountPeeker,
   registerLazyModelDisposer,
   registerLazyViewStateUpdater,
   seedRetainedViewState as seedCachedRetainedViewState,
@@ -98,6 +101,8 @@ export function ensureMonacoConfigured(): void {
   registerReadOnlyModelRestorer(applyHistoryRestoreToRetainedModel);
   registerReadOnlyModelGenerationPeeker(peekRetainedModelGeneration);
   registerLazyModelDisposer(disposeReadOnlyModel);
+  registerLazyAllModelsDisposer(disposeAllDetachedModels);
+  registerLazyModelCountPeeker(getRetainedModelCount);
   registerLazyViewStateUpdater((documentId, viewState) => {
     const existing = retainedDocumentMetadata.get(documentId);
     if (existing) {
@@ -663,6 +668,25 @@ export function getEphemeralDiffModelCount(): number {
 
 export function getRetainedModelCount(): number {
   return monaco.editor.getModels().length;
+}
+
+export function disposeAllDetachedModels(): void {
+  retainedDocumentMetadata.clear();
+  clearAllRetainedViewStates();
+  for (const model of Array.from(activeEphemeralDiffModels)) {
+    disposeEphemeralDiffModel(model);
+  }
+  activeEphemeralDiffModels.clear();
+  for (const model of monaco.editor.getModels()) {
+    if (
+      !(
+        typeof (model as { isDisposed?: () => boolean }).isDisposed === 'function' &&
+        (model as { isDisposed: () => boolean }).isDisposed()
+      )
+    ) {
+      model.dispose();
+    }
+  }
 }
 
 export { monaco };

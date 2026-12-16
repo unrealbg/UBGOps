@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { Notice, Spinner } from '@ubgops/ui';
 import { applicationError, detachedEditorApi } from '../../api/client';
@@ -9,6 +9,7 @@ import {
 import type { ReadOnlyDocumentTab } from './ReadOnlyEditorRegistry';
 import {
   EDITOR_WINDOW_CLOSE_REQUESTED_EVENT,
+  EDITOR_WINDOW_LIFECYCLE_EVENT,
   EDITOR_WINDOW_STATE_EVENT,
   type DetachedDocumentFlushEntry,
   type DetachedEditorIntent,
@@ -16,8 +17,15 @@ import {
   type DetachedEditorReadyAck,
   type DetachedEditorStateEnvelope,
   type EditorWindowCloseRequestedPayload,
+  type EditorWindowLifecycleEvent,
 } from './detachedEditorProtocol';
-import { disposeReadOnlyModelIfLoaded, seedRetainedViewState } from './monacoViewStateCache';
+import {
+  clearAllRetainedViewStates,
+  disposeAllLoadedModelsIfLoaded,
+  disposeReadOnlyModelIfLoaded,
+  getLoadedModelCountIfLoaded,
+  seedRetainedViewState,
+} from './monacoViewStateCache';
 
 const DRAFT_SYNC_DEBOUNCE_MS = 50;
 const BARRIER_ACK_TIMEOUT_MS = 3_000;
@@ -30,6 +38,9 @@ export interface DetachedEditorWindowTransport {
   ) => Promise<() => void>;
   readonly listenCloseRequested: (
     handler: (payload: EditorWindowCloseRequestedPayload) => void,
+  ) => Promise<() => void>;
+  readonly listenLifecycle?: (
+    handler: (event: EditorWindowLifecycleEvent) => void,
   ) => Promise<() => void>;
 }
 
@@ -44,6 +55,10 @@ const tauriDetachedTransport: DetachedEditorWindowTransport = {
     listen<EditorWindowCloseRequestedPayload>(EDITOR_WINDOW_CLOSE_REQUESTED_EVENT, (event) => {
       handler(event.payload);
     }),
+  listenLifecycle: (handler) =>
+    listen<EditorWindowLifecycleEvent>(EDITOR_WINDOW_LIFECYCLE_EVENT, (event) => {
+      handler(event.payload);
+    }),
 };
 
 interface LocalDraftOverlay {
@@ -55,7 +70,7 @@ interface LocalDraftOverlay {
 }
 
 interface PendingFlushWaiter {
-  readonly resolve: (ok: boolean, errorMessage: string | null) => void;
+  readonly resolve: (ok: boolean, errorMessage: string | null, retired?: boolean) => void;
   readonly timerId: number;
 }
 
@@ -66,6 +81,7 @@ export default function DetachedEditorApp({
 }) {
   const [envelope, setEnvelope] = useState<DetachedEditorStateEnvelope | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [retiredEpoch, setRetiredEpoch] = useState<number>(0);
   const [localBarrierFrozen, setLocalBarrierFrozen] = useState(false);
   const [localSyncError, setLocalSyncError] = useState<string | null>(null);
   const [pendingRetryAction, setPendingRetryAction] = useState<(() => void) | null>(null);
@@ -79,9 +95,11 @@ export default function DetachedEditorApp({
   const envelopeRef = useRef<DetachedEditorStateEnvelope | null>(null);
   const panelRef = useRef<ReadOnlyEditorPanelHandle | null>(null);
   const currentEpochRef = useRef<number>(0);
+  const retiredEpochRef = useRef<number>(0);
   const lastAppliedStateSeqRef = useRef<number>(0);
   const localIntentSeqRef = useRef<number>(0);
   const ackedEpochSentRef = useRef<number>(0);
+  const knownDocIdsRef = useRef<Set<string>>(new Set());
   const seededDocsRef = useRef<Set<string>>(new Set());
   const prevModelRevByDocRef = useRef<Map<string, number>>(new Map());
   const lastSentEditSeqByDocRef = useRef<Map<string, number>>(new Map());
@@ -93,6 +111,48 @@ export default function DetachedEditorApp({
   const mountedRef = useRef(true);
   const requestReattachRef = useRef<(reason: 'dock' | 'osClose') => void>(() => {});
   const lastReportedConfirmOpenRef = useRef<boolean>(false);
+
+  const retireActivePresentation = useCallback((epochToRetire: number) => {
+    retiredEpochRef.current = Math.max(retiredEpochRef.current, epochToRetire);
+    if (epochToRetire > 0 && epochToRetire < currentEpochRef.current) {
+      return;
+    }
+    currentEpochRef.current = Math.max(currentEpochRef.current, retiredEpochRef.current);
+    for (const timerId of syncTimersByDocRef.current.values()) {
+      window.clearTimeout(timerId);
+    }
+    syncTimersByDocRef.current.clear();
+    for (const waiter of flushWaitersRef.current.values()) {
+      window.clearTimeout(waiter.timerId);
+      waiter.resolve(false, null, true);
+    }
+    flushWaitersRef.current.clear();
+    for (const doc of envelopeRef.current?.tabs ?? []) {
+      disposeReadOnlyModelIfLoaded(doc.id);
+    }
+    for (const docId of knownDocIdsRef.current) {
+      disposeReadOnlyModelIfLoaded(docId);
+    }
+    disposeAllLoadedModelsIfLoaded();
+    clearAllRetainedViewStates();
+    knownDocIdsRef.current.clear();
+    seededDocsRef.current.clear();
+    prevModelRevByDocRef.current.clear();
+    lastSentEditSeqByDocRef.current.clear();
+    localDraftOverlayRef.current.clear();
+    handledFlushIdsRef.current.clear();
+    lastReportedConfirmOpenRef.current = false;
+    envelopeRef.current = null;
+    if (mountedRef.current) {
+      setEnvelope(null);
+      setLocalDraftOverlays({});
+      setLocalSyncError(null);
+      setPendingRetryAction(null);
+      setLocalBarrierFrozen(false);
+      setBootError(null);
+      setRetiredEpoch(retiredEpochRef.current);
+    }
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -112,6 +172,8 @@ export default function DetachedEditorApp({
       for (const doc of envelopeRef.current?.tabs ?? []) {
         disposeReadOnlyModelIfLoaded(doc.id);
       }
+      disposeAllLoadedModelsIfLoaded();
+      clearAllRetainedViewStates();
     };
   }, []);
 
@@ -131,7 +193,9 @@ export default function DetachedEditorApp({
   const sendIntent = useCallback(
     async (intent: DetachedEditorIntent): Promise<number | null> => {
       const epoch = currentEpochRef.current;
-      if (epoch <= 0) return null;
+      if (epoch <= 0 || epoch <= retiredEpochRef.current || envelopeRef.current === null) {
+        return null;
+      }
       localIntentSeqRef.current += 1;
       const seq = localIntentSeqRef.current;
       await transport.dispatchIntent({
@@ -168,32 +232,36 @@ export default function DetachedEditorApp({
     [],
   );
 
-  const awaitFlushAck = useCallback((flushId: string): Promise<{ ok: boolean; error: string | null }> => {
-    return new Promise((resolve) => {
-      const timerId = window.setTimeout(() => {
-        flushWaitersRef.current.delete(flushId);
-        resolve({
-          ok: false,
-          error:
-            'Main workspace did not acknowledge state synchronization in time. Local draft is preserved.',
-        });
-      }, BARRIER_ACK_TIMEOUT_MS);
-      flushWaitersRef.current.set(flushId, {
-        timerId,
-        resolve: (ok, errorMessage) => {
-          window.clearTimeout(timerId);
+  const awaitFlushAck = useCallback(
+    (flushId: string): Promise<{ ok: boolean; error: string | null; retired?: boolean }> => {
+      return new Promise((resolve) => {
+        const timerId = window.setTimeout(() => {
           flushWaitersRef.current.delete(flushId);
-          resolve({ ok, error: errorMessage });
-        },
+          resolve({
+            ok: false,
+            error:
+              'Main workspace did not acknowledge state synchronization in time. Local draft is preserved.',
+          });
+        }, BARRIER_ACK_TIMEOUT_MS);
+        flushWaitersRef.current.set(flushId, {
+          timerId,
+          resolve: (ok, errorMessage, retired) => {
+            window.clearTimeout(timerId);
+            flushWaitersRef.current.delete(flushId);
+            resolve({ ok, error: errorMessage, retired });
+          },
+        });
       });
-    });
-  }, []);
+    },
+    [],
+  );
 
   const syncDocBeforeAction = useCallback(
     async (documentId: string, actionName: string): Promise<ReadOnlyDocumentTab | null> => {
       const env = envelopeRef.current;
+      const startedEpoch = currentEpochRef.current;
       const tab = env?.tabs.find((item) => item.id === documentId);
-      if (!env || !tab) return null;
+      if (!env || !tab || startedEpoch <= retiredEpochRef.current) return null;
 
       clearDocSyncTimer(documentId);
       if (!tab.editable) {
@@ -237,13 +305,26 @@ export default function DetachedEditorApp({
         }
       } catch (reason) {
         flushWaitersRef.current.get(flushId)?.resolve(false, applicationError(reason).message);
-        setLocalBarrierFrozen(false);
-        setLocalSyncError(`Could not synchronize before ${actionName}: ${applicationError(reason).message}`);
+        if (
+          mountedRef.current &&
+          currentEpochRef.current === startedEpoch &&
+          retiredEpochRef.current < startedEpoch
+        ) {
+          setLocalBarrierFrozen(false);
+          setLocalSyncError(`Could not synchronize before ${actionName}: ${applicationError(reason).message}`);
+        }
         return null;
       }
 
       const outcome = await waitPromise;
-      if (!mountedRef.current) return null;
+      if (
+        !mountedRef.current ||
+        outcome.retired ||
+        currentEpochRef.current !== startedEpoch ||
+        retiredEpochRef.current >= startedEpoch
+      ) {
+        return null;
+      }
       setLocalBarrierFrozen(false);
       if (!outcome.ok) {
         setLocalSyncError(outcome.error ?? `Synchronization failed before ${actionName}.`);
@@ -257,6 +338,9 @@ export default function DetachedEditorApp({
   const respondToMainFlushRequest = useCallback(
     async (env: DetachedEditorStateEnvelope, flushId: string) => {
       if (handledFlushIdsRef.current.has(flushId)) return;
+      if (env.windowEpoch <= retiredEpochRef.current || env.windowEpoch !== currentEpochRef.current) {
+        return;
+      }
       handledFlushIdsRef.current.add(flushId);
       for (const tab of env.tabs) {
         clearDocSyncTimer(tab.id);
@@ -275,10 +359,16 @@ export default function DetachedEditorApp({
           wordWrap: ui?.wordWrap ?? null,
         });
       } catch (reason) {
-        setLocalBarrierFrozen(false);
-        setLocalSyncError(
-          `Failed sending requested flush to main workspace: ${applicationError(reason).message}`,
-        );
+        if (
+          mountedRef.current &&
+          currentEpochRef.current === env.windowEpoch &&
+          retiredEpochRef.current < env.windowEpoch
+        ) {
+          setLocalBarrierFrozen(false);
+          setLocalSyncError(
+            `Failed sending requested flush to main workspace: ${applicationError(reason).message}`,
+          );
+        }
       }
     },
     [clearDocSyncTimer, collectFlushDocuments, sendIntent],
@@ -288,27 +378,43 @@ export default function DetachedEditorApp({
     (incoming: DetachedEditorStateEnvelope) => {
       if (!mountedRef.current) return;
 
-      if (incoming.windowEpoch < currentEpochRef.current) {
+      if (
+        incoming.windowEpoch <= 0 ||
+        incoming.windowEpoch <= retiredEpochRef.current ||
+        incoming.windowEpoch < currentEpochRef.current
+      ) {
         return;
       }
-      if (incoming.windowEpoch > currentEpochRef.current) {
+      if (incoming.windowEpoch > currentEpochRef.current || envelopeRef.current === null) {
         // New window epoch binding: reset epoch-scoped tracking cleanly.
         for (const oldDoc of envelopeRef.current?.tabs ?? []) {
           disposeReadOnlyModelIfLoaded(oldDoc.id);
         }
+        for (const oldDocId of knownDocIdsRef.current) {
+          disposeReadOnlyModelIfLoaded(oldDocId);
+        }
+        disposeAllLoadedModelsIfLoaded();
+        clearAllRetainedViewStates();
         for (const timerId of syncTimersByDocRef.current.values()) {
           window.clearTimeout(timerId);
         }
         syncTimersByDocRef.current.clear();
+        for (const waiter of flushWaitersRef.current.values()) {
+          window.clearTimeout(waiter.timerId);
+          waiter.resolve(false, null, true);
+        }
+        flushWaitersRef.current.clear();
         currentEpochRef.current = incoming.windowEpoch;
         lastAppliedStateSeqRef.current = 0;
         localIntentSeqRef.current = 0;
+        knownDocIdsRef.current.clear();
         seededDocsRef.current.clear();
         prevModelRevByDocRef.current.clear();
         lastSentEditSeqByDocRef.current.clear();
         localDraftOverlayRef.current.clear();
         handledFlushIdsRef.current.clear();
         lastReportedConfirmOpenRef.current = false;
+        setRetiredEpoch(0);
         setLocalSyncError(null);
         setPendingRetryAction(null);
         setLocalBarrierFrozen(false);
@@ -327,6 +433,7 @@ export default function DetachedEditorApp({
         if (!nextDocIds.has(removedId)) {
           clearDocSyncTimer(removedId);
           disposeReadOnlyModelIfLoaded(removedId);
+          knownDocIdsRef.current.delete(removedId);
           seededDocsRef.current.delete(removedId);
           prevModelRevByDocRef.current.delete(removedId);
           lastSentEditSeqByDocRef.current.delete(removedId);
@@ -335,6 +442,7 @@ export default function DetachedEditorApp({
       }
 
       for (const tab of incoming.tabs) {
+        knownDocIdsRef.current.add(tab.id);
         const prevModelRev = prevModelRevByDocRef.current.get(tab.id);
         prevModelRevByDocRef.current.set(tab.id, tab.modelRevision);
         if (!seededDocsRef.current.has(tab.id)) {
@@ -391,7 +499,8 @@ export default function DetachedEditorApp({
   const handleRequestReattach = useCallback(
     (reason: 'dock' | 'osClose') => {
       const env = envelopeRef.current;
-      if (!env) return;
+      const startedEpoch = currentEpochRef.current;
+      if (!env || startedEpoch <= retiredEpochRef.current) return;
 
       for (const tab of env.tabs) {
         clearDocSyncTimer(tab.id);
@@ -415,7 +524,14 @@ export default function DetachedEditorApp({
       })
         .then(async () => {
           const outcome = await waitPromise;
-          if (!mountedRef.current) return;
+          if (
+            !mountedRef.current ||
+            outcome.retired ||
+            currentEpochRef.current !== startedEpoch ||
+            retiredEpochRef.current >= startedEpoch
+          ) {
+            return;
+          }
           if (!outcome.ok) {
             setLocalBarrierFrozen(false);
             setLocalSyncError(
@@ -428,7 +544,13 @@ export default function DetachedEditorApp({
         .catch((err) => {
           const waiter = flushWaitersRef.current.get(flushId);
           waiter?.resolve(false, applicationError(err).message);
-          if (!mountedRef.current) return;
+          if (
+            !mountedRef.current ||
+            currentEpochRef.current !== startedEpoch ||
+            retiredEpochRef.current >= startedEpoch
+          ) {
+            return;
+          }
           setLocalBarrierFrozen(false);
           setLocalSyncError(applicationError(err).message);
           setPendingRetryAction(() => () => requestReattachRef.current(reason));
@@ -437,39 +559,57 @@ export default function DetachedEditorApp({
     [awaitFlushAck, clearDocSyncTimer, collectFlushDocuments, nextFlushId, sendIntent],
   );
 
-  useEffect(() => {
+  const applyIncomingEnvelopeRef = useRef(applyIncomingEnvelope);
+  const retireActivePresentationRef = useRef(retireActivePresentation);
+  useLayoutEffect(() => {
     requestReattachRef.current = handleRequestReattach;
-  }, [handleRequestReattach]);
+    applyIncomingEnvelopeRef.current = applyIncomingEnvelope;
+    retireActivePresentationRef.current = retireActivePresentation;
+  }, [applyIncomingEnvelope, handleRequestReattach, retireActivePresentation]);
 
   useEffect(() => {
     let disposed = false;
     let unlistenState: (() => void) | null = null;
     let unlistenClose: (() => void) | null = null;
+    let unlistenLifecycle: (() => void) | null = null;
 
     void (async () => {
       try {
-        const [uState, uClose] = await Promise.all([
+        const [uState, uClose, uLifecycle] = await Promise.all([
           transport.listenState((next) => {
-            if (!disposed) applyIncomingEnvelope(next);
+            if (!disposed) applyIncomingEnvelopeRef.current(next);
           }),
           transport.listenCloseRequested((payload) => {
             if (disposed) return;
-            if (payload.windowEpoch === currentEpochRef.current) {
-              handleRequestReattach('osClose');
+            if (
+              payload.windowEpoch === currentEpochRef.current &&
+              payload.windowEpoch > retiredEpochRef.current
+            ) {
+              requestReattachRef.current('osClose');
             }
           }),
+          transport.listenLifecycle
+            ? transport.listenLifecycle((ev) => {
+                if (disposed) return;
+                if (ev.kind === 'closed' || ev.kind === 'destroyedUnexpectedly') {
+                  retireActivePresentationRef.current(ev.windowEpoch);
+                }
+              })
+            : Promise.resolve(() => {}),
         ]);
         if (disposed) {
           uState();
           uClose();
+          uLifecycle();
           return;
         }
         unlistenState = uState;
         unlistenClose = uClose;
+        unlistenLifecycle = uLifecycle;
 
         const readyAck = await transport.signalReady();
         if (!disposed) {
-          applyIncomingEnvelope(readyAck.initialState);
+          applyIncomingEnvelopeRef.current(readyAck.initialState);
         }
       } catch (err) {
         if (!disposed) {
@@ -482,8 +622,9 @@ export default function DetachedEditorApp({
       disposed = true;
       unlistenState?.();
       unlistenClose?.();
+      unlistenLifecycle?.();
     };
-  }, [applyIncomingEnvelope, handleRequestReattach, transport]);
+  }, [transport]);
 
   const projectedTabs: readonly ReadOnlyDocumentTab[] = useMemo(() => {
     if (!envelope) return [];
@@ -514,8 +655,16 @@ export default function DetachedEditorApp({
       undoRedo: { canUndo: boolean; canRedo: boolean },
     ) => {
       const env = envelopeRef.current;
+      const startedEpoch = currentEpochRef.current;
       const tab = env?.tabs.find((doc) => doc.id === documentId);
-      if (!env || !tab || !tab.editable || env.closeAdmissionFrozen || localBarrierFrozen) {
+      if (
+        !env ||
+        !tab ||
+        !tab.editable ||
+        env.closeAdmissionFrozen ||
+        localBarrierFrozen ||
+        startedEpoch <= retiredEpochRef.current
+      ) {
         return;
       }
       localDraftOverlayRef.current.set(documentId, {
@@ -530,6 +679,13 @@ export default function DetachedEditorApp({
       clearDocSyncTimer(documentId);
       const dispatchSync = () => {
         syncTimersByDocRef.current.delete(documentId);
+        if (
+          currentEpochRef.current !== startedEpoch ||
+          retiredEpochRef.current >= startedEpoch ||
+          envelopeRef.current === null
+        ) {
+          return;
+        }
         const currentTab = envelopeRef.current?.tabs.find((d) => d.id === documentId);
         const latestOverlay = localDraftOverlayRef.current.get(documentId);
         if (!currentTab || !latestOverlay) return;
@@ -550,12 +706,16 @@ export default function DetachedEditorApp({
           flushId: null,
         })
           .then((seq) => {
-            if (seq !== null) {
+            if (seq !== null && currentEpochRef.current === startedEpoch) {
               lastSentEditSeqByDocRef.current.set(documentId, seq);
             }
           })
           .catch((err) => {
-            if (mountedRef.current) {
+            if (
+              mountedRef.current &&
+              currentEpochRef.current === startedEpoch &&
+              retiredEpochRef.current < startedEpoch
+            ) {
               setLocalSyncError(
                 `Draft sync delayed: ${applicationError(err).message}`,
               );
@@ -589,8 +749,24 @@ export default function DetachedEditorApp({
   }
 
   if (!envelope) {
+    if (retiredEpoch > 0) {
+      return (
+        <main
+          className="detached-editor-shell"
+          data-testid="detached-editor-shell"
+          data-editor-active="false"
+          data-retired-epoch={retiredEpoch}
+          data-monaco-models={getLoadedModelCountIfLoaded()}
+          aria-hidden="true"
+        />
+      );
+    }
     return (
-      <main className="detached-editor-shell" data-testid="detached-editor-shell">
+      <main
+        className="detached-editor-shell"
+        data-testid="detached-editor-shell"
+        data-editor-active="false"
+      >
         <div className="detached-editor-loading">
           <Spinner label="Synchronizing editor workspace…" />
         </div>
@@ -602,7 +778,12 @@ export default function DetachedEditorApp({
     localUndoNoticeDismissedEpoch === envelope.windowEpoch ? null : envelope.undoResetNotice;
 
   return (
-    <main className="detached-editor-shell" data-testid="detached-editor-shell">
+    <main
+      className="detached-editor-shell"
+      data-testid="detached-editor-shell"
+      data-editor-active="true"
+      data-window-epoch={envelope.windowEpoch}
+    >
       <ReadOnlyEditorPanel
         hostDisplayName={envelope.hostDisplayName}
         tabs={projectedTabs}

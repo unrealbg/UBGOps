@@ -567,7 +567,11 @@ export function useDetachedEditorBridge({
 
       const activeEpoch = openResult.windowEpoch;
       const earlyAckSeq = earlyActivationSeqByEpochRef.current.get(activeEpoch) ?? 0;
-      earlyActivationSeqByEpochRef.current.delete(activeEpoch);
+      for (const staleEpoch of Array.from(earlyActivationSeqByEpochRef.current.keys())) {
+        if (staleEpoch <= activeEpoch) {
+          earlyActivationSeqByEpochRef.current.delete(staleEpoch);
+        }
+      }
       const epochSession: InternalDetachedSession = {
         ...pendingSession,
         windowEpoch: activeEpoch,

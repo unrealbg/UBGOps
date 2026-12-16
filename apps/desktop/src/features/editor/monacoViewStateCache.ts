@@ -4,6 +4,8 @@
 
 const retainedViewStateCache = new Map<string, unknown>();
 let registeredModelDisposer: ((documentId: string) => void) | null = null;
+let registeredAllModelsDisposer: (() => void) | null = null;
+let registeredModelCountPeeker: (() => number) | null = null;
 let registeredMetadataViewStateUpdater:
   | ((documentId: string, viewState: unknown | null) => void)
   | null = null;
@@ -14,6 +16,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 export function registerLazyModelDisposer(disposer: (documentId: string) => void): void {
   registeredModelDisposer = disposer;
+}
+
+export function registerLazyAllModelsDisposer(disposer: () => void): void {
+  registeredAllModelsDisposer = disposer;
+}
+
+export function registerLazyModelCountPeeker(peeker: () => number): void {
+  registeredModelCountPeeker = peeker;
 }
 
 export function registerLazyViewStateUpdater(
@@ -37,6 +47,10 @@ export function clearRetainedViewStateMirror(documentId: string): void {
   retainedViewStateCache.delete(documentId);
 }
 
+export function clearAllRetainedViewStates(): void {
+  retainedViewStateCache.clear();
+}
+
 export function exportRetainedViewState(documentId: string): unknown | null {
   return retainedViewStateCache.get(documentId) ?? null;
 }
@@ -57,4 +71,13 @@ export function seedRetainedViewState(
 export function disposeReadOnlyModelIfLoaded(documentId: string): void {
   retainedViewStateCache.delete(documentId);
   registeredModelDisposer?.(documentId);
+}
+
+export function disposeAllLoadedModelsIfLoaded(): void {
+  retainedViewStateCache.clear();
+  registeredAllModelsDisposer?.();
+}
+
+export function getLoadedModelCountIfLoaded(): number {
+  return registeredModelCountPeeker ? registeredModelCountPeeker() : 0;
 }

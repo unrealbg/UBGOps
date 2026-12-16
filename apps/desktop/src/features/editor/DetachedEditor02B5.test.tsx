@@ -225,8 +225,11 @@ function makeEditPlan(
 }
 
 class InMemoryDetachedCoordinatorTransport {
+  readonly reusePolicy: 'destroy' | 'hideAndReuse';
+  physicalPresent = false;
   windowOpen = false;
   activeEpoch = 0;
+  physicalCreateCount = 0;
   lastStateSeq = 0;
   lastIntentSeq = 0;
   latestSnapshot: DetachedEditorStateEnvelope | null = null;
@@ -234,20 +237,26 @@ class InMemoryDetachedCoordinatorTransport {
 
   failOpenWith: Error | null = null;
   failSyncWith: Error | null = null;
+  failHideOnce = false;
   dropStateEvents = false;
 
   readonly mainIntentHandlers = new Set<(env: DetachedEditorIntentEnvelope) => void>();
   readonly mainLifecycleHandlers = new Set<(ev: EditorWindowLifecycleEvent) => void>();
   readonly editorStateHandlers = new Set<(env: DetachedEditorStateEnvelope) => void>();
   readonly editorCloseHandlers = new Set<(payload: EditorWindowCloseRequestedPayload) => void>();
-  readonly windowOpenListeners = new Set<(open: boolean, epoch: number) => void>();
+  readonly editorLifecycleHandlers = new Set<(ev: EditorWindowLifecycleEvent) => void>();
+  readonly windowOpenListeners = new Set<(open: boolean, physicalOpen: boolean, epoch: number) => void>();
 
   readonly recordedSyncEnvelopes: DetachedEditorStateEnvelope[] = [];
   readonly recordedIntents: DetachedEditorIntentEnvelope[] = [];
 
+  constructor(reusePolicy: 'destroy' | 'hideAndReuse' = 'destroy') {
+    this.reusePolicy = reusePolicy;
+  }
+
   private notifyWindowState(): void {
     for (const listener of this.windowOpenListeners) {
-      listener(this.windowOpen, this.activeEpoch);
+      listener(this.windowOpen, this.physicalPresent, this.activeEpoch);
     }
   }
 
@@ -259,7 +268,11 @@ class InMemoryDetachedCoordinatorTransport {
           throw this.failOpenWith;
         }
         this.activeEpoch += 1;
-        const created = !this.windowOpen;
+        const created = !this.physicalPresent;
+        if (created) {
+          this.physicalCreateCount += 1;
+          this.physicalPresent = true;
+        }
         this.windowOpen = true;
         this.boundHostId = req.hostId;
         this.lastStateSeq = 1;
@@ -272,6 +285,11 @@ class InMemoryDetachedCoordinatorTransport {
         this.latestSnapshot = snapshot;
         this.recordedSyncEnvelopes.push(snapshot);
         this.notifyWindowState();
+        if (!created && !this.dropStateEvents) {
+          for (const h of this.editorStateHandlers) {
+            h(snapshot);
+          }
+        }
         return {
           windowEpoch: this.activeEpoch,
           title: `UBGOps Editor — ${req.hostDisplayName}`,
@@ -305,6 +323,17 @@ class InMemoryDetachedCoordinatorTransport {
         this.windowOpen = false;
         this.boundHostId = null;
         this.latestSnapshot = null;
+        const lifecycleEv: EditorWindowLifecycleEvent = {
+          kind: 'closed',
+          windowEpoch: expectedEpoch,
+        };
+        for (const h of this.editorLifecycleHandlers) {
+          h(lifecycleEv);
+        }
+        if (this.reusePolicy === 'destroy' || this.failHideOnce) {
+          this.failHideOnce = false;
+          this.physicalPresent = false;
+        }
         this.notifyWindowState();
         return true;
       },
@@ -359,6 +388,12 @@ class InMemoryDetachedCoordinatorTransport {
           this.editorCloseHandlers.delete(handler);
         };
       },
+      listenLifecycle: async (handler) => {
+        this.editorLifecycleHandlers.add(handler);
+        return () => {
+          this.editorLifecycleHandlers.delete(handler);
+        };
+      },
     };
   }
 
@@ -369,9 +404,22 @@ class InMemoryDetachedCoordinatorTransport {
     }
   }
 
+  emitEditorLifecycle(ev: EditorWindowLifecycleEvent): void {
+    for (const h of this.editorLifecycleHandlers) {
+      h(ev);
+    }
+  }
+
+  emitEditorState(env: DetachedEditorStateEnvelope): void {
+    for (const h of this.editorStateHandlers) {
+      h(env);
+    }
+  }
+
   simulateCrash(): void {
     const epoch = this.activeEpoch;
     this.windowOpen = false;
+    this.physicalPresent = false;
     this.boundHostId = null;
     this.latestSnapshot = null;
     this.notifyWindowState();
@@ -419,14 +467,19 @@ function DualWindowHarness({
   );
   const hostObj = useMemo(() => makeHost(hostId, hostDisplayName), [hostId, hostDisplayName]);
 
-  const [windowState, setWindowState] = useState<{ open: boolean; epoch: number }>({
+  const [windowState, setWindowState] = useState<{
+    open: boolean;
+    physicalOpen: boolean;
+    epoch: number;
+  }>({
     open: coord.windowOpen,
+    physicalOpen: coord.physicalPresent,
     epoch: coord.activeEpoch,
   });
 
   useEffect(() => {
-    const listener = (open: boolean, epoch: number) => {
-      setWindowState({ open, epoch });
+    const listener = (open: boolean, physicalOpen: boolean, epoch: number) => {
+      setWindowState({ open, physicalOpen, epoch });
     };
     coord.windowOpenListeners.add(listener);
     return () => {
@@ -517,17 +570,28 @@ function DualWindowHarness({
           />
         )}
       </div>
-      {allowDetachedMount && windowState.open && (
-        <div data-testid="detached-pane" data-epoch={windowState.epoch}>
-          {strictDetached ? (
-            <StrictMode>
-              <DetachedEditorApp key={windowState.epoch} transport={editorTransport} />
-            </StrictMode>
-          ) : (
-            <DetachedEditorApp key={windowState.epoch} transport={editorTransport} />
-          )}
-        </div>
-      )}
+      {allowDetachedMount &&
+        (coord.reusePolicy === 'hideAndReuse' ? windowState.physicalOpen : windowState.open) && (
+          <div
+            data-testid="detached-pane"
+            data-epoch={windowState.epoch}
+            data-physical-creates={coord.physicalCreateCount}
+          >
+            {strictDetached ? (
+              <StrictMode>
+                <DetachedEditorApp
+                  key={coord.reusePolicy === 'hideAndReuse' ? 'reusable-editor' : windowState.epoch}
+                  transport={editorTransport}
+                />
+              </StrictMode>
+            ) : (
+              <DetachedEditorApp
+                key={coord.reusePolicy === 'hideAndReuse' ? 'reusable-editor' : windowState.epoch}
+                transport={editorTransport}
+              />
+            )}
+          </div>
+        )}
     </div>
   );
 }
@@ -1144,5 +1208,322 @@ describe('02B.5 Detachable Native Secondary Monaco Windows regressions', () => {
       const extra = await regRef.openDocument(sftpB, '/etc/b4.conf');
       expect(extra).toBeNull();
     });
+  });
+
+  it('10. reuses singleton hidden window across Host A -> hidden -> Host B epochs, clears retired models/DOM/snapshots, and rejects stale/hidden intents', async () => {
+    const coord = new InMemoryDetachedCoordinatorTransport('hideAndReuse');
+    const modelDisposerSpy = vi.fn();
+    const allModelsDisposerSpy = vi.fn();
+    viewStateCache.registerLazyModelDisposer(modelDisposerSpy);
+    viewStateCache.registerLazyAllModelsDisposer(allModelsDisposerSpy);
+
+    vi.mocked(filesApi.openReadOnly).mockImplementation(async (session, _requestId, path) =>
+      makeReadOnlyDoc(session.hostId, session.hostSessionId, session.id, path, `host-text:${session.hostId}:${path}\n`),
+    );
+
+    let regRef!: ReturnType<typeof useReadOnlyEditor>;
+    let bridgeRef!: ReturnType<typeof useDetachedEditorBridge>;
+    const mainTransport = coord.createMainTransport();
+    const editorTransport = coord.createEditorTransport();
+
+    function MultiHostHarness() {
+      const reg = useReadOnlyEditor();
+      const bridge = useDetachedEditorBridge({ transport: mainTransport });
+      const panelA = useRef<ReadOnlyEditorPanelHandle | null>(null);
+      const panelB = useRef<ReadOnlyEditorPanelHandle | null>(null);
+      const sftpA = useMemo(() => makeSftpSession('host-a', 'hs-a', 'sftp-a'), []);
+      const sftpB = useMemo(() => makeSftpSession('host-b', 'hs-b', 'sftp-b'), []);
+      const hostA = useMemo(() => makeHost('host-a', 'Host A'), []);
+      const hostB = useMemo(() => makeHost('host-b', 'Host B'), []);
+      const [phys, setPhys] = useState({ open: false, physical: false, epoch: 0 });
+      const [connectedA, setConnectedA] = useState(true);
+
+      useEffect(() => {
+        regRef = reg;
+        bridgeRef = bridge;
+      });
+
+      useEffect(() => {
+        const l = (open: boolean, physical: boolean, epoch: number) =>
+          setPhys({ open, physical, epoch });
+        coord.windowOpenListeners.add(l);
+        return () => {
+          coord.windowOpenListeners.delete(l);
+        };
+      }, []);
+
+      const { registerHostContext } = bridge;
+      useEffect(() => {
+        registerHostContext('host-a', {
+          host: hostA,
+          hostConnected: connectedA,
+          canMutateEditor: connectedA,
+          sftp: connectedA ? sftpA : null,
+          currentDirectoryPath: '/etc',
+          availableFiles: [],
+          activeTransferCount: 0,
+          hasUnbypassableGuard: false,
+          panelRef: panelA,
+          onRevealFiles: vi.fn(),
+          onRevealDockedEditor: vi.fn(),
+        });
+        registerHostContext('host-b', {
+          host: hostB,
+          hostConnected: true,
+          canMutateEditor: true,
+          sftp: sftpB,
+          currentDirectoryPath: '/srv',
+          availableFiles: [],
+          activeTransferCount: 0,
+          hasUnbypassableGuard: false,
+          panelRef: panelB,
+          onRevealFiles: vi.fn(),
+          onRevealDockedEditor: vi.fn(),
+        });
+        return () => {
+          registerHostContext('host-a', null);
+          registerHostContext('host-b', null);
+        };
+      }, [connectedA, hostA, hostB, registerHostContext, sftpA, sftpB]);
+
+      return (
+        <div
+          data-testid="reuse-main"
+          data-phase={bridge.phase}
+          data-detached-host={bridge.detachedHostId ?? ''}
+        >
+          <button
+            type="button"
+            data-testid="toggle-disconnect-a"
+            onClick={() => setConnectedA((prev) => !prev)}
+          >
+            toggle
+          </button>
+          {phys.physical && (
+            <div data-testid="reusable-editor-mount" data-open={String(phys.open)}>
+              <DetachedEditorApp key="singleton-editor" transport={editorTransport} />
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    render(
+      <ReadOnlyEditorProvider>
+        <MultiHostHarness />
+      </ReadOnlyEditorProvider>,
+    );
+
+    const sftpA = makeSftpSession('host-a', 'hs-a', 'sftp-a');
+    const sftpB = makeSftpSession('host-b', 'hs-b', 'sftp-b');
+    let docAId = '';
+    await act(async () => {
+      const a = await regRef.openDocument(sftpA, '/etc/host-a.conf');
+      docAId = a!.id;
+      await regRef.openDocument(sftpB, '/srv/host-b.conf');
+    });
+
+    // Cycle 1: Detach Host A (creates physical window once)
+    let detach1!: Promise<boolean>;
+    act(() => {
+      detach1 = bridgeRef.requestDetach('host-a');
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('detached-editor-shell')).toHaveAttribute('data-editor-active', 'true');
+      expect(screen.getByTestId('detached-editor-shell')).toHaveAttribute('data-window-epoch', '1');
+    });
+    expect(await detach1).toBe(true);
+    expect(coord.physicalCreateCount).toBe(1);
+    expect(screen.getByTestId('mock-monaco-surface')).toHaveAttribute('data-doc-id', docAId);
+
+    // Reattach: hides window, disposes detached models, clears Host A DOM, rejects stale intents
+    modelDisposerSpy.mockClear();
+    allModelsDisposerSpy.mockClear();
+    let reattach1!: Promise<boolean>;
+    act(() => {
+      reattach1 = bridgeRef.requestReattach('dock');
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('reuse-main')).toHaveAttribute('data-phase', 'docked');
+      expect(screen.getByTestId('detached-editor-shell')).toHaveAttribute('data-editor-active', 'false');
+    });
+    expect(await reattach1).toBe(true);
+    expect(screen.getByTestId('detached-editor-shell')).toHaveAttribute('data-retired-epoch', '1');
+    expect(screen.queryByTestId('mock-monaco-surface')).toBeNull();
+    expect(modelDisposerSpy).toHaveBeenCalledWith(docAId);
+    expect(allModelsDisposerSpy).toHaveBeenCalled();
+    expect(coord.physicalCreateCount).toBe(1);
+    await expect(
+      editorTransport.dispatchIntent({
+        windowEpoch: 1,
+        seq: 99,
+        intent: { kind: 'selectTab', documentId: docAId },
+      }),
+    ).rejects.toThrow(/stale/i);
+
+    // Disconnect/Reconnect toggle on Host A while hidden does NOT activate hidden editor
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('toggle-disconnect-a'));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('toggle-disconnect-a'));
+    });
+    expect(screen.getByTestId('detached-editor-shell')).toHaveAttribute('data-editor-active', 'false');
+
+    // Cycle 2: Detach Host B reuses same physical window (epoch = 2), zero Host A leakage
+    const envEpoch1Snapshot = coord.recordedSyncEnvelopes[0]!;
+    let detach2!: Promise<boolean>;
+    act(() => {
+      detach2 = bridgeRef.requestDetach('host-b');
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('detached-editor-shell')).toHaveAttribute('data-editor-active', 'true');
+      expect(screen.getByTestId('detached-editor-shell')).toHaveAttribute('data-window-epoch', '2');
+    });
+    expect(await detach2).toBe(true);
+    expect(coord.physicalCreateCount).toBe(1);
+    expect(screen.getByTestId('mock-monaco-surface').getAttribute('data-doc-id')).not.toBe(docAId);
+
+    // Out-of-order epoch-1 snapshot and out-of-order epoch-1 closed event cannot downgrade epoch 2
+    act(() => {
+      coord.emitEditorState({ ...envEpoch1Snapshot, windowEpoch: 1, stateSeq: 999 });
+      coord.emitEditorLifecycle({ windowEpoch: 1, kind: 'closed' });
+    });
+    expect(screen.getByTestId('detached-editor-shell')).toHaveAttribute('data-editor-active', 'true');
+    expect(screen.getByTestId('detached-editor-shell')).toHaveAttribute('data-window-epoch', '2');
+
+    // Old epoch-1 intent rejected while epoch 2 is live
+    act(() => {
+      coord.emitMainIntent({
+        windowEpoch: 1,
+        seq: 500,
+        intent: { kind: 'selectTab', documentId: docAId },
+      });
+    });
+    expect(regRef.activeByHost['host-b']).not.toBe(docAId);
+
+    // Cycle 2 Reattach + Cycle 3 reuse keeps physicalCreateCount === 1 and flush protection works while hidden
+    let reattach2!: Promise<boolean>;
+    act(() => {
+      reattach2 = bridgeRef.requestReattach('dock');
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('reuse-main')).toHaveAttribute('data-phase', 'docked');
+    });
+    expect(await reattach2).toBe(true);
+    expect(coord.physicalCreateCount).toBe(1);
+    expect(await bridgeRef.flushDetachedForWindowClose()).toEqual({ ok: true, reason: null });
+    expect(regRef.getProtectedWorkSnapshot().hasAnyProtectedWork).toBe(false);
+  });
+
+  it('11. preserves mutation protection, handles failed hide/ack rollback, and enforces dirty native close on reusable window', async () => {
+    const coord = new InMemoryDetachedCoordinatorTransport('hideAndReuse');
+    const doc = makeReadOnlyDoc('host-a', 'hs-host-a', 'sftp-host-a', '/etc/sub/app.conf', 'base\n');
+    const editableDoc = makeEditableDoc('ed-1', 'host-a', 'hs-host-a', 'sftp-host-a', '/etc/sub/app.conf', 'base\n');
+    vi.mocked(filesApi.openReadOnly).mockResolvedValue(doc);
+    vi.mocked(filesApi.openText).mockResolvedValue(editableDoc);
+
+    let regRef!: ReturnType<typeof useReadOnlyEditor>;
+    let bridgeRef!: ReturnType<typeof useDetachedEditorBridge>;
+
+    render(
+      <ReadOnlyEditorProvider>
+        <DualWindowHarness
+          coord={coord}
+          hostId="host-a"
+          allowDetachedMount={true}
+          onRegistry={(r) => {
+            regRef = r;
+          }}
+          onBridge={(b) => {
+            bridgeRef = b;
+          }}
+        />
+      </ReadOnlyEditorProvider>,
+    );
+
+    const sftpA = makeSftpSession('host-a', 'hs-host-a', 'sftp-host-a');
+    await act(async () => {
+      const opened = await regRef.openDocument(sftpA, '/etc/sub/app.conf');
+      await regRef.promoteToEditable(opened!.id, sftpA);
+    });
+    const docId = regRef.documents[0]!.id;
+
+    // Cycle 1 Detach -> Reattach -> Cycle 2 reuse
+    let detachA1!: Promise<boolean>;
+    act(() => {
+      detachA1 = bridgeRef.requestDetach('host-a');
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('main-pane')).toHaveAttribute('data-phase', 'detached');
+    });
+    expect(await detachA1).toBe(true);
+
+    let reattachA1!: Promise<boolean>;
+    act(() => {
+      reattachA1 = bridgeRef.requestReattach('dock');
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('main-pane')).toHaveAttribute('data-phase', 'docked');
+    });
+    expect(await reattachA1).toBe(true);
+
+    // Cycle 2 Detach reuses same window
+    let detachA2!: Promise<boolean>;
+    act(() => {
+      detachA2 = bridgeRef.requestDetach('host-a');
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('main-pane')).toHaveAttribute('data-phase', 'detached');
+    });
+    expect(await detachA2).toBe(true);
+    expect(coord.physicalCreateCount).toBe(1);
+
+    // Simulated edit + failed ack before Reattach keeps draft alive in detached window
+    act(() => {
+      viewerMockState.liveDraftsByDocId.set(docId, 'edited-unsynced\n');
+    });
+    coord.dropStateEvents = true;
+    let failedFlushPromise!: Promise<boolean>;
+    act(() => {
+      failedFlushPromise = bridgeRef.requestReattach('dock');
+    });
+    expect(await failedFlushPromise).toBe(false);
+
+    // Restore event delivery and verify Files delete protection still blocks while detached
+    coord.dropStateEvents = false;
+    const gate = evaluateFileMutationProtection({
+      operation: 'delete',
+      targets: [{ sourcePath: '/etc/sub/app.conf', kind: 'file' }],
+      snapshot: {
+        documents: regRef.documents,
+        pendingOpens: regRef.pendingOpens,
+        pendingEditOpenPaths: [],
+        externalEdits: [],
+        externalReservationPaths: [],
+        unresolvedMutationFences: [],
+        authorityFencePaths: [],
+        detachedPresentation: {
+          hostId: 'host-a',
+          windowEpoch: coord.activeEpoch,
+          phase: 'detached',
+          syncUncertain: false,
+          pendingSyncDocIds: [],
+        },
+      },
+      transfers: [],
+      session: sftpA,
+    });
+    expect(gate.blocked).toBe(true);
+
+    // Native OS close on reusable dirty window flushes draft and hides cleanly
+    act(() => {
+      coord.emitNativeCloseRequested();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('main-pane')).toHaveAttribute('data-phase', 'docked');
+    });
+    expect(regRef.documents[0]!.draftText).toBe('edited-unsynced\n');
+    expect(coord.physicalCreateCount).toBe(1);
   });
 });

@@ -108,6 +108,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             } else if let tauri::WindowEvent::Destroyed = event
+                && window.label() == editor_window::MAIN_WINDOW_LABEL
+            {
+                window
+                    .app_handle()
+                    .state::<editor_window::EditorWindowCoordinator>()
+                    .authorize_and_close_for_main_exit(window.app_handle());
+            } else if let tauri::WindowEvent::Destroyed = event
                 && window.label() == editor_window::EDITOR_WINDOW_LABEL
             {
                 let editor_coord = window

@@ -991,19 +991,13 @@ pub async fn close_detached_editor_window(
     focus_main: Option<bool>,
 ) -> Result<bool, AppError> {
     let _permit = lifecycle.admit()?;
-    let authorized = coordinator.authorize_close(window.label(), expected_window_epoch)?;
-    if !authorized {
-        return Ok(false);
-    }
-    if let Some(editor_win) = app.get_webview_window(EDITOR_WINDOW_LABEL) {
-        let _ = editor_win.close();
-    }
-    if focus_main.unwrap_or(true)
-        && let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL)
-    {
-        let _ = main_win.set_focus();
-    }
-    Ok(true)
+    crate::editor_window::close_or_hide_editor_window(
+        &app,
+        coordinator.inner(),
+        window.label(),
+        expected_window_epoch,
+        focus_main,
+    )
 }
 
 #[tauri::command]
