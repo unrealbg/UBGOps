@@ -2063,4 +2063,280 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
     expect(result.current.getLifecycleDiagnostics().reservedAuthoritySlots).toBeLessThanOrEqual(64);
     expect(result.current.getLifecycleDiagnostics().unresolvedAuthorityFences).toBe(63);
   });
+
+  it('1E: re-acquires expired 60m authority on Case (a) unchanged remote, preserves fresh authority across Cancel, and prevents double-click re-entry', async () => {
+    const session = makeSession('host-ttl-a', 'hs-ttl-a', 'sftp-ttl-a');
+    const shaV1 = 'a'.repeat(64);
+    const { result } = renderHook(() => useReadOnlyEditor(), { wrapper });
+
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteTextDoc('ed-old', '/etc/ttl-a.conf', 'line1\n', session, {
+        originalBytes: 6,
+        newline: 'lf',
+        bom: false,
+        contentSha256: shaV1,
+      }),
+    );
+    await act(async () => {
+      await result.current.openEditableDocument(session, '/etc/ttl-a.conf');
+    });
+    const tabId = result.current.documents[0]!.id;
+    await act(async () => {
+      result.current.updateEditableBuffer(tabId, 'line1\nlocal-edit\n');
+    });
+
+    // First planTextSave fails with editorDocumentExpired; deferred openText returns exact byte-identical snapshot
+    vi.mocked(filesApi.planTextSave)
+      .mockRejectedValueOnce({
+        code: 'editorDocumentExpired',
+        message: 'The editor document authority expired; re-syncing against the remote file is required.',
+        hostKey: null,
+      })
+      .mockResolvedValueOnce(makePlan('plan-reacq-1', '/etc/ttl-a.conf', session));
+
+    let resolveOpen!: (doc: RemoteTextDocument) => void;
+    vi.mocked(filesApi.openText).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveOpen = resolve;
+        }),
+    );
+
+    let p1!: Promise<FileOperationPlan | null>;
+    let p2!: Promise<FileOperationPlan | null>;
+    await act(async () => {
+      p1 = result.current.prepareSave(tabId, session);
+      p2 = result.current.prepareSave(tabId, session);
+    });
+    // Single-flight guard: only one openText invocation even under simultaneous clicks
+    expect(filesApi.openText).toHaveBeenCalledTimes(2);
+    expect(await p2).toBeNull();
+
+    await act(async () => {
+      resolveOpen(
+        makeRemoteTextDoc('ed-fresh', '/etc/ttl-a.conf', 'line1\n', session, {
+          originalBytes: 6,
+          newline: 'lf',
+          bom: false,
+          contentSha256: shaV1,
+        }),
+      );
+    });
+    const firstPlan = await p1;
+    expect(firstPlan?.id).toBe('plan-reacq-1');
+    expect(result.current.documents[0]).toMatchObject({
+      editDocumentId: 'ed-fresh',
+      authorityExpired: false,
+      staleRevision: false,
+      editState: 'savePreparation',
+      draftText: 'line1\nlocal-edit\n',
+      dirty: true,
+    });
+    expect(result.current.getDocumentHistory(tabId).some((v) => v.captureReason === 'preSaveDraft')).toBe(true);
+
+    // Cancel after Case (a) retains fresh authority so next Save goes directly to planTextSave without openText
+    await act(async () => {
+      expect(await result.current.cancelSavePreparation(tabId)).toBe(true);
+    });
+    expect(result.current.documents[0]).toMatchObject({
+      editDocumentId: 'ed-fresh',
+      authorityExpired: false,
+      staleRevision: false,
+      editState: 'editableModified',
+      draftText: 'line1\nlocal-edit\n',
+      dirty: true,
+    });
+
+    vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
+      makePlan('plan-direct-2', '/etc/ttl-a.conf', session),
+    );
+    await act(async () => {
+      const directPlan = await result.current.prepareSave(tabId, session);
+      expect(directPlan?.id).toBe('plan-direct-2');
+    });
+    expect(filesApi.openText).toHaveBeenCalledTimes(2);
+
+    vi.mocked(filesApi.execute).mockResolvedValueOnce([
+      makeJob('job-ttl-a', 'completed', session, null, '/etc/ttl-a.conf'),
+    ]);
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteTextDoc('ed-post-save', '/etc/ttl-a.conf', 'line1\nlocal-edit\n', session),
+    );
+    await act(async () => {
+      await result.current.executeSave(tabId, session);
+    });
+    expect(result.current.documents[0]).toMatchObject({
+      editState: 'saveConfirmed',
+      lastSaveOutcome: 'confirmed',
+      editDocumentId: 'ed-post-save',
+    });
+  });
+
+  it('1F: Case (b) routes remote content OR byte/SHA-256/BOM/newline changes on expired authority directly to ConflictRecoveryView', async () => {
+    for (const mismatchKind of ['textChanged', 'shaOrBomChanged'] as const) {
+      const session = makeSession(`host-ttl-b-${mismatchKind}`, `hs-${mismatchKind}`, `sftp-${mismatchKind}`);
+      const { result, unmount } = renderHook(() => useReadOnlyEditor(), { wrapper });
+      vi.mocked(filesApi.openText).mockResolvedValueOnce(
+        makeRemoteTextDoc('ed-b-1', '/etc/ttl-b.conf', 'base\n', session, {
+          originalBytes: 5,
+          newline: 'lf',
+          bom: false,
+          contentSha256: '1'.repeat(64),
+        }),
+      );
+      await act(async () => {
+        await result.current.openEditableDocument(session, '/etc/ttl-b.conf');
+      });
+      const tabId = result.current.documents[0]!.id;
+      await act(async () => {
+        result.current.updateEditableBuffer(tabId, 'base\nmy-unsaved-draft\n');
+      });
+
+      vi.mocked(filesApi.planTextSave).mockRejectedValueOnce({
+        code: 'editorDocumentExpired',
+        message: 'expired',
+        hostKey: null,
+      });
+      vi.mocked(filesApi.openText).mockResolvedValueOnce(
+        mismatchKind === 'textChanged'
+          ? makeRemoteTextDoc('ed-b-2', '/etc/ttl-b.conf', 'remote-edited\n', session, {
+              originalBytes: 14,
+              newline: 'lf',
+              bom: false,
+              contentSha256: '2'.repeat(64),
+            })
+          : makeRemoteTextDoc('ed-b-2', '/etc/ttl-b.conf', 'base\n', session, {
+              originalBytes: 8,
+              newline: 'crLf',
+              bom: true,
+              contentSha256: '3'.repeat(64),
+            }),
+      );
+
+      await act(async () => {
+        const plan = await result.current.prepareSave(tabId, session);
+        expect(plan).toBeNull();
+      });
+
+      expect(filesApi.execute).not.toHaveBeenCalled();
+      expect(result.current.documents[0]).toMatchObject({
+        savePlan: null,
+        editState: 'conflictDetected',
+        lastSaveOutcome: 'conflict',
+        authorityExpired: false,
+        staleRevision: true,
+        editDocumentId: null,
+        draftText: 'base\nmy-unsaved-draft\n',
+        dirty: true,
+      });
+      expect(result.current.documents[0]?.conflictRecovery).toMatchObject({
+        phase: 'resolving',
+        localDraftText: 'base\nmy-unsaved-draft\n',
+      });
+      expect(result.current.documents[0]?.conflictRecovery?.remoteRevision?.authority.documentId).toBe(
+        'ed-b-2',
+      );
+      unmount();
+    }
+  });
+
+  it('1G: Case (c) preserves draft/history non-destructively when openText fails and fences abandoned fresh authority on concurrent edit', async () => {
+    const session = makeSession('host-ttl-c', 'hs-ttl-c', 'sftp-ttl-c');
+    const shaC = '4'.repeat(64);
+    const { result } = renderHook(() => useReadOnlyEditor(), { wrapper });
+
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteTextDoc('ed-c-old', '/etc/ttl-c.conf', 'orig\n', session, {
+        originalBytes: 5,
+        contentSha256: shaC,
+      }),
+    );
+    await act(async () => {
+      await result.current.openEditableDocument(session, '/etc/ttl-c.conf');
+    });
+    const tabId = result.current.documents[0]!.id;
+    await act(async () => {
+      result.current.updateEditableBuffer(tabId, 'unsaved-work\n');
+    });
+
+    // Case (c): openText fails (deleted/unreadable remote)
+    vi.mocked(filesApi.planTextSave).mockRejectedValueOnce({
+      code: 'editorDocumentExpired',
+      message: 'expired',
+      hostKey: null,
+    });
+    vi.mocked(filesApi.openText).mockRejectedValueOnce({
+      code: 'notFound',
+      message: 'Remote file deleted.',
+      hostKey: null,
+    });
+
+    await act(async () => {
+      const plan = await result.current.prepareSave(tabId, session);
+      expect(plan).toBeNull();
+    });
+    expect(result.current.documents[0]).toMatchObject({
+      editState: 'saveFailed',
+      authorityExpired: true,
+      staleRevision: true,
+      editDocumentId: null,
+      draftText: 'unsaved-work\n',
+      dirty: true,
+    });
+    expect(result.current.documents[0]?.editError).toMatch(/Remote file deleted/i);
+
+    // Concurrent edit while retry openText is in flight MUST safely discard newly acquired fresh ID
+    let resolveConcurrentOpen!: (doc: RemoteTextDocument) => void;
+    vi.mocked(filesApi.openText).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveConcurrentOpen = resolve;
+        }),
+    );
+    let concurrentSavePromise!: Promise<FileOperationPlan | null>;
+    await act(async () => {
+      concurrentSavePromise = result.current.prepareSave(tabId, session);
+    });
+    await act(async () => {
+      result.current.updateEditableBuffer(tabId, 'unsaved-work-v2\n');
+      resolveConcurrentOpen(
+        makeRemoteTextDoc('ed-c-abandoned', '/etc/ttl-c.conf', 'orig\n', session, {
+          originalBytes: 5,
+          contentSha256: shaC,
+        }),
+      );
+    });
+    expect(await concurrentSavePromise).toBeNull();
+    expect(filesApi.discardTextDocument).toHaveBeenCalledWith(
+      { hostId: session.hostId, hostSessionId: session.hostSessionId, id: session.id },
+      'ed-c-abandoned',
+    );
+    expect(result.current.documents[0]).toMatchObject({
+      draftText: 'unsaved-work-v2\n',
+      dirty: true,
+      authorityExpired: true,
+    });
+
+    // Retry Save once remote file returns -> succeeds into Save Diff Review
+    vi.mocked(filesApi.openText).mockResolvedValueOnce(
+      makeRemoteTextDoc('ed-c-recovered', '/etc/ttl-c.conf', 'orig\n', session, {
+        originalBytes: 5,
+        contentSha256: shaC,
+      }),
+    );
+    vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
+      makePlan('plan-c-ok', '/etc/ttl-c.conf', session),
+    );
+    await act(async () => {
+      const retryPlan = await result.current.prepareSave(tabId, session);
+      expect(retryPlan?.id).toBe('plan-c-ok');
+    });
+    expect(result.current.documents[0]).toMatchObject({
+      editDocumentId: 'ed-c-recovered',
+      authorityExpired: false,
+      staleRevision: false,
+      editState: 'savePreparation',
+      draftText: 'unsaved-work-v2\n',
+    });
+  });
 });

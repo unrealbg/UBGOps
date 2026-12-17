@@ -51,6 +51,9 @@ pub struct RemoteTextDocument {
     pub newline: TextNewline,
     pub bom: bool,
     pub max_bytes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub content_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

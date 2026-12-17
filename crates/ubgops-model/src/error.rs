@@ -30,6 +30,7 @@ pub enum ErrorCode {
     SftpDenied,
     SftpProtocol,
     FilePolicy,
+    EditorDocumentExpired,
     LocalAccess,
     Transfer,
     OutcomeUnknown,

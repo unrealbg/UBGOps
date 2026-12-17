@@ -1526,4 +1526,266 @@ describe('02B.5 Detachable Native Secondary Monaco Windows regressions', () => {
     expect(regRef.documents[0]!.draftText).toBe('edited-unsynced\n');
     expect(coord.physicalCreateCount).toBe(1);
   });
+
+  it('12. preserves user viewMode across tab switches per recoveryId and retries expired authority cleanly in Panel + Detached window', async () => {
+    // Part A: Per-recoveryId auto-switch guard in ReadOnlyEditorPanel (Refinement #2)
+    const shaA = 'a'.repeat(64);
+    const shaB = 'b'.repeat(64);
+    function PanelRecoveryViewModeHarness() {
+      const reg = useReadOnlyEditor();
+      const sftp = useMemo(() => makeSftpSession('host-p', 'hs-p', 'sftp-p'), []);
+      const hostTabs = reg.documents.filter((d) => d.hostId === 'host-p');
+      const activeTab =
+        hostTabs.find((t) => t.id === reg.activeByHost['host-p']) ?? hostTabs[0] ?? null;
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() => {
+              void reg.openEditableDocument(sftp, '/etc/tab-a.conf');
+            }}
+          >
+            open-a
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void reg.openEditableDocument(sftp, '/etc/tab-b.conf');
+            }}
+          >
+            open-b
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (activeTab) {
+                reg.updateEditableBuffer(activeTab.id, 'edited-a\n');
+              }
+            }}
+          >
+            edit-active
+          </button>
+          <ReadOnlyEditorPanel
+            hostDisplayName="Host P"
+            tabs={hostTabs}
+            totalOpenCount={reg.documents.length}
+            activeTab={activeTab}
+            pendingOpens={[]}
+            error={null}
+            hostConnected={true}
+            onSelectTab={(id) => reg.selectDocument('host-p', id)}
+            onCloseTab={(id) => {
+              reg.closeDocument(id, { confirmDiscard: true });
+            }}
+            onCloseAllHostTabs={() => {
+              reg.closeHostDocuments('host-p', { confirmDiscard: true });
+            }}
+            onCancelPending={() => undefined}
+            onDismissError={() => undefined}
+            onBrowseFiles={() => undefined}
+            onPrepareSave={(id) => reg.prepareSave(id, sftp)}
+            onCancelSaveApproval={(id) => {
+              void reg.cancelSavePreparation(id);
+            }}
+            onApproveSave={(id) => reg.executeSave(id, sftp)}
+          />
+        </div>
+      );
+    }
+
+    vi.mocked(filesApi.openText)
+      .mockResolvedValueOnce({
+        ...makeEditableDoc('ed-p-a1', 'host-p', 'hs-p', 'sftp-p', '/etc/tab-a.conf', 'a=1\n'),
+        contentSha256: shaA,
+      })
+      .mockResolvedValueOnce({
+        ...makeEditableDoc('ed-p-b1', 'host-p', 'hs-p', 'sftp-p', '/etc/tab-b.conf', 'b=1\n'),
+        contentSha256: shaB,
+      });
+
+    const panelView = render(
+      <ReadOnlyEditorProvider>
+        <PanelRecoveryViewModeHarness />
+      </ReadOnlyEditorProvider>,
+    );
+
+    fireEvent.click(screen.getByText('open-a'));
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /tab-a\.conf/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('open-b'));
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /tab-b\.conf/i })).toBeInTheDocument();
+    });
+
+    // Select Tab A, dirty it, trigger expired Case (b) -> auto-switches to 'recovery' once
+    fireEvent.click(screen.getByRole('tab', { name: /tab-a\.conf/i }));
+    fireEvent.click(screen.getByText('edit-active'));
+
+    vi.mocked(filesApi.planTextSave).mockRejectedValueOnce({
+      code: 'editorDocumentExpired',
+      message: 'expired',
+      hostKey: null,
+    });
+    vi.mocked(filesApi.openText).mockResolvedValueOnce({
+      ...makeEditableDoc('ed-p-a2', 'host-p', 'hs-p', 'sftp-p', '/etc/tab-a.conf', 'a=remote\n'),
+      contentSha256: 'c'.repeat(64),
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('view-mode-recovery-button')).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    // User manually switches Tab A back to 'Editor', switches to Tab B, then returns to Tab A
+    fireEvent.click(screen.getByRole('button', { name: 'Editor' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Editor' })).toHaveAttribute('aria-pressed', 'true');
+    });
+    fireEvent.click(screen.getByRole('tab', { name: /tab-b\.conf/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /tab-a\.conf/i }));
+    // Flush microtasks to verify auto-switch does NOT yank user back to recovery
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('button', { name: 'Editor' })).toHaveAttribute('aria-pressed', 'true');
+    panelView.unmount();
+
+    // Part B: Detached window Case (a), >3s / <15s SAVE_PREPARE_ACK_TIMEOUT_MS, Case (b), and Case (c) + retry
+    const coord = new InMemoryDetachedCoordinatorTransport();
+    const sftpDet = makeSftpSession('host-a', 'hs-host-a', 'sftp-host-a');
+    vi.mocked(filesApi.openText).mockResolvedValueOnce({
+      ...makeEditableDoc('ed-det-1', 'host-a', 'hs-host-a', 'sftp-host-a', '/etc/app.conf', 'v=1\n'),
+      contentSha256: shaA,
+    });
+
+    let regRef!: ReturnType<typeof useReadOnlyEditor>;
+    let bridgeRef!: ReturnType<typeof useDetachedEditorBridge>;
+    render(
+      <ReadOnlyEditorProvider>
+        <DualWindowHarness
+          coord={coord}
+          hostId="host-a"
+          allowDetachedMount={true}
+          onRegistry={(r) => {
+            regRef = r;
+          }}
+          onBridge={(b) => {
+            bridgeRef = b;
+          }}
+        />
+      </ReadOnlyEditorProvider>,
+    );
+
+    await act(async () => {
+      await regRef.openEditableDocument(sftpDet, '/etc/app.conf');
+    });
+    let detachP!: Promise<boolean>;
+    act(() => {
+      detachP = bridgeRef.requestDetach('host-a');
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('main-pane')).toHaveAttribute('data-phase', 'detached');
+    });
+    expect(await detachP).toBe(true);
+
+    const detachedPane = screen.getByTestId('detached-pane');
+    const detachedInput = within(detachedPane).getByRole('textbox');
+    fireEvent.change(detachedInput, { target: { value: 'v=detached-edit\n' } });
+
+    // Detached Case (a) taking 4.5s (>3s BARRIER_ACK_TIMEOUT_MS, <15s SAVE_PREPARE_ACK_TIMEOUT_MS)
+    vi.useFakeTimers();
+    let resolveSlowReacquire!: (doc: RemoteTextDocument) => void;
+    vi.mocked(filesApi.planTextSave)
+      .mockRejectedValueOnce({
+        code: 'editorDocumentExpired',
+        message: 'expired',
+        hostKey: null,
+      })
+      .mockResolvedValueOnce(
+        makeEditPlan('plan-det-a', 'host-a', 'hs-host-a', 'sftp-host-a', '/etc/app.conf'),
+      );
+    vi.mocked(filesApi.openText).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSlowReacquire = resolve;
+        }),
+    );
+
+    const saveBtn = within(detachedPane).getByRole('button', { name: 'Save' });
+    fireEvent.click(saveBtn);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_500);
+    });
+    // Still safely awaiting without false 3s timeout error!
+    expect(within(detachedPane).queryByText(/did not acknowledge state synchronization/i)).toBeNull();
+    expect(within(detachedPane).getByRole('button', { name: 'Save' })).toBeDisabled();
+
+    await act(async () => {
+      resolveSlowReacquire({
+        ...makeEditableDoc('ed-det-2', 'host-a', 'hs-host-a', 'sftp-host-a', '/etc/app.conf', 'v=1\n'),
+        contentSha256: shaA,
+      });
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    vi.useRealTimers();
+
+    await waitFor(() => {
+      expect(regRef.documents[0]?.savePlan?.plan.id).toBe('plan-det-a');
+    });
+    expect(within(detachedPane).queryByText(/did not acknowledge state synchronization/i)).toBeNull();
+
+    // Cancel diff modal cleanly (discardEditorPlan returns true) and verify fresh authority is retained
+    vi.mocked(filesApi.discardEditorPlan).mockResolvedValueOnce(true);
+    const cancelReviewBtn = within(detachedPane).queryByRole('button', { name: /cancel/i });
+    if (cancelReviewBtn) {
+      fireEvent.click(cancelReviewBtn);
+      await waitFor(() => {
+        expect(regRef.documents[0]?.savePlan).toBeNull();
+      });
+    } else {
+      await act(async () => {
+        await regRef.cancelSavePreparation(regRef.documents[0]!.id);
+      });
+    }
+    expect(regRef.documents[0]?.editDocumentId).toBe('ed-det-2');
+    expect(regRef.documents[0]?.authorityExpired).toBe(false);
+    expect(regRef.documents[0]?.staleRevision).toBe(false);
+
+    vi.mocked(filesApi.planTextSave).mockRejectedValueOnce({
+      code: 'editorDocumentExpired',
+      message: 'expired',
+      hostKey: null,
+    });
+    vi.mocked(filesApi.openText).mockRejectedValueOnce({
+      code: 'sftpUnavailable',
+      message: 'SFTP temporarily down.',
+      hostKey: null,
+    });
+
+    await waitFor(() => {
+      expect(within(detachedPane).getByRole('button', { name: 'Save' })).toBeEnabled();
+    });
+    fireEvent.click(within(detachedPane).getByRole('button', { name: 'Save' }));
+    await waitFor(() => {
+      expect(regRef.documents[0]?.authorityExpired).toBe(true);
+    });
+    expect(regRef.documents[0]?.draftText).toBe('v=detached-edit\n');
+    expect(within(detachedPane).getByRole('button', { name: 'Save' })).toBeEnabled();
+
+    // Retry Save in detached window -> Case (b) remote change -> ConflictRecoveryView in detached window with no bogus syncError
+    vi.mocked(filesApi.openText).mockResolvedValueOnce({
+      ...makeEditableDoc('ed-det-3', 'host-a', 'hs-host-a', 'sftp-host-a', '/etc/app.conf', 'v=remote-2\n'),
+      contentSha256: shaB,
+    });
+    fireEvent.click(within(detachedPane).getByRole('button', { name: 'Save' }));
+    await waitFor(() => {
+      expect(within(detachedPane).getByTestId('view-mode-recovery-button')).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+    });
+    expect(within(detachedPane).queryByText(/Save aborted/i)).toBeNull();
+    expect(regRef.documents[0]?.draftText).toBe('v=detached-edit\n');
+  });
 });
