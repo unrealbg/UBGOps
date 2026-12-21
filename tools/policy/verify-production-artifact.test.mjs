@@ -13,6 +13,8 @@ const REQUIRED_ASSETS = [
   'assets/json.worker-abc123.js',
   'assets/jsonMode-abc123.js',
   'assets/jsonMode-abc123.css',
+  'assets/DejaVuSansMono-abc123.woff2',
+  'assets/DejaVuSansMono-Bold-abc123.woff2',
 ];
 
 function createSyntheticArtifact({
@@ -82,6 +84,43 @@ test('verifyProductionArtifact rejects missing required Monaco/Codicon/Worker as
     assert.throws(() => verifyProductionArtifact(fx), /codiconTtf/);
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test('verifyProductionArtifact accepts shared editableModelGuard CSS chunk for Monaco styles', () => {
+  const fx = createSyntheticArtifact({ omitAsset: 'assets/MonacoViewerSurface-abc123.css' });
+  try {
+    assert.throws(() => verifyProductionArtifact(fx), /monacoSurfaceCss/);
+    const cssRel = '/assets/editableModelGuard-abc123.css';
+    writeFileSync(join(fx.distDir, 'assets', 'editableModelGuard-abc123.css'), '.monaco-editor{}');
+    writeFileSync(
+      fx.binaryPath,
+      Buffer.from(
+        ['/index.html', '/assets/index.js', ...REQUIRED_ASSETS.map((p) => '/' + p), cssRel]
+          .filter((p) => p !== '/assets/MonacoViewerSurface-abc123.css')
+          .join('\0'),
+        'utf8',
+      ),
+    );
+    const result = verifyProductionArtifact(fx);
+    assert.deepEqual(result.requiredAssetMatches.monacoSurfaceCss, [cssRel]);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test('verifyProductionArtifact rejects missing required DejaVu Sans Mono woff2 assets', () => {
+  const fxRegular = createSyntheticArtifact({ omitAsset: 'assets/DejaVuSansMono-abc123.woff2' });
+  try {
+    assert.throws(() => verifyProductionArtifact(fxRegular), /dejavuSansMonoRegularWoff2/);
+  } finally {
+    rmSync(fxRegular.root, { recursive: true, force: true });
+  }
+  const fxBold = createSyntheticArtifact({ omitAsset: 'assets/DejaVuSansMono-Bold-abc123.woff2' });
+  try {
+    assert.throws(() => verifyProductionArtifact(fxBold), /dejavuSansMonoBoldWoff2/);
+  } finally {
+    rmSync(fxBold.root, { recursive: true, force: true });
   }
 });
 

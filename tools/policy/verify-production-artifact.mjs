@@ -5,12 +5,14 @@ import { fileURLToPath } from 'node:url';
 
 const REQUIRED_ASSET_PATTERNS = [
   { key: 'monacoSurfaceJs', regex: /^\/assets\/MonacoViewerSurface-[^/]+\.js$/ },
-  { key: 'monacoSurfaceCss', regex: /^\/assets\/MonacoViewerSurface-[^/]+\.css$/ },
+  { key: 'monacoSurfaceCss', regex: /^\/assets\/(?:MonacoViewerSurface|editableModelGuard)-[^/]+\.css$/ },
   { key: 'codiconTtf', regex: /^\/assets\/codicon-[^/]+\.ttf$/ },
   { key: 'editorWorkerJs', regex: /^\/assets\/editor\.worker-[^/]+\.js$/ },
   { key: 'jsonWorkerJs', regex: /^\/assets\/json\.worker-[^/]+\.js$/ },
   { key: 'jsonModeJs', regex: /^\/assets\/jsonMode-[^/]+\.js$/ },
   { key: 'jsonModeCss', regex: /^\/assets\/jsonMode-[^/]+\.css$/ },
+  { key: 'dejavuSansMonoRegularWoff2', regex: /^\/assets\/DejaVuSansMono-(?!Bold-)[^/]+\.woff2$/ },
+  { key: 'dejavuSansMonoBoldWoff2', regex: /^\/assets\/DejaVuSansMono-Bold-[^/]+\.woff2$/ },
 ];
 
 function collectDistFiles(distDir) {

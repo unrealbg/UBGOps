@@ -577,13 +577,13 @@ describe('02B.4B Integrated Workspace Core', () => {
     vi.clearAllMocks();
   });
 
-  function renderApp() {
+  function renderApp(initialSection?: 'overview' | 'terminal' | 'files') {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } },
     });
     const view = render(
       <QueryClientProvider client={client}>
-        <App />
+        <App initialSection={initialSection} />
       </QueryClientProvider>,
     );
     return { ...view, client };
@@ -873,9 +873,8 @@ describe('02B.4B Integrated Workspace Core', () => {
   });
 
   it('8, 9, 10, 11 & 12. deduplicates SFTP, skips Terminal-only & unvisited hosts, rejects stale generations, and reacquires on reconnect with Files hidden', async () => {
-    const view = renderApp();
+    const view = renderApp('terminal');
     await userEvent.click(await screen.findByRole('button', { name: `Open ${hostA.displayName}` }));
-    await userEvent.click(screen.getByRole('button', { name: 'Terminal' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Open terminal' }));
 
     // 10. Terminal-only usage and unvisited hosts NEVER open SFTP
@@ -1110,7 +1109,8 @@ describe('02B.4B Integrated Workspace Core', () => {
   it('17. hides monitoring on Terminal-only selection and keeps a single monitoring poller when opted in', async () => {
     renderApp();
     await userEvent.click(await screen.findByRole('button', { name: `Open ${hostA.displayName}` }));
-    expect(await screen.findByRole('region', { name: 'Live monitoring' })).toBeInTheDocument();
+    expect(await screen.findByRole('region', { name: 'SSH workspace monitoring' })).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Live monitoring' })).not.toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', { name: 'Terminal' }));
     expect(screen.queryByRole('region', { name: 'Live monitoring' })).not.toBeInTheDocument();

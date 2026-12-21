@@ -1527,6 +1527,94 @@ describe('02B.5 Detachable Native Secondary Monaco Windows regressions', () => {
     expect(coord.physicalCreateCount).toBe(1);
   });
 
+  it('11b. closing a clean detached window via OS X releases clean tabs without revealing docked editor or undo banner', async () => {
+    const coord = new InMemoryDetachedCoordinatorTransport();
+    const sftpA = makeSftpSession('host-a', 'hs-a', 'sftp-a');
+    vi.mocked(filesApi.openText).mockResolvedValue(
+      makeEditableDoc('ed-clean', 'host-a', 'hs-a', 'sftp-a', '/etc/clean.conf', 'clean=1\n'),
+    );
+    const onRevealDockedEditor = vi.fn();
+
+    let regRef!: ReturnType<typeof useReadOnlyEditor>;
+    let bridgeRef!: ReturnType<typeof useDetachedEditorBridge>;
+
+    function CleanCloseHarness({ allowDetachedMount }: { allowDetachedMount: boolean }) {
+      const reg = useReadOnlyEditor();
+      const mainTransport = useMemo(() => coord.createMainTransport(), []);
+      const editorTransport = useMemo(() => coord.createEditorTransport(), []);
+      const bridge = useDetachedEditorBridge({ transport: mainTransport });
+      const panelRef = useRef<ReadOnlyEditorPanelHandle | null>(null);
+      useEffect(() => {
+        regRef = reg;
+        bridgeRef = bridge;
+      });
+      useEffect(() => {
+        bridge.registerHostContext('host-a', {
+          host: makeHost('host-a', 'Host A'),
+          hostConnected: true,
+          canMutateEditor: true,
+          sftp: sftpA,
+          currentDirectoryPath: '/etc',
+          availableFiles: [],
+          activeTransferCount: 0,
+          hasUnbypassableGuard: false,
+          panelRef,
+          onRevealFiles: vi.fn(),
+          onRevealDockedEditor,
+        });
+      }, [bridge]);
+      return (
+        <div>
+          <div
+            data-testid="clean-main-pane"
+            data-phase={bridge.phase}
+            data-notice={bridge.notice ?? ''}
+          />
+          {allowDetachedMount && (
+            <DetachedEditorApp transport={editorTransport} />
+          )}
+        </div>
+      );
+    }
+
+    const view = render(
+      <ReadOnlyEditorProvider>
+        <CleanCloseHarness allowDetachedMount={false} />
+      </ReadOnlyEditorProvider>,
+    );
+    await act(async () => {
+      await regRef.openEditableDocument(sftpA, '/etc/clean.conf');
+    });
+    expect(regRef.documents).toHaveLength(1);
+    expect(regRef.documents[0]!.dirty).toBe(false);
+
+    let detachPromise!: Promise<boolean>;
+    await act(async () => {
+      detachPromise = bridgeRef.requestDetach('host-a');
+    });
+    view.rerender(
+      <ReadOnlyEditorProvider>
+        <CleanCloseHarness allowDetachedMount={true} />
+      </ReadOnlyEditorProvider>,
+    );
+    await waitFor(async () => {
+      expect(await detachPromise).toBe(true);
+      expect(screen.getByTestId('clean-main-pane')).toHaveAttribute('data-phase', 'detached');
+    });
+    expect(onRevealDockedEditor).not.toHaveBeenCalled();
+
+    // Closing OS X when all tabs are clean must NOT pop open docked editor or show undo banner.
+    act(() => {
+      coord.emitNativeCloseRequested();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('clean-main-pane')).toHaveAttribute('data-phase', 'docked');
+    });
+    expect(onRevealDockedEditor).not.toHaveBeenCalled();
+    expect(screen.getByTestId('clean-main-pane')).toHaveAttribute('data-notice', '');
+    expect(regRef.documents).toHaveLength(0);
+  });
+
   it('12. preserves user viewMode across tab switches per recoveryId and retries expired authority cleanly in Panel + Detached window', async () => {
     // Part A: Per-recoveryId auto-switch guard in ReadOnlyEditorPanel (Refinement #2)
     const shaA = 'a'.repeat(64);
@@ -1787,5 +1875,25 @@ describe('02B.5 Detachable Native Secondary Monaco Windows regressions', () => {
     });
     expect(within(detachedPane).queryByText(/Save aborted/i)).toBeNull();
     expect(regRef.documents[0]?.draftText).toBe('v=detached-edit\n');
+  });
+
+  it('13. blocks browser reload and navigation shortcuts at window level in DetachedEditorApp', async () => {
+    const coord = new InMemoryDetachedCoordinatorTransport();
+    render(<DetachedEditorApp transport={coord.createEditorTransport()} />);
+
+    const shortcuts: KeyboardEventInit[] = [
+      { key: 'F5', code: 'F5' },
+      { key: 'F5', code: 'F5', shiftKey: true },
+      { key: 'r', code: 'KeyR', ctrlKey: true },
+      { key: 'R', code: 'KeyR', ctrlKey: true, shiftKey: true },
+      { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true },
+      { key: 'ArrowRight', code: 'ArrowRight', altKey: true },
+      { key: 'BrowserRefresh' },
+    ];
+    for (const init of shortcuts) {
+      const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+      window.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    }
   });
 });

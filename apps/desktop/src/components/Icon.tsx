@@ -30,6 +30,17 @@ const paths = {
   memory: 'M3 8h18v8H3z M7 16v3 M12 16v3 M17 16v3 M7 11h2 M12 11h2 M17 11h2',
   disk: 'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z M7 15h.01 M10 15h7 M12 9a2 2 0 1 0 0 .01',
   activity: 'M3 12h4l3-7 4 14 3-7h4',
+  upload: 'M12 16V4 M7 9l5-5 5 5 M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
+  download: 'M12 4v12 M7 11l5 5 5-5 M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
+  folderPlus: 'M3 6V4h7l2 3h9v13H3z M12 10v6 M9 13h6',
+  folderOpen: 'M3 19V5h6l2 2h8v4 M3 19l3-8h15l-3 8z',
+  trash: 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 11v6 M14 11v6',
+  edit: 'M12 20h9 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',
+  copy: 'M9 9h10v11H9z M5 15H4V4h11v1',
+  info: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z M12 16v-4 M12 8h.01',
+  filter: 'M3 5h18l-7 8v6l-4-2v-4z',
+  moreVertical: 'M12 5h.01 M12 12h.01 M12 19h.01',
+  eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
 } as const;
 
 export type IconName = keyof typeof paths;

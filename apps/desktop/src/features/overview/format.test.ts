@@ -6,6 +6,8 @@ describe('discovery formatting', () => {
     expect(bytes(null)).toBe('Unavailable');
     expect(bytes(0)).toBe('0 B');
     expect(bytes(1024 ** 3)).toBe('1 GiB');
+    expect(bytes(Math.round(1.5 * 1024 ** 3))).toBe('1.5 GiB');
+    expect(bytes(Math.round(67.1 * 1024))).toBe('67.1 KiB');
     expect(uptime(null)).toBe('Unavailable');
     expect(uptime(0)).toBe('0m');
     expect(percentage(null, 100)).toBeNull();

@@ -21,10 +21,13 @@ const mocks = vi.hoisted(() => ({
   clear: vi.fn(),
   readText: vi.fn(),
   writeText: vi.fn(),
+  refresh: vi.fn(),
   selectionAvailable: false,
+  bracketedPasteMode: false,
   xtermWrites: [] as Uint8Array[],
   xtermWriteCallbacks: [] as Array<() => void>,
   xtermDataHandlers: [] as Array<(data: string) => void>,
+  xtermSelectionHandlers: [] as Array<() => void>,
   xtermPassedKeys: [] as Array<{ key: string; code: string }>,
   xtermDisposals: 0,
 }));
@@ -82,6 +85,9 @@ vi.mock('@xterm/xterm', () => ({
     textarea: HTMLTextAreaElement | null = null;
     keyHandler: ((event: KeyboardEvent) => boolean) | null = null;
     dataHandler: ((data: string) => void) | null = null;
+    get modes() {
+      return { bracketedPasteMode: mocks.bracketedPasteMode };
+    }
     constructor(options: { cols: number; rows: number }) {
       this.cols = options.cols;
       this.rows = options.rows;
@@ -109,6 +115,13 @@ vi.mock('@xterm/xterm', () => ({
     }
     onBinary() {
       return { dispose() {} };
+    }
+    onSelectionChange(handler: () => void) {
+      mocks.xtermSelectionHandlers.push(handler);
+      return { dispose() {} };
+    }
+    refresh(start: number, end: number) {
+      mocks.refresh(start, end);
     }
     attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) {
       this.keyHandler = handler;
@@ -202,10 +215,13 @@ beforeEach(() => {
   mocks.clear.mockReset();
   mocks.readText.mockReset().mockResolvedValue('[clipboard]');
   mocks.writeText.mockReset().mockResolvedValue(undefined);
+  mocks.refresh.mockReset();
   mocks.selectionAvailable = false;
+  mocks.bracketedPasteMode = false;
   mocks.xtermWrites.length = 0;
   mocks.xtermWriteCallbacks.length = 0;
   mocks.xtermDataHandlers.length = 0;
+  mocks.xtermSelectionHandlers.length = 0;
   mocks.xtermPassedKeys.length = 0;
   mocks.xtermDisposals = 0;
 });
@@ -278,7 +294,7 @@ describe('TerminalWorkspace', () => {
     const input = await activeTerminalInput();
     const canvas = input.closest('.terminal-canvas');
     if (!canvas) throw new Error('Terminal canvas missing');
-    fireEvent.contextMenu(canvas, { clientX: 40, clientY: 40 });
+    fireEvent.contextMenu(canvas, { clientX: 40, clientY: 40, shiftKey: true });
     return screen.getByRole('menu');
   }
 
@@ -811,5 +827,121 @@ describe('TerminalWorkspace', () => {
     act(() => mocks.xtermDataHandlers[0]?.('SECOND'));
     await new Promise((resolve) => window.setTimeout(resolve, 25));
     expect(mocks.write).toHaveBeenCalledTimes(1);
+  });
+
+  test('auto-copies pointer-drag selection with Copied chip and ignores programmatic selectAll', async () => {
+    const user = userEvent.setup();
+    mocks.sessions.set('host-a', [terminal('host-a', 'terminal-a', 'Shell')]);
+    mocks.poll.mockImplementation(() => new Promise(() => {}));
+    mocks.selectionAvailable = true;
+    render(<TerminalWorkspace host={host('host-a', 'Alpha')} visible onShowOverview={() => {}} />);
+    const input = await activeTerminalInput();
+    const canvas = input.closest('.terminal-canvas');
+    if (!canvas) throw new Error('Terminal canvas missing');
+
+    // Programmatic selection change without pointer drag must NOT auto-copy.
+    act(() => {
+      mocks.xtermSelectionHandlers[0]?.();
+    });
+    expect(mocks.writeText).not.toHaveBeenCalled();
+
+    // Pointer drag selection auto-copies on pointerup and displays transient chip.
+    fireEvent.pointerDown(canvas, { button: 0 });
+    act(() => {
+      mocks.xtermSelectionHandlers[0]?.();
+    });
+    fireEvent.pointerUp(window);
+    await waitFor(() => expect(mocks.writeText).toHaveBeenCalledTimes(1));
+    expect(mocks.writeText).toHaveBeenCalledWith('[selection]');
+    expect(await screen.findByText('Copied')).toBeVisible();
+
+    // Disabling Auto-copy selection via the toolbar menu stops subsequent drag copies.
+    await user.click(screen.getByRole('button', { name: 'Terminal menu' }));
+    const autoCopyToggle = await screen.findByRole('menuitemcheckbox', { name: /Auto-copy selection/ });
+    expect(autoCopyToggle).toHaveAttribute('aria-checked', 'true');
+    await user.click(autoCopyToggle);
+
+    fireEvent.pointerDown(canvas, { button: 0 });
+    act(() => {
+      mocks.xtermSelectionHandlers[0]?.();
+    });
+    fireEvent.pointerUp(window);
+    await new Promise((resolve) => window.setTimeout(resolve, 20));
+    expect(mocks.writeText).toHaveBeenCalledTimes(1);
+  });
+
+  test('pastes clean single-line text on plain right-click and opens menu when toggled off', async () => {
+    const user = userEvent.setup();
+    mocks.sessions.set('host-a', [terminal('host-a', 'terminal-a', 'Shell')]);
+    mocks.poll.mockImplementation(() => new Promise(() => {}));
+    mocks.readText.mockResolvedValue('ls -la');
+    render(<TerminalWorkspace host={host('host-a', 'Alpha')} visible onShowOverview={() => {}} />);
+    const input = await activeTerminalInput();
+    const canvas = input.closest('.terminal-canvas');
+    if (!canvas) throw new Error('Terminal canvas missing');
+
+    fireEvent.contextMenu(canvas, { clientX: 40, clientY: 40 });
+    expect(screen.queryByRole('menu')).toBeNull();
+    await waitFor(() => expect(mocks.paste).toHaveBeenCalledWith('ls -la'));
+
+    await user.click(screen.getByRole('button', { name: 'Terminal menu' }));
+    const rightClickToggle = await screen.findByRole('menuitemcheckbox', { name: /Right-click pastes/ });
+    expect(rightClickToggle).toHaveAttribute('aria-checked', 'true');
+    await user.click(rightClickToggle);
+
+    fireEvent.contextMenu(canvas, { clientX: 40, clientY: 40 });
+    expect(screen.getByRole('menu')).toBeVisible();
+  });
+
+  test('guards multiline and bracketed-paste escape payloads behind confirmation modal', async () => {
+    const user = userEvent.setup();
+    mocks.sessions.set('host-a', [terminal('host-a', 'terminal-a', 'Shell')]);
+    mocks.poll.mockImplementation(() => new Promise(() => {}));
+    mocks.bracketedPasteMode = false;
+    mocks.readText.mockResolvedValueOnce('echo one\necho \x1b[201~two');
+    render(<TerminalWorkspace host={host('host-a', 'Alpha')} visible onShowOverview={() => {}} />);
+    const input = await activeTerminalInput();
+    const canvas = input.closest('.terminal-canvas');
+    if (!canvas) throw new Error('Terminal canvas missing');
+
+    fireEvent.contextMenu(canvas, { clientX: 40, clientY: 40 });
+    const dialog = await screen.findByRole('dialog', { name: 'Confirm multi-line paste' });
+    expect(mocks.paste).not.toHaveBeenCalled();
+    expect(within(dialog).getByText(/bracketed paste mode is inactive/i)).toBeVisible();
+    expect(within(dialog).getByText(/escape sequences were detected/i)).toBeVisible();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Paste' }));
+    await waitFor(() => expect(mocks.paste).toHaveBeenCalledWith('echo one\necho two'));
+    expect(input).toHaveFocus();
+
+    // Cancel path does not paste.
+    mocks.paste.mockClear();
+    mocks.readText.mockResolvedValueOnce('line1\nline2');
+    fireEvent.contextMenu(canvas, { clientX: 40, clientY: 40 });
+    const secondDialog = await screen.findByRole('dialog', { name: 'Confirm multi-line paste' });
+    await user.click(within(secondDialog).getByRole('button', { name: 'Cancel' }));
+    expect(mocks.paste).not.toHaveBeenCalled();
+    expect(input).toHaveFocus();
+  });
+
+  test('prevents WebView reload on F5 and Ctrl+R inside terminal while forwarding both keys to xterm', async () => {
+    mocks.sessions.set('host-a', [terminal('host-a', 'terminal-a', 'Shell')]);
+    mocks.poll.mockImplementation(() => new Promise(() => {}));
+    render(<TerminalWorkspace host={host('host-a', 'Alpha')} visible onShowOverview={() => {}} />);
+    const input = await activeTerminalInput();
+    input.focus();
+
+    const f5Event = new KeyboardEvent('keydown', { key: 'F5', code: 'F5', bubbles: true, cancelable: true });
+    input.dispatchEvent(f5Event);
+    expect(f5Event.defaultPrevented).toBe(true);
+
+    const ctrlREvent = new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', ctrlKey: true, bubbles: true, cancelable: true });
+    input.dispatchEvent(ctrlREvent);
+    expect(ctrlREvent.defaultPrevented).toBe(true);
+
+    expect(mocks.xtermPassedKeys).toEqual([
+      { key: 'F5', code: 'F5' },
+      { key: 'r', code: 'KeyR' },
+    ]);
   });
 });

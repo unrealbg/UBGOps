@@ -52,9 +52,15 @@ Application-owned terminal shortcuts are:
 | `Ctrl+Shift+T` | Open another terminal |
 | `Ctrl+Shift+W` | Close the active terminal |
 
-All other terminal key events, including `Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `Ctrl+L`, `Ctrl+R`, Tab, Shift+Tab, navigation keys, Escape, function keys, and Alt combinations, remain available to xterm and the remote application. The restrained context menu contains Copy, Paste, Select all, Clear, and Search.
+All other terminal key events, including `Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `Ctrl+L`, `Ctrl+R`, Tab, Shift+Tab, navigation keys, Escape, function keys, and Alt combinations, remain available to xterm and the remote application.
 
-Search is implemented by xterm's SearchAddon against local scrollback. Search terms never cross IPC or reach SSH. Clipboard access uses the Tauri clipboard plugin with only `read-text` and `write-text` permissions. Reads and writes happen only after the user selects Copy or Paste; focus changes never inspect the clipboard. Clipboard content is not logged or persisted.
+Pointer ergonomics default to MobaXterm-style operation while keeping explicit clipboard safety:
+- **Drag-to-copy:** Completing a left-button pointer drag selection auto-copies the selected plain text to the clipboard (when **Auto-copy selection** is enabled) and flashes a non-focus-stealing **Copied** chip. Programmatic `selectAll()` and search matches never trigger auto-copy.
+- **Plain right-click paste:** When **Right-click pastes** is enabled (default ON), a plain right-click pastes clean single-line clipboard text (<= 4 KiB) immediately.
+- **Context menu:** `Shift+Right-Click` and the compact `⋮` toolbar button open the full context menu (Copy, Paste, Select all, Clear, Search, plus local toggles for **Auto-copy selection** and **Right-click pastes**).
+- **Multiline / escape paste guard:** Payloads containing newlines (`\r` / `\n`), exceeding 4,096 UTF-8 bytes, or containing bracketed-paste escapes (`\x1b[200~` / `\x1b[201~`) open a confirmation modal showing line/byte counts, a bounded escaped preview, and a warning when remote bracketed-paste mode is inactive. Embedded bracketed-paste escapes are stripped before pasting.
+
+Typography uses bundled local `DejaVuSansMono.woff2` (Regular 400 and Bold 700, full Latin + Cyrillic + Box Drawing glyph coverage, zero external network requests) with fallback `'DejaVu Sans Mono', 'Consolas', 'Liberation Mono', monospace`, `14px` sizing, `1.18` line height, `minimumContrastRatio: 4.5`, and a high-contrast dark theme (`#060c17` background, `#eef4fb` foreground). Search is implemented by xterm's SearchAddon against local scrollback. Search terms never cross IPC or reach SSH. Clipboard access uses the Tauri clipboard plugin with only `read-text` and `write-text` permissions. Clipboard content is not logged or persisted.
 
 ## Sensitive data and diagnostics
 

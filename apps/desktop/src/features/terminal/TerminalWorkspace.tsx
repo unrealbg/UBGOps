@@ -60,6 +60,9 @@ export function TerminalWorkspace({
   const [searchText, setSearchText] = useState('');
   const [searchRequest, setSearchRequest] = useState<SearchRequest | null>(null);
   const [focusRequest, setFocusRequest] = useState<{ sessionId: string; nonce: number } | null>(null);
+  const [autoCopySelection, setAutoCopySelection] = useState(true);
+  const [rightClickPaste, setRightClickPaste] = useState(true);
+  const [menuRequest, setMenuRequest] = useState<{ sessionId: string; nonce: number } | null>(null);
   const mutationRevisions = useRef(new Map<string, number>());
   const mountedRef = useRef(true);
   const activeIdRef = useRef(activeId);
@@ -290,6 +293,20 @@ export function TerminalWorkspace({
       </button>
       <button
         type="button"
+        className="terminal-menu-trigger"
+        aria-label="Terminal menu"
+        title="Terminal menu (Shift+Right-Click)"
+        onClick={() => {
+          setMenuRequest((prev) => ({
+            sessionId: activeSession.id,
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+        }}
+      >
+        <Icon name="moreVertical" size={14} />
+      </button>
+      <button
+        type="button"
         aria-label="Close active terminal"
         title="Close terminal (Ctrl+Shift+W)"
         onClick={() => void closeTerminal(activeSession)}
@@ -463,6 +480,11 @@ export function TerminalWorkspace({
               visible={visible}
               search={session.id === activeId ? searchRequest : null}
               focusRequestNonce={focusRequest && focusRequest.sessionId === session.id ? focusRequest.nonce : 0}
+              autoCopySelection={autoCopySelection}
+              rightClickPaste={rightClickPaste}
+              menuRequestNonce={menuRequest && menuRequest.sessionId === session.id ? menuRequest.nonce : 0}
+              onToggleAutoCopySelection={() => setAutoCopySelection((current) => !current)}
+              onToggleRightClickPaste={() => setRightClickPaste((current) => !current)}
               onSession={acceptPolledSession}
               onError={reportError}
               onOpenSearch={() => setSearchOpen(true)}
@@ -473,8 +495,10 @@ export function TerminalWorkspace({
         </div>
       )}
       <div className="terminal-shortcuts" aria-label="Terminal shortcut help">
-        <span>Ctrl+Shift+C Copy</span>
-        <span>Ctrl+Shift+V Paste</span>
+        <span>Drag to copy</span>
+        <span>Right-click paste</span>
+        <span>Shift+Right-click menu</span>
+        <span>Ctrl+Shift+C/V</span>
         <span>Ctrl+Shift+F Search</span>
         <span>Ctrl+Shift+T New</span>
         <span>Ctrl+Shift+W Close</span>

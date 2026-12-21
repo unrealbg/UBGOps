@@ -174,7 +174,7 @@ describe('unified SSH workspace', () => {
       expect(JSON.stringify(useSelection.getState())).not.toContain('synthetic-file');
       expect(storage).toHaveBeenCalled();
       for (const [key, value] of storage.mock.calls) {
-        expect(key).toBe('ubgops.workspace.layout.v1');
+        expect(key).toBe('ubgops.workspace.layout.v2');
         expect(value).not.toContain('synthetic-file');
         expect(value).not.toContain(host.id);
         expect(value).not.toContain('/synthetic');
@@ -281,7 +281,8 @@ describe('unified SSH workspace', () => {
     vi.mocked(hostApi.session).mockImplementation(async (id) => ({ ...connected, hostId: id }));
     renderApp();
     await userEvent.click(await screen.findByRole('button', { name: `Open ${host.displayName}` }));
-    expect(await screen.findByRole('region', { name: 'Live monitoring' })).toBeInTheDocument();
+    expect(await screen.findByRole('region', { name: 'SSH workspace monitoring' })).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Live monitoring' })).not.toBeInTheDocument();
 
     // Terminal hides monitoring cards and System info by default.
     await userEvent.click(screen.getByRole('button', { name: 'Terminal' }));
@@ -311,7 +312,8 @@ describe('unified SSH workspace', () => {
   it('separates Overview and Terminal workspaces while keeping PTY and SFTP sessions mounted', async () => {
     renderApp();
     await userEvent.click(await screen.findByRole('button', { name: `Open ${host.displayName}` }));
-    expect(await screen.findByRole('region', { name: 'Live monitoring' })).toBeInTheDocument();
+    expect(await screen.findByRole('region', { name: 'SSH workspace monitoring' })).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Live monitoring' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'System info' })).toBeInTheDocument();
 
     await userEvent.click(await screen.findByRole('button', { name: 'Open terminal' }));
@@ -340,23 +342,24 @@ describe('unified SSH workspace', () => {
     expect(screen.queryByRole('region', { name: 'Live monitoring' })).not.toBeInTheDocument();
     expect(screen.getByTestId(`${host.id}-pty`)).toBe(terminalNode);
 
-    // Returning to Overview restores monitoring and System info without remounting PTY/SFTP.
+    // Returning to Overview restores bottom monitoring strip and System info without remounting PTY/SFTP.
     await userEvent.click(
       within(screen.getByRole('navigation', { name: 'Host navigation' })).getByRole('button', {
         name: 'Overview',
       }),
     );
-    expect(screen.getByRole('region', { name: 'Live monitoring' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'SSH workspace monitoring' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'System info' })).toBeInTheDocument();
     expect(screen.getByTestId(`${host.id}-pty`)).toBe(terminalNode);
     expect(terminalApi.open).toHaveBeenCalledOnce();
     expect(filesApi.open).toHaveBeenCalledOnce();
   });
 
-  it('renders Live monitoring above active Terminal on connected Overview and toggles System info without interrupting PTY scrollback', async () => {
+  it('renders bottom SSH workspace monitoring strip on connected Overview and toggles System info without interrupting PTY scrollback', async () => {
     renderApp();
     await userEvent.click(await screen.findByRole('button', { name: `Open ${host.displayName}` }));
-    expect(await screen.findByRole('region', { name: 'Live monitoring' })).toBeInTheDocument();
+    expect(await screen.findByRole('region', { name: 'SSH workspace monitoring' })).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Live monitoring' })).not.toBeInTheDocument();
     await userEvent.click(await screen.findByRole('button', { name: 'Open terminal' }));
     const terminalNode = await screen.findByTestId(`${host.id}-pty`);
     const ptyInput = screen.getByRole('textbox', { name: 'Synthetic Shell' });
@@ -1187,7 +1190,163 @@ describe('workspace flows', () => {
     expect(shellRoot).not.toHaveClass('app-shell--workspace-focus');
     await userEvent.selectOptions(screen.getByLabelText('Select a host'), secondHost.id);
     expect(shellRoot).not.toHaveClass('app-shell--workspace-focus');
-    expect(screen.getByText('Program.cs')).not.toBeVisible();
+    const hiddenTab = document.querySelector('.readonly-tab-name');
+    expect(hiddenTab).toHaveTextContent('Program.cs');
+    expect(hiddenTab).not.toBeVisible();
     expect(screen.queryByRole('tab', { name: /Program\.cs/ })).not.toBeInTheDocument();
+  });
+
+  it('suppresses native browser context menu outside editable fields while preserving inputs and textareas', async () => {
+    renderApp();
+    const shell = await screen.findByRole('main');
+    const shellMenuEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    shell.dispatchEvent(shellMenuEvent);
+    expect(shellMenuEvent.defaultPrevented).toBe(true);
+
+    const input = document.createElement('input');
+    const textarea = document.createElement('textarea');
+    shell.append(input, textarea);
+    try {
+      const inputEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      input.dispatchEvent(inputEvent);
+      expect(inputEvent.defaultPrevented).toBe(false);
+
+      const textareaEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      textarea.dispatchEvent(textareaEvent);
+      expect(textareaEvent.defaultPrevented).toBe(false);
+    } finally {
+      input.remove();
+      textarea.remove();
+    }
+  });
+
+  it('blocks browser reload and navigation shortcuts globally while refreshing active SFTP directory on F5 outside terminal and Monaco', async () => {
+    const nested = '/synthetic/nested';
+    vi.mocked(hostApi.list).mockResolvedValue([host]);
+    vi.mocked(hostApi.session).mockResolvedValue(connected);
+    vi.mocked(terminalApi.open).mockImplementation(async (id, size) => ({
+      id: `${id}-pty`,
+      hostId: id,
+      hostSessionId: connected.hostSessionId!,
+      label: 'Shell',
+      size,
+      state: 'open',
+      error: null,
+    }));
+    vi.mocked(filesApi.open).mockImplementation(async (id) => ({
+      id: `${id}-sftp`,
+      hostId: id,
+      hostSessionId: connected.hostSessionId!,
+      protocolVersion: 3,
+      rootPath: '/synthetic',
+      extensions: [],
+      limits: {
+        maxPacketBytes: '262144',
+        maxReadBytes: '65536',
+        maxWriteBytes: '65536',
+        maxOpenHandles: '64',
+        clientChunkBytes: '65536',
+        listingEntryCap: 5000,
+      },
+      observationRevision: 3,
+    }));
+    vi.mocked(filesApi.list).mockImplementation(async (session, path) => ({
+      hostId: session.hostId,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries:
+        path === nested
+          ? [
+              {
+                name: 'app.conf',
+                displayName: 'app.conf',
+                path: `${nested}/app.conf`,
+                kind: 'file',
+                sizeBytes: '42',
+                modifiedAt: null,
+                permissions: '-rw-r--r--',
+                uid: null,
+                gid: null,
+              },
+            ]
+          : [],
+    }));
+
+    renderApp();
+    await userEvent.click(await screen.findByRole('button', { name: `Open ${host.displayName}` }));
+    const addressInput = await screen.findByLabelText('Remote path');
+    await userEvent.clear(addressInput);
+    await userEvent.type(addressInput, `${nested}{Enter}`);
+    await screen.findByText('app.conf');
+
+    const shortcuts: KeyboardEventInit[] = [
+      { key: 'F5', code: 'F5' },
+      { key: 'F5', code: 'F5', shiftKey: true },
+      { key: 'r', code: 'KeyR', ctrlKey: true },
+      { key: 'р', code: 'KeyR', ctrlKey: true },
+      { key: 'R', code: 'KeyR', ctrlKey: true, shiftKey: true },
+      { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true },
+      { key: 'ArrowRight', code: 'ArrowRight', altKey: true },
+      { key: 'BrowserRefresh' },
+      { key: 'BrowserBack' },
+      { key: 'BrowserForward' },
+    ];
+    for (const init of shortcuts) {
+      const ev = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+      window.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(true);
+    }
+
+    // Window-level F5 (document.body focus) refreshes the active nested SFTP directory without resetting to root.
+    vi.mocked(filesApi.list).mockClear();
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    const f5Window = new KeyboardEvent('keydown', {
+      key: 'F5',
+      code: 'F5',
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(f5Window);
+    expect(f5Window.defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(filesApi.list).toHaveBeenCalledWith(expect.objectContaining({ id: `${host.id}-sftp` }), nested),
+    );
+    expect(screen.getByLabelText('Remote path')).toHaveValue(nested);
+
+    // F5 / Ctrl+R inside .xterm or .monaco-editor and Ctrl+R inside <input> block reload without refreshing SFTP.
+    const shell = screen.getByRole('main');
+    const xterm = document.createElement('div');
+    xterm.className = 'xterm';
+    const xtermInput = document.createElement('textarea');
+    xtermInput.className = 'xterm-helper-textarea';
+    xterm.append(xtermInput);
+    const monaco = document.createElement('div');
+    monaco.className = 'monaco-editor';
+    const monacoInput = document.createElement('textarea');
+    monaco.append(monacoInput);
+    const field = document.createElement('input');
+    shell.append(xterm, monaco, field);
+    try {
+      vi.mocked(filesApi.list).mockClear();
+      for (const [el, init] of [
+        [xtermInput, { key: 'F5', code: 'F5' }],
+        [xtermInput, { key: 'r', code: 'KeyR', ctrlKey: true }],
+        [monacoInput, { key: 'F5', code: 'F5' }],
+        [monacoInput, { key: 'r', code: 'KeyR', ctrlKey: true }],
+        [field, { key: 'r', code: 'KeyR', ctrlKey: true }],
+      ] as const) {
+        const ev = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+        el.dispatchEvent(ev);
+        expect(ev.defaultPrevented).toBe(true);
+      }
+      expect(filesApi.list).not.toHaveBeenCalled();
+    } finally {
+      xterm.remove();
+      monaco.remove();
+      field.remove();
+    }
   });
 });

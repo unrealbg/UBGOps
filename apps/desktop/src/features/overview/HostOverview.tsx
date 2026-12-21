@@ -203,13 +203,6 @@ export function HostOverview({
           </Notice>
         )}
 
-        <LiveMonitoring
-          hostId={host.id}
-          hostSessionId={session.hostSessionId}
-          connected
-          visible={monitoringVisible}
-          compact
-        />
         {hostActionModal}
 
         {systemInfoOpen && (

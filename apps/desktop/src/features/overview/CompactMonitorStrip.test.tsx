@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { act, render, screen } from '@testing-library/react';
-import type { HostMonitorSample } from '@ubgops/protocol';
+import type { DiscoverySnapshot, HostMonitorSample } from '@ubgops/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CompactMonitorStrip } from './CompactMonitorStrip';
 import { LiveMonitoring } from './LiveMonitoring';
@@ -13,10 +13,23 @@ vi.mock('../../api/client', () => ({
 
 const props = { hostId: 'host-a', hostSessionId: 'session-a', connected: true, visible: true };
 function sample(overrides: Partial<HostMonitorSample> = {}): HostMonitorSample {
-  return { hostId: 'host-a', hostSessionId: 'session-a', observedAt: new Date().toISOString(),
-    cpuUsagePercent: 0, memoryUsedBytes: 0, memoryTotalBytes: 100,
-    rootUsedBytes: 0, rootTotalBytes: 100, swapUsedBytes: 0, swapTotalBytes: 0,
-    networkRxBytesPerSecond: 0, networkTxBytesPerSecond: 0, diskIo: null, warnings: [], ...overrides };
+  return {
+    hostId: 'host-a',
+    hostSessionId: 'session-a',
+    observedAt: new Date().toISOString(),
+    cpuUsagePercent: 0,
+    memoryUsedBytes: 0,
+    memoryTotalBytes: 100,
+    rootUsedBytes: 0,
+    rootTotalBytes: 100,
+    swapUsedBytes: 0,
+    swapTotalBytes: 0,
+    networkRxBytesPerSecond: 0,
+    networkTxBytesPerSecond: 0,
+    diskIo: null,
+    warnings: [],
+    ...overrides,
+  };
 }
 async function flush() { await act(async () => { await Promise.resolve(); }); }
 async function advance(ms: number) { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); }
@@ -39,7 +52,7 @@ describe('compact monitoring ownership and cadence', () => {
     await flush();
     expect(mocks.sample).toHaveBeenCalledTimes(1);
     await act(async () => { finish(sample({ cpuUsagePercent: 17 })); });
-    expect(screen.getByText(/^CPU/)).toHaveTextContent('17.0%');
+    expect(screen.getByRole('region', { name: 'SSH workspace monitoring' })).toHaveTextContent('CPU17.0%');
     view.rerender(<LiveMonitoring {...props} />);
     await flush();
     expect(mocks.sample).toHaveBeenCalledTimes(2);
@@ -92,45 +105,54 @@ describe('compact monitoring ownership and cadence', () => {
   });
 
   it('distinguishes valid zeros, unavailable metrics and stale observations', async () => {
-    mocks.sample.mockResolvedValue(sample({ observedAt: '2026-10-22T11:59:40Z', memoryUsedBytes: null,
-      warnings: [{ code: 'discovery', message: 'memory unavailable', hostKey: null }] }));
+    mocks.sample.mockResolvedValue(sample({
+      observedAt: '2026-10-22T11:59:40Z',
+      memoryUsedBytes: null,
+      warnings: [{ code: 'discovery', message: 'memory unavailable', hostKey: null }],
+    }));
     render(<CompactMonitorStrip {...props} />);
     await flush();
-    expect(screen.getByText(/Stale · Updated 20 seconds ago/)).toBeInTheDocument();
-    expect(screen.getByText(/^CPU/)).toHaveTextContent('CPU 0.0%');
-    expect(screen.getByText(/^RAM/)).toHaveTextContent('RAM Unavailable');
-    expect(screen.getByText(/^Root/)).toHaveTextContent('Root 0.0%');
-    expect(screen.getByText(/^RX/)).toHaveTextContent('RX 0 B/s');
-    expect(screen.getByText(/^TX/)).toHaveTextContent('TX 0 B/s');
+    const bar = screen.getByRole('region', { name: 'SSH workspace monitoring' });
+    expect(bar.getAttribute('title')).toMatch(/Stale · Updated 20 seconds ago/);
+    expect(bar).toHaveTextContent('CPU0.0%');
+    expect(bar).toHaveTextContent('RAMn/a');
+    expect(bar).toHaveTextContent('/:0%');
+    expect(bar).toHaveTextContent('↑ 0 B/s');
+    expect(bar).toHaveTextContent('↓ 0 B/s');
   });
 
   it('reports missing first measurements separately from failures and recovers', async () => {
-    mocks.sample.mockRejectedValueOnce(new Error('synthetic failure')).mockResolvedValueOnce(sample({ cpuUsagePercent: null, networkRxBytesPerSecond: null }));
+    mocks.sample
+      .mockRejectedValueOnce(new Error('synthetic failure'))
+      .mockResolvedValueOnce(sample({ cpuUsagePercent: null, networkRxBytesPerSecond: null }));
     render(<CompactMonitorStrip {...props} />);
     await flush();
     expect(screen.getByText('Monitoring unavailable')).toBeInTheDocument();
     expect(screen.getByText('Monitoring failed.')).toBeInTheDocument();
     await advance(5_000);
-    expect(screen.getByText(/^CPU/)).toHaveTextContent('Warming up');
-    expect(screen.getByText(/^RX/)).toHaveTextContent('Warming up');
+    const bar = screen.getByRole('region', { name: 'SSH workspace monitoring' });
+    expect(bar).toHaveTextContent('CPU…');
+    expect(bar).toHaveTextContent('↓ …');
     expect(screen.queryByText('Monitoring failed.')).not.toBeInTheDocument();
   });
 
   it('never publishes old host/session responses and clears metrics on disconnect', async () => {
     let finish!: (value: HostMonitorSample) => void;
-    mocks.sample.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+    mocks.sample
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
       .mockImplementation(async (hostId, hostSessionId) => sample({ hostId, hostSessionId, cpuUsagePercent: 7 }));
     const view = render(<CompactMonitorStrip {...props} />);
     await flush();
     view.rerender(<CompactMonitorStrip {...props} hostId="host-b" hostSessionId="session-b" />);
     await flush();
     await act(async () => { finish(sample({ cpuUsagePercent: 99 })); });
-    expect(screen.getByText(/^CPU/)).toHaveTextContent('7.0%');
-    expect(screen.queryByText('99.0%')).not.toBeInTheDocument();
+    const bar = screen.getByRole('region', { name: 'SSH workspace monitoring' });
+    expect(bar).toHaveTextContent('CPU7.0%');
+    expect(bar).not.toHaveTextContent('99.0%');
     view.rerender(<CompactMonitorStrip {...props} hostId="host-b" hostSessionId="session-b" connected={false} />);
     await advance(10_000);
     expect(screen.getByText('Disconnected')).toBeInTheDocument();
-    expect(screen.queryByText('7.0%')).not.toBeInTheDocument();
+    expect(bar).not.toHaveTextContent('7.0%');
     expect(mocks.sample).toHaveBeenCalledTimes(2);
   });
 
@@ -138,10 +160,58 @@ describe('compact monitoring ownership and cadence', () => {
     mocks.sample.mockResolvedValue(sample({ hostSessionId: 'wrong-session', cpuUsagePercent: 91 }));
     const view = render(<CompactMonitorStrip {...props} />);
     await flush();
-    expect(screen.queryByText('91.0%')).not.toBeInTheDocument();
-    expect(screen.getByText(/^CPU/)).toHaveTextContent('Warming up');
+    const bar = screen.getByRole('region', { name: 'SSH workspace monitoring' });
+    expect(bar).not.toHaveTextContent('91.0%');
+    expect(bar).toHaveTextContent('CPU…');
     view.unmount();
     await advance(20_000);
+    expect(mocks.sample).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders dense MobaXterm metrics with tooltip freshness and >=80% warning highlights', async () => {
+    const discovery: DiscoverySnapshot = {
+      hostname: 'edge-01',
+      os: 'Ubuntu',
+      osVersion: '24.04',
+      kernel: '6.8.0',
+      architecture: 'x86_64',
+      uptimeSeconds: 185_400,
+      loadOne: 0.42,
+      memoryTotalBytes: 2 * 1024 ** 3,
+      memoryUsedBytes: 1.5 * 1024 ** 3,
+      rootTotalBytes: 100 * 1024 ** 3,
+      rootUsedBytes: 85 * 1024 ** 3,
+      observedAt: new Date().toISOString(),
+      warnings: [],
+    };
+    mocks.sample.mockResolvedValue(sample({
+      cpuUsagePercent: 18.4,
+      memoryTotalBytes: 2 * 1024 ** 3,
+      memoryUsedBytes: 1.7 * 1024 ** 3,
+      swapTotalBytes: 1024 ** 3,
+      swapUsedBytes: 128 * 1024 ** 2,
+      rootTotalBytes: 100 * 1024 ** 3,
+      rootUsedBytes: 85 * 1024 ** 3,
+      networkRxBytesPerSecond: 2048,
+      networkTxBytesPerSecond: 4096,
+    }));
+
+    render(<CompactMonitorStrip {...props} discovery={discovery} hostLabel="Edge Gateway" />);
+    await flush();
+
+    const bar = screen.getByRole('region', { name: 'SSH workspace monitoring' });
+    expect(bar).toHaveTextContent('edge-01');
+    expect(bar).toHaveTextContent('CPU18.4%');
+    expect(bar).toHaveTextContent('1.7 GiB / 2 GiB (85%)');
+    expect(bar).toHaveTextContent('Swap13%');
+    expect(bar).toHaveTextContent('↑ 4 KiB/s');
+    expect(bar).toHaveTextContent('↓ 2 KiB/s');
+    expect(bar).toHaveTextContent('/:85%');
+    expect(bar).toHaveTextContent('Up2d 3h');
+    expect(bar).toHaveTextContent('Load0.42');
+    expect(bar.getAttribute('title')).toMatch(/Updated \d+ seconds? ago/);
+    expect(bar.querySelectorAll('.compact-monitor-item--warn').length).toBe(2);
+    expect(bar.querySelectorAll('.compact-microbar').length).toBe(3);
     expect(mocks.sample).toHaveBeenCalledTimes(1);
   });
 });

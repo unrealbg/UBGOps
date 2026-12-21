@@ -3,7 +3,7 @@ export function bytes(value: number | null): string {
   if (value === 0) return '0 B';
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
   const index = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1);
-  return `${(value / 1024 ** index).toLocaleString(undefined, { maximumFractionDigits: index > 0 ? 1 : 0 })} ${units[index]}`;
+  return `${(value / 1024 ** index).toLocaleString('en-US', { maximumFractionDigits: index > 0 ? 1 : 0 })} ${units[index]}`;
 }
 
 export function uptime(value: number | null): string {

@@ -972,4 +972,401 @@ describe('Files workspace boundaries', () => {
       expect(registryHandle.hasActiveEditAuthority(session, '/home/test/данни.bin')).toBe(false),
     );
   });
+
+  it('sorts directories before files regardless of sort direction and renders inline SVG file-type icons', async () => {
+    vi.mocked(filesApi.list).mockImplementation(async (owner, path) => ({
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries: [
+        { name: 'alpha.txt', displayName: 'alpha.txt', path: `${path}/alpha.txt`, kind: 'file', sizeBytes: '12', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+        { name: 'zeta-dir', displayName: 'zeta-dir', path: `${path}/zeta-dir`, kind: 'directory', sizeBytes: null, modifiedAt: null, permissions: '0755', uid: 1000, gid: 1000 },
+        { name: 'deploy.sh', displayName: 'deploy.sh', path: `${path}/deploy.sh`, kind: 'file', sizeBytes: '40', modifiedAt: null, permissions: '0755', uid: 1000, gid: 1000 },
+        { name: 'beta-dir', displayName: 'beta-dir', path: `${path}/beta-dir`, kind: 'directory', sizeBytes: null, modifiedAt: null, permissions: '0755', uid: 1000, gid: 1000 },
+      ],
+    }));
+
+    const { container } = renderFiles();
+    await screen.findByDisplayValue('/home/test');
+
+    const names = () =>
+      Array.from(container.querySelectorAll('tbody tr:not(.files-parent-row) .file-name-label')).map(
+        (node) => node.textContent,
+      );
+    expect(names()).toEqual(['beta-dir', 'zeta-dir', 'alpha.txt', 'deploy.sh']);
+
+    // Reverse name sort keeps folders pinned above files.
+    await userEvent.click(screen.getByRole('button', { name: 'Name' }));
+    expect(names()).toEqual(['zeta-dir', 'beta-dir', 'deploy.sh', 'alpha.txt']);
+
+    expect(container.querySelector('svg[data-file-icon-kind="folder"]')).not.toBeNull();
+    expect(container.querySelector('svg[data-file-icon-kind="text"]')).not.toBeNull();
+    expect(container.querySelector('svg[data-file-icon-kind="shell"]')).not.toBeNull();
+  });
+
+  it('offers inline Download prompt on double-clicking oversized, binary, or filePolicy-rejected files', async () => {
+    vi.mocked(filesApi.list).mockImplementation(async (owner, path) => ({
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries: [
+        { name: 'backup.tar.gz', displayName: 'backup.tar.gz', path: `${path}/backup.tar.gz`, kind: 'file', sizeBytes: '2048', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+        { name: 'huge.log', displayName: 'huge.log', path: `${path}/huge.log`, kind: 'file', sizeBytes: String(2 * 1024 * 1024), modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+        { name: 'secret.txt', displayName: 'secret.txt', path: `${path}/secret.txt`, kind: 'file', sizeBytes: '16', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+      ],
+    }));
+    vi.mocked(filesApi.openText).mockRejectedValueOnce({
+      code: 'filePolicy',
+      message: 'Binary NUL bytes are not supported in the inline editor.',
+      hostKey: null,
+    });
+
+    renderFiles();
+    await screen.findByDisplayValue('/home/test');
+
+    // Archive file triggers client-side binary prompt with Try opening as text option.
+    const archiveRow = screen.getByRole('button', { name: 'backup.tar.gz' }).closest('tr')!;
+    fireEvent.doubleClick(archiveRow);
+    const archivePrompt = await screen.findByTestId('files-binary-prompt');
+    expect(archivePrompt).toHaveTextContent(/binary or archive/i);
+    expect(within(archivePrompt).getByRole('button', { name: 'Download…' })).toBeVisible();
+    expect(within(archivePrompt).getByRole('button', { name: 'Try opening as text' })).toBeVisible();
+    expect(filesApi.openText).not.toHaveBeenCalled();
+
+    // Oversized file triggers prompt without Try opening as text.
+    const hugeRow = screen.getByRole('button', { name: 'huge.log' }).closest('tr')!;
+    fireEvent.doubleClick(hugeRow);
+    const hugePrompt = await screen.findByTestId('files-binary-prompt');
+    expect(hugePrompt).toHaveTextContent(/exceeds the 1 MiB/i);
+    expect(within(hugePrompt).queryByRole('button', { name: 'Try opening as text' })).toBeNull();
+
+    // Backend filePolicy rejection falls back to inline Download prompt.
+    const textRow = screen.getByRole('button', { name: 'secret.txt' }).closest('tr')!;
+    fireEvent.doubleClick(textRow);
+    await waitFor(() => expect(filesApi.openText).toHaveBeenCalledWith(session, '/home/test/secret.txt'));
+    const policyPrompt = await screen.findByTestId('files-binary-prompt');
+    expect(policyPrompt).toHaveTextContent(/Binary NUL bytes/i);
+    expect(within(policyPrompt).getByRole('button', { name: 'Download…' })).toBeVisible();
+  });
+
+  it('opens row context menu preserving multi-selection on selected rows and guards unsafe paths', async () => {
+    vi.mocked(filesApi.list).mockImplementation(async (owner, path) => ({
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries: [
+        { name: 'logs', displayName: 'logs', path: `${path}/logs`, kind: 'directory', sizeBytes: null, modifiedAt: null, permissions: '0755', uid: 1000, gid: 1000 },
+        { name: 'a.txt', displayName: 'a.txt', path: `${path}/a.txt`, kind: 'file', sizeBytes: '10', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+        { name: 'b.txt', displayName: 'b.txt', path: `${path}/b.txt`, kind: 'file', sizeBytes: '20', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+      ],
+    }));
+
+    renderFiles();
+    await screen.findByDisplayValue('/home/test');
+
+    // Select both files, then right-click one of them -> both remain checked.
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Select a.txt' }));
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Select b.txt' }));
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'a.txt' }).closest('tr')!, { clientX: 60, clientY: 60 });
+
+    const fileMenu = await screen.findByRole('menu', { name: 'Entry actions' });
+    expect(within(fileMenu).getByRole('menuitem', { name: 'Edit in detached window' })).toBeVisible();
+    expect(within(fileMenu).getByRole('menuitem', { name: 'Edit docked' })).toBeVisible();
+    expect(within(fileMenu).getByRole('menuitem', { name: 'View (Read-only)' })).toBeVisible();
+    expect(within(fileMenu).getByRole('menuitem', { name: 'Download…' })).toBeVisible();
+    expect(within(fileMenu).getByRole('menuitem', { name: 'Rename' })).toBeVisible();
+    expect(within(fileMenu).getByRole('menuitem', { name: 'Delete' })).toBeVisible();
+    expect(within(fileMenu).getByRole('menuitem', { name: 'Properties' })).toBeVisible();
+    expect(within(fileMenu).getByRole('menuitem', { name: 'Copy path' })).toBeVisible();
+    expect(screen.getByRole('checkbox', { name: 'Select a.txt' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Select b.txt' })).toBeChecked();
+
+    // Right-clicking directory replaces selection and shows directory-only items (no Download folder in PR 1).
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'logs' }).closest('tr')!, { clientX: 60, clientY: 60 });
+    const dirMenu = await screen.findByRole('menu', { name: 'Entry actions' });
+    expect(within(dirMenu).getByRole('menuitem', { name: 'Open' })).toBeVisible();
+    expect(within(dirMenu).getByRole('menuitem', { name: 'Delete' })).toBeVisible();
+    expect(within(dirMenu).queryByRole('menuitem', { name: /Download/i })).toBeNull();
+    expect(screen.getByRole('checkbox', { name: 'Select logs' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Select a.txt' })).not.toBeChecked();
+  });
+
+  it('reloads the active nested directory on Refresh without resetting to rootPath', async () => {
+    const nested = '/data/www/resume/wwwroot/updates';
+    vi.mocked(filesApi.list).mockImplementation(async (owner, path) => ({
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries:
+        path === nested
+          ? [{ name: 'release.json', displayName: 'release.json', path: `${nested}/release.json`, kind: 'file', sizeBytes: '128', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 }]
+          : [{ name: 'subdir', displayName: 'subdir', path: `${path}/subdir`, kind: 'directory', sizeBytes: null, modifiedAt: null, permissions: '0755', uid: 1000, gid: 1000 }],
+    }));
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace host={host} visible presentation="compact" onShowOverview={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue('/home/test');
+    const addressInput = screen.getByLabelText('Remote path');
+    await userEvent.clear(addressInput);
+    await userEvent.type(addressInput, `${nested}{Enter}`);
+    await screen.findByText('release.json');
+    vi.mocked(filesApi.list).mockClear();
+
+    // Update mock response to confirm Refresh pulls updated listing from the nested path.
+    vi.mocked(filesApi.list).mockImplementation(async (owner, path) => ({
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries: [{ name: 'latest.json', displayName: 'latest.json', path: `${path}/latest.json`, kind: 'file', sizeBytes: '256', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 }],
+    }));
+
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await screen.findByText('latest.json');
+    expect(filesApi.list).toHaveBeenCalledExactlyOnceWith(session, nested);
+    expect(screen.getByLabelText('Remote path')).toHaveValue(nested);
+  });
+
+  it('opens empty-space directory context menu and refreshes currentPath', async () => {
+    const nested = '/data/www/resume/wwwroot/updates';
+    vi.mocked(filesApi.list).mockImplementation(async (owner, path) => ({
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries: [
+        { name: 'version.json', displayName: 'version.json', path: `${path}/version.json`, kind: 'file', sizeBytes: '64', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+      ],
+    }));
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const { container } = render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace host={host} visible presentation="compact" onShowOverview={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue('/home/test');
+    const addressInput = screen.getByLabelText('Remote path');
+    await userEvent.clear(addressInput);
+    await userEvent.type(addressInput, `${nested}{Enter}`);
+    await screen.findByText('version.json');
+    vi.mocked(filesApi.list).mockClear();
+
+    const tableWrap = container.querySelector('.files-table-wrap')!;
+    const menuEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 80, clientY: 120 });
+    act(() => {
+      tableWrap.dispatchEvent(menuEvent);
+    });
+    expect(menuEvent.defaultPrevented).toBe(true);
+
+    const dirMenu = await screen.findByRole('menu', { name: 'Directory actions' });
+    expect(within(dirMenu).getByRole('menuitem', { name: 'Refresh' })).toBeVisible();
+    expect(within(dirMenu).getByRole('menuitem', { name: 'Upload files…' })).toBeVisible();
+    expect(within(dirMenu).getByRole('menuitem', { name: 'New folder' })).toBeVisible();
+    expect(within(dirMenu).getByRole('menuitem', { name: 'Copy current path' })).toBeVisible();
+
+    await userEvent.click(within(dirMenu).getByRole('menuitem', { name: 'Refresh' }));
+    await waitFor(() => expect(filesApi.list).toHaveBeenCalledExactlyOnceWith(session, nested));
+  });
+
+  it('opens double-clicked text file directly in detached Monaco and falls back to docked if unavailable', async () => {
+    vi.mocked(filesApi.list).mockImplementation(async (owner, path) => ({
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries: [
+        { name: 'notes.txt', displayName: 'notes.txt', path: `${path}/notes.txt`, kind: 'file', sizeBytes: '20', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+        { name: 'fallback.txt', displayName: 'fallback.txt', path: `${path}/fallback.txt`, kind: 'file', sizeBytes: '20', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+      ],
+    }));
+    vi.mocked(filesApi.openText).mockImplementation(async (owner, path) => ({
+      id: `doc-${path}`,
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      text: 'hello',
+      originalBytes: 5,
+      newline: 'lf',
+      bom: false,
+      maxBytes: 1048576,
+    }));
+
+    const onOpenInDetachedEditor = vi.fn<() => Promise<boolean>>()
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
+    const onRevealEditor = vi.fn(() => true);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          presentation="compact"
+          editorHoisted
+          onRevealEditor={onRevealEditor}
+          onOpenInDetachedEditor={onOpenInDetachedEditor}
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue('/home/test');
+
+    // Detached open succeeds -> never squeezes docked pane.
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'notes.txt' }).closest('tr')!);
+    await waitFor(() => expect(onOpenInDetachedEditor).toHaveBeenCalledTimes(1));
+    expect(filesApi.openText).toHaveBeenCalledWith(session, '/home/test/notes.txt');
+    expect(onRevealEditor).not.toHaveBeenCalled();
+
+    // Detached open unavailable -> falls back cleanly to docked Monaco.
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'fallback.txt' }).closest('tr')!);
+    await waitFor(() => expect(onRevealEditor).toHaveBeenCalledTimes(1));
+  });
+
+  it('renders inline compact transfer progress strip with queued count, Cancel, and completion state', async () => {
+    vi.mocked(filesApi.transfers).mockResolvedValue([
+      {
+        id: 'job-1',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload',
+        sourceDisplay: 'C:/tmp/installer.exe',
+        destinationDisplay: '/data/www/installer.exe',
+        state: 'transferring',
+        confirmedBytes: '524288',
+        totalBytes: '1048576',
+        error: null,
+        retryable: false,
+      },
+      {
+        id: 'job-2',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'download',
+        sourceDisplay: '/data/www/app.log',
+        destinationDisplay: 'C:/tmp/app.log',
+        state: 'queued',
+        confirmedBytes: '0',
+        totalBytes: '2048',
+        error: null,
+        retryable: false,
+      },
+    ]);
+    vi.mocked(filesApi.cancel).mockResolvedValue();
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace host={host} visible presentation="compact" onShowOverview={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue('/home/test');
+
+    const strip = await screen.findByTestId('files-transfer-strip');
+    expect(strip).toHaveTextContent('Uploading');
+    expect(strip).toHaveTextContent('installer.exe');
+    expect(strip).toHaveTextContent('+1 queued');
+    expect(strip).toHaveTextContent('50%');
+    expect(within(strip).getByRole('progressbar', { name: 'Transfer progress' })).toHaveAttribute('aria-valuenow', '50');
+
+    await userEvent.click(within(strip).getByRole('button', { name: 'Cancel installer.exe' }));
+    expect(filesApi.cancel).toHaveBeenCalledWith(session, 'job-1');
+
+    // Transition to completed -> strip briefly shows Uploaded feedback.
+    vi.mocked(filesApi.transfers).mockResolvedValue([
+      {
+        id: 'job-1',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload',
+        sourceDisplay: 'C:/tmp/installer.exe',
+        destinationDisplay: '/data/www/installer.exe',
+        state: 'completed',
+        confirmedBytes: '1048576',
+        totalBytes: '1048576',
+        error: null,
+        retryable: false,
+      },
+    ]);
+    await waitFor(() => expect(screen.getByTestId('files-transfer-strip')).toHaveTextContent('Uploaded'), {
+      timeout: 2000,
+    });
+  });
+
+  it('refreshes the active nested directory on window-level F5 and Ctrl+R outside inputs', async () => {
+    const nested = '/data/www/resume/wwwroot/updates';
+    vi.mocked(filesApi.list).mockImplementation(async (owner, path) => ({
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries:
+        path === nested
+          ? [{ name: 'release.json', displayName: 'release.json', path: `${nested}/release.json`, kind: 'file', sizeBytes: '128', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 }]
+          : [],
+    }));
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace host={host} visible presentation="compact" onShowOverview={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue('/home/test');
+    const addressInput = screen.getByLabelText('Remote path');
+    await userEvent.clear(addressInput);
+    await userEvent.type(addressInput, `${nested}{Enter}`);
+    await screen.findByText('release.json');
+    vi.mocked(filesApi.list).mockClear();
+
+    // Window-level F5 refreshes the nested directory even when focus is outside .files-workspace.
+    addressInput.blur();
+    const f5Event = new KeyboardEvent('keydown', { key: 'F5', code: 'F5', bubbles: true, cancelable: true });
+    window.dispatchEvent(f5Event);
+    expect(f5Event.defaultPrevented).toBe(true);
+    await waitFor(() => expect(filesApi.list).toHaveBeenCalledExactlyOnceWith(session, nested));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled());
+
+    // Ctrl+R inside the path <input> does NOT trigger SFTP refresh.
+    vi.mocked(filesApi.list).mockClear();
+    addressInput.focus();
+    const inputCtrlR = new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', ctrlKey: true, bubbles: true, cancelable: true });
+    addressInput.dispatchEvent(inputCtrlR);
+    expect(filesApi.list).not.toHaveBeenCalled();
+
+    // Ctrl+R outside inputs refreshes the active nested directory.
+    addressInput.blur();
+    const windowCtrlR = new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', ctrlKey: true, bubbles: true, cancelable: true });
+    window.dispatchEvent(windowCtrlR);
+    expect(windowCtrlR.defaultPrevented).toBe(true);
+    await waitFor(() => expect(filesApi.list).toHaveBeenCalledExactlyOnceWith(session, nested));
+  });
 });
