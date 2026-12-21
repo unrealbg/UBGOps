@@ -141,6 +141,9 @@ function getAuthorityStatusLabel(tab: ReadOnlyDocumentTab): {
   if (tab.editState === 'conflictDetected') {
     return { label: 'Revision conflict', tone: 'warning', stateKey: 'conflictDetected' };
   }
+  if (tab.authorityExpired && tab.editState === 'saveFailed') {
+    return { label: 'Authority expired', tone: 'warning', stateKey: 'authorityExpired' };
+  }
   if (tab.editState === 'saveFailed') {
     return { label: 'Save failed', tone: 'danger', stateKey: 'saveFailed' };
   }
@@ -509,6 +512,7 @@ export function ReadOnlyEditorPanel({
   const reviewDiffRef = useRef<MonacoDiffHandle | null>(null);
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const autoEnteredRecoveryIdsRef = useRef<Set<string>>(new Set());
   const presentationMode: EditorPresentationMode =
     presentationModeOverride ?? (focused ? 'focus' : 'docked');
 
@@ -561,6 +565,34 @@ export function ReadOnlyEditorPanel({
 
   const effectiveViewMode: 'editor' | 'diff' | 'history' | 'recovery' =
     viewMode === 'recovery' && !activeTab?.conflictRecovery ? 'editor' : viewMode;
+
+  const activeRecoveryId = activeTab?.conflictRecovery?.recoveryId ?? null;
+  const activeRecoveryPhase = activeTab?.conflictRecovery?.phase ?? null;
+  useEffect(() => {
+    if (!activeRecoveryId) return;
+    if (activeRecoveryPhase !== 'resolving' && activeRecoveryPhase !== 'acquiringRemote') {
+      return;
+    }
+    if (autoEnteredRecoveryIdsRef.current.has(activeRecoveryId)) {
+      return;
+    }
+    if (autoEnteredRecoveryIdsRef.current.size >= 64) {
+      const oldest = autoEnteredRecoveryIdsRef.current.values().next().value;
+      if (oldest !== undefined) {
+        autoEnteredRecoveryIdsRef.current.delete(oldest);
+      }
+    }
+    autoEnteredRecoveryIdsRef.current.add(activeRecoveryId);
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) {
+        setViewMode('recovery');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRecoveryId, activeRecoveryPhase]);
 
   const getActiveSurfaceHandle = useCallback((): MonacoViewerHandle | null => {
     if (effectiveViewMode === 'diff') return diffViewerRef.current;
@@ -888,14 +920,17 @@ export function ReadOnlyEditorPanel({
       !activeTab.disconnected &&
       !editLockedByLifecycle,
   );
+  const hasUsableOrRecoverableAuthority = Boolean(
+    activeTab &&
+      ((!activeTab.staleRevision && activeTab.editDocumentId) || activeTab.authorityExpired),
+  );
   const canPrepareSaveNow = Boolean(
     activeTab &&
       onPrepareSave &&
       activeTab.editable &&
       hostConnected &&
       !activeTab.disconnected &&
-      !activeTab.staleRevision &&
-      Boolean(activeTab.editDocumentId) &&
+      hasUsableOrRecoverableAuthority &&
       activeTab.dirty &&
       !activeBusy &&
       activeTab.editState !== 'conflictDetected' &&

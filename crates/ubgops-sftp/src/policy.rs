@@ -4,7 +4,8 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    fmt::Write as _,
     fs::File,
     path::PathBuf,
     sync::{Arc, Mutex, Weak},
@@ -19,6 +20,14 @@ use ubgops_model::{
 const PLAN_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const PLAN_CAP: usize = 100;
 const DOCUMENT_LIFETIME: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExpiredDocumentTombstone {
+    id: EditorDocumentId,
+    host: HostId,
+    host_session: HostSessionId,
+    sftp: SftpSessionId,
+}
 
 #[derive(Clone)]
 struct EditorDocumentAuthority {
@@ -171,13 +180,16 @@ struct PlanInsert {
 pub struct FilePlanStore {
     plans: Arc<Mutex<HashMap<FilePlanId, StoredPlan>>>,
     documents: Arc<Mutex<HashMap<EditorDocumentId, EditorDocumentAuthority>>>,
+    expired_documents: Arc<Mutex<VecDeque<ExpiredDocumentTombstone>>>,
     lifetime: Duration,
+    document_lifetime: Duration,
 }
 
 /// A dropped or failed planning future releases only its own reservation.
 /// Retirement, expiry and session revocation remove the record and cannot be undone here.
 struct EditorPlanningGuard {
     documents: Weak<Mutex<HashMap<EditorDocumentId, EditorDocumentAuthority>>>,
+    expired_documents: Weak<Mutex<VecDeque<ExpiredDocumentTombstone>>>,
     document_id: EditorDocumentId,
     reservation: FilePlanId,
     active: bool,
@@ -196,14 +208,41 @@ impl Drop for EditorPlanningGuard {
         };
         release_editor_reservation(
             &mut documents,
+            Some(&self.expired_documents),
             self.document_id,
             EditorDocumentUse::Planning(self.reservation),
         );
     }
 }
 
+fn push_expired_tombstone(
+    queue: &mut VecDeque<ExpiredDocumentTombstone>,
+    tombstone: ExpiredDocumentTombstone,
+) {
+    if queue.contains(&tombstone) {
+        return;
+    }
+    while queue.len() >= PLAN_CAP {
+        queue.pop_front();
+    }
+    queue.push_back(tombstone);
+}
+
+fn record_tombstone_weak(
+    weak_queue: &Weak<Mutex<VecDeque<ExpiredDocumentTombstone>>>,
+    tombstone: ExpiredDocumentTombstone,
+) {
+    let Some(queue) = weak_queue.upgrade() else {
+        return;
+    };
+    if let Ok(mut queue) = queue.lock() {
+        push_expired_tombstone(&mut queue, tombstone);
+    }
+}
+
 fn release_editor_reservation(
     documents: &mut HashMap<EditorDocumentId, EditorDocumentAuthority>,
+    expired_documents: Option<&Weak<Mutex<VecDeque<ExpiredDocumentTombstone>>>>,
     document_id: EditorDocumentId,
     expected: EditorDocumentUse,
 ) -> bool {
@@ -214,7 +253,19 @@ fn release_editor_reservation(
         return false;
     }
     if document.expires <= Instant::now() {
-        documents.remove(&document_id);
+        if let Some(removed) = documents.remove(&document_id)
+            && let Some(weak_queue) = expired_documents
+        {
+            record_tombstone_weak(
+                weak_queue,
+                ExpiredDocumentTombstone {
+                    id: document_id,
+                    host: removed.host,
+                    host_session: removed.host_session,
+                    sftp: removed.sftp,
+                },
+            );
+        }
         false
     } else {
         document.use_state = EditorDocumentUse::Ready;
@@ -227,12 +278,42 @@ impl Default for FilePlanStore {
         Self {
             plans: Arc::default(),
             documents: Arc::default(),
+            expired_documents: Arc::default(),
             lifetime: PLAN_LIFETIME,
+            document_lifetime: DOCUMENT_LIFETIME,
         }
     }
 }
 
 impl FilePlanStore {
+    #[cfg(test)]
+    fn with_document_lifetime(document_lifetime: Duration) -> Self {
+        Self {
+            document_lifetime,
+            ..Self::default()
+        }
+    }
+
+    fn record_expired_tombstone(&self, tombstone: ExpiredDocumentTombstone) {
+        if let Ok(mut queue) = self.expired_documents.lock() {
+            push_expired_tombstone(&mut queue, tombstone);
+        }
+    }
+
+    fn has_expired_tombstone(
+        &self,
+        id: EditorDocumentId,
+        host: HostId,
+        host_session: HostSessionId,
+        sftp: SftpSessionId,
+    ) -> bool {
+        self.expired_documents.lock().is_ok_and(|queue| {
+            queue.iter().any(|t| {
+                t.id == id && t.host == host && t.host_session == host_session && t.sftp == sftp
+            })
+        })
+    }
+
     /// Revokes every unconsumed plan and editor-document authority during process shutdown.
     pub fn revoke_all(&self) -> Result<(), AppError> {
         self.documents
@@ -240,6 +321,10 @@ impl FilePlanStore {
             .map_err(|_| policy_error("File authority is unavailable."))?
             .clear();
         self.plans
+            .lock()
+            .map_err(|_| policy_error("File authority is unavailable."))?
+            .clear();
+        self.expired_documents
             .lock()
             .map_err(|_| policy_error("File authority is unavailable."))?
             .clear();
@@ -251,12 +336,16 @@ impl FilePlanStore {
         if let Some(documents) = documents.as_mut() {
             documents.retain(|_, value| value.host != host || value.host_session != host_session);
         }
+        drop(documents);
         if let Ok(mut plans) = self.plans.lock() {
             plans.retain(|_, stored| {
                 stored.plan.as_ref().is_some_and(|plan| {
                     plan.view.host_id != host || plan.view.host_session_id != host_session
                 })
             });
+        }
+        if let Ok(mut expired) = self.expired_documents.lock() {
+            expired.retain(|t| t.host != host || t.host_session != host_session);
         }
     }
 
@@ -272,11 +361,21 @@ impl FilePlanStore {
             .lock()
             .map_err(|_| policy_error("The editor authority store is unavailable."))?;
         let now = Instant::now();
-        let expired: Vec<_> = documents
+        let expired: Vec<(EditorDocumentId, ExpiredDocumentTombstone)> = documents
             .iter()
-            .filter_map(|(id, value)| (value.expires <= now).then_some(*id))
+            .filter_map(|(id, value)| {
+                (value.expires <= now).then_some((
+                    *id,
+                    ExpiredDocumentTombstone {
+                        id: *id,
+                        host: value.host,
+                        host_session: value.host_session,
+                        sftp: value.sftp,
+                    },
+                ))
+            })
             .collect();
-        for id in &expired {
+        for (id, _) in &expired {
             documents.remove(id);
         }
         if !expired.is_empty() {
@@ -285,10 +384,16 @@ impl FilePlanStore {
                 .lock()
                 .map_err(|_| policy_error("The file plan store is unavailable."))?;
             plans.retain(|_, stored| {
-                !stored
-                    .editor_document
-                    .is_some_and(|id| expired.contains(&id))
+                !stored.editor_document.is_some_and(|doc_id| {
+                    expired.iter().any(|(expired_id, _)| *expired_id == doc_id)
+                })
             });
+            drop(plans);
+            if let Ok(mut queue) = self.expired_documents.lock() {
+                for (_, tombstone) in &expired {
+                    push_expired_tombstone(&mut queue, *tombstone);
+                }
+            }
         }
         Ok(documents.values().any(|value| {
             (
@@ -316,11 +421,21 @@ impl FilePlanStore {
             .lock()
             .map_err(|_| policy_error("The editor authority store is unavailable."))?;
         let now = Instant::now();
-        let expired: Vec<_> = documents
+        let expired: Vec<(EditorDocumentId, ExpiredDocumentTombstone)> = documents
             .iter()
-            .filter_map(|(id, value)| (value.expires <= now).then_some(*id))
+            .filter_map(|(id, value)| {
+                (value.expires <= now).then_some((
+                    *id,
+                    ExpiredDocumentTombstone {
+                        id: *id,
+                        host: value.host,
+                        host_session: value.host_session,
+                        sftp: value.sftp,
+                    },
+                ))
+            })
             .collect();
-        for id in &expired {
+        for (id, _) in &expired {
             documents.remove(id);
         }
         if !expired.is_empty() {
@@ -329,10 +444,16 @@ impl FilePlanStore {
                 .lock()
                 .map_err(|_| policy_error("The file plan store is unavailable."))?;
             plans.retain(|_, stored| {
-                !stored
-                    .editor_document
-                    .is_some_and(|id| expired.contains(&id))
+                !stored.editor_document.is_some_and(|doc_id| {
+                    expired.iter().any(|(expired_id, _)| *expired_id == doc_id)
+                })
             });
+            drop(plans);
+            if let Ok(mut queue) = self.expired_documents.lock() {
+                for (_, tombstone) in &expired {
+                    push_expired_tombstone(&mut queue, *tombstone);
+                }
+            }
         }
         if documents.values().any(|value| {
             (
@@ -362,7 +483,7 @@ impl FilePlanStore {
                 content_digest: Sha256::digest(original_bytes).into(),
                 newline,
                 bom,
-                expires: Instant::now() + DOCUMENT_LIFETIME,
+                expires: Instant::now() + self.document_lifetime,
                 use_state: EditorDocumentUse::Ready,
             },
         );
@@ -371,6 +492,7 @@ impl FilePlanStore {
         schedule_document_expiry(
             Arc::downgrade(&self.documents),
             Arc::downgrade(&self.plans),
+            Arc::downgrade(&self.expired_documents),
             id,
             expires,
         );
@@ -391,6 +513,12 @@ impl FilePlanStore {
             .lock()
             .map_err(|_| policy_error("The editor authority store is unavailable."))?;
         let Some(document) = documents.get(&id) else {
+            drop(documents);
+            if let Ok(mut expired) = self.expired_documents.lock() {
+                expired.retain(|t| {
+                    t.id != id || (t.host, t.host_session, t.sftp) != (host, host_session, sftp)
+                });
+            }
             return Ok(());
         };
         if (document.host, document.host_session, document.sftp) != (host, host_session, sftp) {
@@ -403,6 +531,7 @@ impl FilePlanStore {
             _ => None,
         };
         documents.remove(&id);
+        drop(documents);
         if let Some(plan_id) = pending {
             let mut plans = self
                 .plans
@@ -414,6 +543,11 @@ impl FilePlanStore {
             {
                 plans.remove(&plan_id);
             }
+        }
+        if let Ok(mut expired) = self.expired_documents.lock() {
+            expired.retain(|t| {
+                t.id != id || (t.host, t.host_session, t.sftp) != (host, host_session, sftp)
+            });
         }
         Ok(())
     }
@@ -431,16 +565,47 @@ impl FilePlanStore {
                 .documents
                 .lock()
                 .map_err(|_| policy_error("The editor authority store is unavailable."))?;
-            let existing = documents
-                .get_mut(&document_id)
-                .ok_or_else(|| policy_error("The editor document is stale; reload it."))?;
-            if existing.expires <= Instant::now()
-                || (existing.host, existing.host_session, existing.sftp)
-                    != (info.host_id, info.host_session_id, info.id)
+            let Some(existing) = documents.get_mut(&document_id) else {
+                drop(documents);
+                if self.has_expired_tombstone(
+                    document_id,
+                    info.host_id,
+                    info.host_session_id,
+                    info.id,
+                ) {
+                    return Err(expired_editor_document_error());
+                }
+                return Err(policy_error("The editor document is stale; reload it."));
+            };
+            if (existing.host, existing.host_session, existing.sftp)
+                != (info.host_id, info.host_session_id, info.id)
             {
                 return Err(policy_error(
                     "The editor document belongs to an old or expired session.",
                 ));
+            }
+            if existing.expires <= Instant::now() {
+                let tombstone = ExpiredDocumentTombstone {
+                    id: document_id,
+                    host: existing.host,
+                    host_session: existing.host_session,
+                    sftp: existing.sftp,
+                };
+                let pending = match documents.remove(&document_id).map(|v| v.use_state) {
+                    Some(EditorDocumentUse::Pending(plan_id)) => Some(plan_id),
+                    _ => None,
+                };
+                drop(documents);
+                if let Some(plan_id) = pending
+                    && let Ok(mut plans) = self.plans.lock()
+                    && plans
+                        .get(&plan_id)
+                        .is_some_and(|stored| stored.editor_document == Some(document_id))
+                {
+                    plans.remove(&plan_id);
+                }
+                self.record_expired_tombstone(tombstone);
+                return Err(expired_editor_document_error());
             }
             if existing.use_state != EditorDocumentUse::Ready {
                 return Err(policy_error(
@@ -452,6 +617,7 @@ impl FilePlanStore {
         };
         let mut guard = EditorPlanningGuard {
             documents: Arc::downgrade(&self.documents),
+            expired_documents: Arc::downgrade(&self.expired_documents),
             document_id,
             reservation,
             active: true,
@@ -480,14 +646,49 @@ impl FilePlanStore {
             .documents
             .lock()
             .map_err(|_| policy_error("The editor authority store is unavailable."))?;
-        let current = documents
-            .get(&document_id)
-            .ok_or_else(|| policy_error("The editor document was retired during planning."))?;
-        if current.expires <= Instant::now()
-            || current.use_state != EditorDocumentUse::Planning(reservation)
-            || (current.host, current.host_session, current.sftp)
-                != (info.host_id, info.host_session_id, info.id)
+        let Some(current) = documents.get(&document_id) else {
+            drop(documents);
+            guard.active = false;
+            if self.has_expired_tombstone(document_id, info.host_id, info.host_session_id, info.id)
+            {
+                return Err(expired_editor_document_error());
+            }
+            return Err(policy_error(
+                "The editor document was retired during planning.",
+            ));
+        };
+        if (current.host, current.host_session, current.sftp)
+            != (info.host_id, info.host_session_id, info.id)
         {
+            return Err(policy_error(
+                "The editor document belongs to an old or expired session.",
+            ));
+        }
+        if current.expires <= Instant::now() {
+            let tombstone = ExpiredDocumentTombstone {
+                id: document_id,
+                host: current.host,
+                host_session: current.host_session,
+                sftp: current.sftp,
+            };
+            let pending = match documents.remove(&document_id).map(|v| v.use_state) {
+                Some(EditorDocumentUse::Pending(plan_id)) => Some(plan_id),
+                _ => None,
+            };
+            drop(documents);
+            guard.active = false;
+            if let Some(plan_id) = pending
+                && let Ok(mut plans) = self.plans.lock()
+                && plans
+                    .get(&plan_id)
+                    .is_some_and(|stored| stored.editor_document == Some(document_id))
+            {
+                plans.remove(&plan_id);
+            }
+            self.record_expired_tombstone(tombstone);
+            return Err(expired_editor_document_error());
+        }
+        if current.use_state != EditorDocumentUse::Planning(reservation) {
             return Err(policy_error(
                 "The editor document was retired or expired during planning.",
             ));
@@ -546,6 +747,7 @@ impl FilePlanStore {
             if let Some(document_id) = editor_document {
                 release_editor_reservation(
                     &mut documents,
+                    Some(&Arc::downgrade(&self.expired_documents)),
                     document_id,
                     EditorDocumentUse::Pending(id),
                 );
@@ -570,6 +772,7 @@ impl FilePlanStore {
         if let Some(document_id) = editor_document {
             return Ok(release_editor_reservation(
                 &mut documents,
+                Some(&Arc::downgrade(&self.expired_documents)),
                 document_id,
                 EditorDocumentUse::Pending(id),
             ));
@@ -803,6 +1006,7 @@ impl FilePlanStore {
             if let Some(document_id) = editor_document {
                 release_editor_reservation(
                     &mut documents,
+                    Some(&Arc::downgrade(&self.expired_documents)),
                     document_id,
                     EditorDocumentUse::Pending(id),
                 );
@@ -912,6 +1116,7 @@ impl FilePlanStore {
         schedule_plan_expiry(
             Arc::downgrade(&self.plans),
             Arc::downgrade(&self.documents),
+            Arc::downgrade(&self.expired_documents),
             id,
             expires,
             editor_document,
@@ -923,6 +1128,7 @@ impl FilePlanStore {
 fn schedule_plan_expiry(
     plans: Weak<Mutex<HashMap<FilePlanId, StoredPlan>>>,
     documents: Weak<Mutex<HashMap<EditorDocumentId, EditorDocumentAuthority>>>,
+    expired_documents: Weak<Mutex<VecDeque<ExpiredDocumentTombstone>>>,
     id: FilePlanId,
     expires: Instant,
     editor_document: Option<EditorDocumentId>,
@@ -949,7 +1155,12 @@ fn schedule_plan_expiry(
             plans.remove(&id);
         }
         if let Some(document_id) = editor_document {
-            release_editor_reservation(&mut documents, document_id, EditorDocumentUse::Pending(id));
+            release_editor_reservation(
+                &mut documents,
+                Some(&expired_documents),
+                document_id,
+                EditorDocumentUse::Pending(id),
+            );
         }
     });
 }
@@ -957,6 +1168,7 @@ fn schedule_plan_expiry(
 fn schedule_document_expiry(
     documents: Weak<Mutex<HashMap<EditorDocumentId, EditorDocumentAuthority>>>,
     plans: Weak<Mutex<HashMap<FilePlanId, StoredPlan>>>,
+    expired_documents: Weak<Mutex<VecDeque<ExpiredDocumentTombstone>>>,
     id: EditorDocumentId,
     expires: Instant,
 ) {
@@ -968,15 +1180,32 @@ fn schedule_document_expiry(
         let Some(documents) = documents.upgrade() else {
             return;
         };
-        if let Ok(mut documents) = documents.lock()
-            && documents
+        let removed_info = {
+            let Ok(mut documents) = documents.lock() else {
+                return;
+            };
+            if documents
                 .get(&id)
                 .is_some_and(|value| value.expires == expires)
-        {
-            let pending = match documents.remove(&id).map(|value| value.use_state) {
-                Some(EditorDocumentUse::Pending(plan_id)) => Some(plan_id),
-                _ => None,
-            };
+            {
+                documents.remove(&id).map(|removed| {
+                    let pending = match removed.use_state {
+                        EditorDocumentUse::Pending(plan_id) => Some(plan_id),
+                        _ => None,
+                    };
+                    let tombstone = ExpiredDocumentTombstone {
+                        id,
+                        host: removed.host,
+                        host_session: removed.host_session,
+                        sftp: removed.sftp,
+                    };
+                    (pending, tombstone)
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((pending, tombstone)) = removed_info {
             if let Some(plan_id) = pending
                 && let Some(plans) = plans.upgrade()
                 && let Ok(mut plans) = plans.lock()
@@ -986,6 +1215,7 @@ fn schedule_document_expiry(
             {
                 plans.remove(&plan_id);
             }
+            record_tombstone_weak(&expired_documents, tombstone);
         }
     });
 }
@@ -1295,6 +1525,22 @@ fn is_reparse(metadata: &std::fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_reparse(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
+}
+
+pub fn content_sha256_hex(bytes: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn expired_editor_document_error() -> AppError {
+    AppError::new(
+        ErrorCode::EditorDocumentExpired,
+        "The editor document authority expired; re-syncing against the remote file is required.",
+    )
 }
 
 fn policy_error(message: &'static str) -> AppError {
@@ -1969,7 +2215,9 @@ mod tests {
         let store = FilePlanStore {
             plans: Arc::default(),
             documents: Arc::default(),
+            expired_documents: Arc::default(),
             lifetime: Duration::from_millis(10),
+            document_lifetime: DOCUMENT_LIFETIME,
         };
         let document = store
             .register_editor_document(
@@ -2444,7 +2692,9 @@ mod tests {
         let expiring_store = FilePlanStore {
             plans: Arc::default(),
             documents: Arc::default(),
+            expired_documents: Arc::default(),
             lifetime: Duration::from_secs(10),
+            document_lifetime: DOCUMENT_LIFETIME,
         };
         expiring_store
             .plan_download(
@@ -2472,7 +2722,9 @@ mod tests {
         let store = FilePlanStore {
             plans: Arc::default(),
             documents: Arc::default(),
+            expired_documents: Arc::default(),
             lifetime: Duration::from_secs(10),
+            document_lifetime: DOCUMENT_LIFETIME,
         };
         let rev = client
             .editor_revision("/home/test/single.txt")
@@ -2642,5 +2894,230 @@ mod tests {
             )
             .unwrap();
         assert_ne!(doc3, doc4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_editor_document_returns_distinct_code_for_inline_and_timer_expiry() {
+        let client = PlanClient::with_extensions(vec![ubgops_model::SftpExtension {
+            name: "posix-rename@openssh.com".into(),
+            version: "1".into(),
+        }]);
+        let store = FilePlanStore::with_document_lifetime(Duration::from_secs(30));
+        let rev = client
+            .editor_revision("/home/test/ttl-inline.txt")
+            .await
+            .unwrap();
+
+        // 1. Inline expiry check inside plan_editor_save returns EditorDocumentExpired
+        let inline_doc = store
+            .register_editor_document(
+                client.as_ref(),
+                "/home/test/ttl-inline.txt".into(),
+                rev.clone(),
+                b"data",
+                TextNewline::Lf,
+                false,
+            )
+            .unwrap();
+        store
+            .documents
+            .lock()
+            .unwrap()
+            .get_mut(&inline_doc)
+            .unwrap()
+            .expires = Instant::now() - Duration::from_secs(1);
+        let inline_err = store
+            .plan_editor_save(client.clone(), inline_doc, "v2".into())
+            .await
+            .unwrap_err();
+        assert_eq!(inline_err.code, ErrorCode::EditorDocumentExpired);
+
+        // 2. Background schedule_document_expiry eviction stores bounded tombstone -> EditorDocumentExpired
+        let timer_doc = store
+            .register_editor_document(
+                client.as_ref(),
+                "/home/test/ttl-timer.txt".into(),
+                rev.clone(),
+                b"data",
+                TextNewline::Lf,
+                false,
+            )
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        assert!(!store.documents.lock().unwrap().contains_key(&timer_doc));
+        let timer_err = store
+            .plan_editor_save(client.clone(), timer_doc, "v2".into())
+            .await
+            .unwrap_err();
+        assert_eq!(timer_err.code, ErrorCode::EditorDocumentExpired);
+
+        // 3. Never-registered and already-consumed IDs MUST still return ErrorCode::FilePolicy
+        let unknown_err = store
+            .plan_editor_save(client.clone(), EditorDocumentId::new(), "v2".into())
+            .await
+            .unwrap_err();
+        assert_eq!(unknown_err.code, ErrorCode::FilePolicy);
+
+        let consumed_doc = store
+            .register_editor_document(
+                client.as_ref(),
+                "/home/test/consumed.txt".into(),
+                rev.clone(),
+                b"data",
+                TextNewline::Lf,
+                false,
+            )
+            .unwrap();
+        let consumed_plan = store
+            .plan_editor_save(client.clone(), consumed_doc, "v2".into())
+            .await
+            .unwrap();
+        store
+            .consume(
+                consumed_plan.id,
+                consumed_plan.host_id,
+                consumed_plan.host_session_id,
+                consumed_plan.sftp_session_id,
+            )
+            .unwrap();
+        let consumed_retry_err = store
+            .plan_editor_save(client.clone(), consumed_doc, "v3".into())
+            .await
+            .unwrap_err();
+        assert_eq!(consumed_retry_err.code, ErrorCode::FilePolicy);
+
+        // 4. Re-registration after TTL expiry succeeds with a new ID and plan succeeds
+        let replacement_doc = store
+            .register_editor_document(
+                client.as_ref(),
+                "/home/test/ttl-timer.txt".into(),
+                rev,
+                b"data",
+                TextNewline::Lf,
+                false,
+            )
+            .unwrap();
+        assert_ne!(replacement_doc, timer_doc);
+        let replacement_plan = store
+            .plan_editor_save(client, replacement_doc, "v3".into())
+            .await
+            .unwrap();
+        assert_eq!(replacement_plan.kind, FileOperationKind::EditText);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_tombstone_respects_session_isolation_discard_revoke_and_cap() {
+        let client_a = PlanClient::with_extensions(vec![ubgops_model::SftpExtension {
+            name: "posix-rename@openssh.com".into(),
+            version: "1".into(),
+        }]);
+        let client_b = PlanClient::with_extensions(vec![ubgops_model::SftpExtension {
+            name: "posix-rename@openssh.com".into(),
+            version: "1".into(),
+        }]);
+        let store = FilePlanStore::with_document_lifetime(Duration::from_secs(10));
+        let rev = client_a
+            .editor_revision("/home/test/iso.txt")
+            .await
+            .unwrap();
+
+        let doc_a1 = store
+            .register_editor_document(
+                client_a.as_ref(),
+                "/home/test/iso1.txt".into(),
+                rev.clone(),
+                b"data",
+                TextNewline::Lf,
+                false,
+            )
+            .unwrap();
+        let doc_a2 = store
+            .register_editor_document(
+                client_a.as_ref(),
+                "/home/test/iso2.txt".into(),
+                rev.clone(),
+                b"data",
+                TextNewline::Lf,
+                false,
+            )
+            .unwrap();
+        let doc_b1 = store
+            .register_editor_document(
+                client_b.as_ref(),
+                "/home/test/iso-b.txt".into(),
+                rev.clone(),
+                b"data",
+                TextNewline::Lf,
+                false,
+            )
+            .unwrap();
+
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+
+        // Cross-session query for host A's expired tombstone returns FilePolicy
+        let cross_err = store
+            .plan_editor_save(client_b.clone(), doc_a1, "v2".into())
+            .await
+            .unwrap_err();
+        assert_eq!(cross_err.code, ErrorCode::FilePolicy);
+
+        // Discarding an expired tombstoned document clears only that tombstone
+        store
+            .discard_editor_document(
+                doc_a1,
+                client_a.info().host_id,
+                client_a.info().host_session_id,
+                client_a.info().id,
+            )
+            .unwrap();
+        let post_discard_err = store
+            .plan_editor_save(client_a.clone(), doc_a1, "v2".into())
+            .await
+            .unwrap_err();
+        assert_eq!(post_discard_err.code, ErrorCode::FilePolicy);
+
+        // Session A's remaining doc_a2 still reports EditorDocumentExpired until session revoke
+        let a2_err = store
+            .plan_editor_save(client_a.clone(), doc_a2, "v2".into())
+            .await
+            .unwrap_err();
+        assert_eq!(a2_err.code, ErrorCode::EditorDocumentExpired);
+
+        store.revoke_session(client_a.info().host_id, client_a.info().host_session_id);
+        let post_revoke_err = store
+            .plan_editor_save(client_a.clone(), doc_a2, "v2".into())
+            .await
+            .unwrap_err();
+        assert_eq!(post_revoke_err.code, ErrorCode::FilePolicy);
+
+        // Revoking session A preserves session B's tombstone
+        let b1_err = store
+            .plan_editor_save(client_b.clone(), doc_b1, "v2".into())
+            .await
+            .unwrap_err();
+        assert_eq!(b1_err.code, ErrorCode::EditorDocumentExpired);
+
+        // Tombstone queue stays strictly capped at PLAN_CAP (100) via FIFO eviction
+        for i in 0..(PLAN_CAP + 5) {
+            store.record_expired_tombstone(ExpiredDocumentTombstone {
+                id: EditorDocumentId::new(),
+                host: client_b.info().host_id,
+                host_session: client_b.info().host_session_id,
+                sftp: client_b.info().id,
+            });
+            let _ = i;
+        }
+        let expired_len = store.expired_documents.lock().unwrap().len();
+        assert_eq!(expired_len, PLAN_CAP);
+        assert!(
+            store
+                .plan_editor_save(client_b.clone(), doc_b1, "v3".into())
+                .await
+                .unwrap_err()
+                .code
+                == ErrorCode::FilePolicy
+        );
     }
 }

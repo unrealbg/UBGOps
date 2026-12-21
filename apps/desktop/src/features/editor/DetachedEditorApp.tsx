@@ -29,6 +29,7 @@ import {
 
 const DRAFT_SYNC_DEBOUNCE_MS = 50;
 const BARRIER_ACK_TIMEOUT_MS = 3_000;
+const SAVE_PREPARE_ACK_TIMEOUT_MS = 15_000;
 
 export interface DetachedEditorWindowTransport {
   readonly signalReady: () => Promise<DetachedEditorReadyAck>;
@@ -108,6 +109,7 @@ export default function DetachedEditorApp({
   const handledFlushIdsRef = useRef<Set<string>>(new Set());
   const flushWaitersRef = useRef<Map<string, PendingFlushWaiter>>(new Map());
   const localFlushSeqRef = useRef<number>(0);
+  const activePrepareSaveDocsRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
   const requestReattachRef = useRef<(reason: 'dock' | 'osClose') => void>(() => {});
   const lastReportedConfirmOpenRef = useRef<boolean>(false);
@@ -233,7 +235,10 @@ export default function DetachedEditorApp({
   );
 
   const awaitFlushAck = useCallback(
-    (flushId: string): Promise<{ ok: boolean; error: string | null; retired?: boolean }> => {
+    (
+      flushId: string,
+      timeoutMs: number = BARRIER_ACK_TIMEOUT_MS,
+    ): Promise<{ ok: boolean; error: string | null; retired?: boolean }> => {
       return new Promise((resolve) => {
         const timerId = window.setTimeout(() => {
           flushWaitersRef.current.delete(flushId);
@@ -242,7 +247,7 @@ export default function DetachedEditorApp({
             error:
               'Main workspace did not acknowledge state synchronization in time. Local draft is preserved.',
           });
-        }, BARRIER_ACK_TIMEOUT_MS);
+        }, timeoutMs);
         flushWaitersRef.current.set(flushId, {
           timerId,
           resolve: (ok, errorMessage, retired) => {
@@ -257,7 +262,11 @@ export default function DetachedEditorApp({
   );
 
   const syncDocBeforeAction = useCallback(
-    async (documentId: string, actionName: string): Promise<ReadOnlyDocumentTab | null> => {
+    async (
+      documentId: string,
+      actionName: string,
+      keepFrozenOnSuccess = false,
+    ): Promise<ReadOnlyDocumentTab | null> => {
       const env = envelopeRef.current;
       const startedEpoch = currentEpochRef.current;
       const tab = env?.tabs.find((item) => item.id === documentId);
@@ -325,10 +334,13 @@ export default function DetachedEditorApp({
       ) {
         return null;
       }
-      setLocalBarrierFrozen(false);
       if (!outcome.ok) {
+        setLocalBarrierFrozen(false);
         setLocalSyncError(outcome.error ?? `Synchronization failed before ${actionName}.`);
         return null;
+      }
+      if (!keepFrozenOnSuccess) {
+        setLocalBarrierFrozen(false);
       }
       return envelopeRef.current?.tabs.find((item) => item.id === documentId) ?? tab;
     },
@@ -835,39 +847,68 @@ export default function DetachedEditorApp({
         }}
         onBufferChange={handleBufferChange}
         onPrepareSave={async (documentId) => {
-          const syncedTab = await syncDocBeforeAction(documentId, 'prepare-save');
-          if (!syncedTab) return null;
-          const liveText =
-            panelRef.current?.getLiveDraftSnapshot(documentId) ?? syncedTab.draftText;
-          const overlay = localDraftOverlayRef.current.get(documentId);
-          const flushId = nextFlushId('save-plan');
-          const waitPromise = awaitFlushAck(flushId);
+          if (activePrepareSaveDocsRef.current.has(documentId)) return null;
+          const startedEpoch = currentEpochRef.current;
+          activePrepareSaveDocsRef.current.add(documentId);
+          setLocalBarrierFrozen(true);
           try {
-            const seq = await sendIntent({
-              kind: 'prepareSave',
-              documentId,
-              hostSessionId: syncedTab.hostSessionId,
-              sftpSessionId: syncedTab.sftpSessionId,
-              expectedBufferGeneration: syncedTab.bufferGeneration,
-              flushId,
-              draftTextLf: liveText,
-              canUndo: overlay?.canUndo ?? syncedTab.canUndo,
-              canRedo: overlay?.canRedo ?? syncedTab.canRedo,
-            });
-            if (seq !== null) {
-              lastSentEditSeqByDocRef.current.set(documentId, seq);
+            const syncedTab = await syncDocBeforeAction(documentId, 'prepare-save', true);
+            if (!syncedTab) return null;
+            const liveText =
+              panelRef.current?.getLiveDraftSnapshot(documentId) ?? syncedTab.draftText;
+            const overlay = localDraftOverlayRef.current.get(documentId);
+            const flushId = nextFlushId('save-plan');
+            const waitPromise = awaitFlushAck(flushId, SAVE_PREPARE_ACK_TIMEOUT_MS);
+            try {
+              const seq = await sendIntent({
+                kind: 'prepareSave',
+                documentId,
+                hostSessionId: syncedTab.hostSessionId,
+                sftpSessionId: syncedTab.sftpSessionId,
+                expectedBufferGeneration: syncedTab.bufferGeneration,
+                flushId,
+                draftTextLf: liveText,
+                canUndo: overlay?.canUndo ?? syncedTab.canUndo,
+                canRedo: overlay?.canRedo ?? syncedTab.canRedo,
+              });
+              if (seq !== null) {
+                lastSentEditSeqByDocRef.current.set(documentId, seq);
+              }
+            } catch (reason) {
+              flushWaitersRef.current.get(flushId)?.resolve(false, applicationError(reason).message);
+              if (
+                mountedRef.current &&
+                currentEpochRef.current === startedEpoch &&
+                retiredEpochRef.current < startedEpoch
+              ) {
+                setLocalSyncError(`Could not prepare save: ${applicationError(reason).message}`);
+              }
+              return null;
             }
-          } catch (reason) {
-            flushWaitersRef.current.get(flushId)?.resolve(false, applicationError(reason).message);
-            setLocalSyncError(`Could not prepare save: ${applicationError(reason).message}`);
-            return null;
+            const outcome = await waitPromise;
+            if (
+              !mountedRef.current ||
+              outcome.retired ||
+              currentEpochRef.current !== startedEpoch ||
+              retiredEpochRef.current >= startedEpoch
+            ) {
+              return null;
+            }
+            if (!outcome.ok) {
+              setLocalSyncError(outcome.error ?? 'Save preparation failed.');
+              return null;
+            }
+            return { prepared: true };
+          } finally {
+            activePrepareSaveDocsRef.current.delete(documentId);
+            if (
+              mountedRef.current &&
+              currentEpochRef.current === startedEpoch &&
+              retiredEpochRef.current < startedEpoch
+            ) {
+              setLocalBarrierFrozen(false);
+            }
           }
-          const outcome = await waitPromise;
-          if (!outcome.ok) {
-            setLocalSyncError(outcome.error ?? 'Save preparation failed.');
-            return null;
-          }
-          return { prepared: true };
         }}
         onCancelSaveApproval={(documentId) => {
           void sendIntent({ kind: 'cancelSaveApproval', documentId });

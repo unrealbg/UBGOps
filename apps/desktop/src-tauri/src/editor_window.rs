@@ -196,6 +196,8 @@ pub struct DetachedConflictRemoteSnapshotProjection {
     pub newline: TextNewline,
     pub bom: bool,
     pub max_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
     pub acquired_at: String,
 }
 
@@ -271,6 +273,10 @@ pub struct DetachedDocumentTabProjection {
     pub active_transfer_job_id: Option<String>,
     pub edit_error: Option<String>,
     pub stale_revision: bool,
+    #[serde(default)]
+    pub authority_expired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_content_sha256: Option<String>,
     pub can_undo: bool,
     pub can_redo: bool,
     pub last_saved_at: Option<String>,
@@ -1446,6 +1452,8 @@ mod tests {
                 active_transfer_job_id: None,
                 edit_error: None,
                 stale_revision: false,
+                authority_expired: false,
+                baseline_content_sha256: None,
                 can_undo: false,
                 can_redo: false,
                 last_saved_at: None,
@@ -2088,6 +2096,23 @@ mod tests {
         assert_eq!(
             coord.on_editor_destroyed(EDITOR_WINDOW_LABEL),
             Some((e2, false))
+        );
+    }
+
+    #[test]
+    fn detached_tab_projection_round_trips_authority_expired_and_sha256_fields() {
+        let mut env = sample_envelope("host-a", 1, 1);
+        env.tabs[0].authority_expired = true;
+        env.tabs[0].stale_revision = true;
+        env.tabs[0].edit_document_id = None;
+        env.tabs[0].baseline_content_sha256 = Some("a".repeat(64));
+        env.validate().unwrap();
+        let json = serde_json::to_string(&env).unwrap();
+        let decoded: DetachedEditorStateEnvelope = serde_json::from_str(&json).unwrap();
+        assert!(decoded.tabs[0].authority_expired);
+        assert_eq!(
+            decoded.tabs[0].baseline_content_sha256.as_deref(),
+            Some("a".repeat(64).as_str())
         );
     }
 }

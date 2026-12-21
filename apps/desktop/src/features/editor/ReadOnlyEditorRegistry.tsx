@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import type {
+  AppError,
   FileOperationPlan,
   RemoteTextDocument,
   SftpSessionInfo,
@@ -220,6 +221,7 @@ export interface ConflictRemoteSnapshot {
   readonly newline: TextNewline;
   readonly bom: boolean;
   readonly maxBytes: number;
+  readonly contentSha256?: string | null;
   readonly acquiredAt: string;
 }
 
@@ -377,6 +379,8 @@ export interface ReadOnlyDocumentTab {
   readonly activeTransferJobId: string | null;
   readonly editError: string | null;
   readonly staleRevision: boolean;
+  readonly authorityExpired?: boolean;
+  readonly baselineContentSha256?: string | null;
   readonly canUndo: boolean;
   readonly canRedo: boolean;
   readonly lastSavedAt: string | null;
@@ -1044,6 +1048,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   const pendingRef = useRef<Map<string, InternalPendingOpen>>(new Map());
   const pendingEditOpenRef = useRef<Map<string, InternalPendingEditOpen>>(new Map());
   const activeRecoveryByTabRef = useRef<Map<string, InternalPendingRecovery>>(new Map());
+  const activePrepareSaveByTabRef = useRef<Set<string>>(new Set());
   const activeSaveAttemptByTabRef = useRef<Map<string, SaveAttemptRecord>>(new Map());
   const activeRefreshByTabRef = useRef<Map<string, PostSaveRefreshRecord>>(new Map());
   const activeReloadByTabRef = useRef<Map<string, ReloadOperationRecord>>(new Map());
@@ -4383,10 +4388,12 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             newline: refreshed.newline,
             bom: refreshed.bom,
             maxBytes: refreshed.maxBytes,
+            baselineContentSha256: refreshed.contentSha256 ?? null,
             dirty: stillDirty,
             editState: stillDirty ? 'editableModified' : 'saveConfirmed',
             lastSaveOutcome: 'confirmed',
             staleRevision: false,
+            authorityExpired: false,
             editError: null,
             lastSavedAt: refresh.savedAt,
           };
@@ -5471,6 +5478,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               conflictRecovery: null,
               savePlan: null,
               staleRevision: doc.editable ? true : doc.staleRevision,
+              authorityExpired: false,
               editState: nextState,
               lastSaveOutcome: nextOutcome,
               editError: wasInFlightSave
@@ -5675,6 +5683,8 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           activeTransferJobId: null,
           editError: null,
           staleRevision: false,
+          authorityExpired: false,
+          baselineContentSha256: null,
           canUndo: false,
           canRedo: false,
           lastSavedAt: null,
@@ -5881,6 +5891,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             newline: result.newline,
             bom: result.bom,
             maxBytes: result.maxBytes,
+            baselineContentSha256: result.contentSha256 ?? null,
             editable: true,
             editState: 'editableClean',
             lastSaveOutcome: 'none',
@@ -5897,6 +5908,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             savePlan: null,
             editError: null,
             staleRevision: false,
+            authorityExpired: false,
             canUndo: false,
             canRedo: false,
           };
@@ -6142,6 +6154,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           newline: result.newline,
           bom: result.bom,
           maxBytes: result.maxBytes,
+          baselineContentSha256: result.contentSha256 ?? null,
           modifiedAt: null,
           permissions: null,
           languageId: language.id,
@@ -6164,6 +6177,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           activeTransferJobId: null,
           editError: null,
           staleRevision: false,
+          authorityExpired: false,
           canUndo: false,
           canRedo: false,
           lastSavedAt: null,
@@ -6522,10 +6536,124 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const findBlockingUnreleasedAuthority = useCallback(
+    (owner: SessionOwnerTuple, path: string): AuthorityFenceRecord | null => {
+      const targetTuple = {
+        hostId: owner.hostId,
+        hostSessionId: owner.hostSessionId,
+        sftpSessionId: owner.id,
+      };
+      for (const rec of unreleasedAuthoritiesRef.current.values()) {
+        if (
+          isSessionLive(rec.authority.session) &&
+          sameSessionTuple(
+            {
+              hostId: rec.authority.session.hostId,
+              hostSessionId: rec.authority.session.hostSessionId,
+              sftpSessionId: rec.authority.session.id,
+            },
+            targetTuple,
+          ) &&
+          rec.authority.path === path
+        ) {
+          return rec;
+        }
+      }
+      return null;
+    },
+    [isSessionLive],
+  );
+
+  const hasPendingRecoveryForDestination = useCallback(
+    (owner: SessionOwnerTuple, path: string, excludeRecoveryId?: string): boolean => {
+      const targetTuple = {
+        hostId: owner.hostId,
+        hostSessionId: owner.hostSessionId,
+        sftpSessionId: owner.id,
+      };
+      for (const recovery of activeRecoveryByTabRef.current.values()) {
+        if (excludeRecoveryId && recovery.recoveryId === excludeRecoveryId) {
+          continue;
+        }
+        if (
+          isSessionLive(recovery.session) &&
+          sameSessionTuple(
+            {
+              hostId: recovery.session.hostId,
+              hostSessionId: recovery.session.hostSessionId,
+              sftpSessionId: recovery.session.id,
+            },
+            targetTuple,
+          ) &&
+          recovery.path === path
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [isSessionLive],
+  );
+
+  const hasOtherLiveAuthorityForDestination = useCallback(
+    (excludeDocumentId: string, owner: SessionOwnerTuple, path: string): boolean => {
+      const targetTuple = {
+        hostId: owner.hostId,
+        hostSessionId: owner.hostSessionId,
+        sftpSessionId: owner.id,
+      };
+      for (const doc of documentsRef.current) {
+        if (doc.id === excludeDocumentId || doc.disconnected) continue;
+        if (
+          doc.path === path &&
+          sameSessionTuple(doc, targetTuple) &&
+          isSessionLive(tabSession(doc)) &&
+          (doc.editable ||
+            doc.editDocumentId !== null ||
+            doc.retainedAuthority !== null ||
+            doc.conflictRecovery?.remoteRevision != null)
+        ) {
+          return true;
+        }
+      }
+      for (const res of externalReservationsRef.current.values()) {
+        if (
+          res.path === path &&
+          sameSessionTuple(res, targetTuple) &&
+          isSessionLive({
+            hostId: res.hostId,
+            hostSessionId: res.hostSessionId,
+            id: res.sftpSessionId,
+          })
+        ) {
+          return true;
+        }
+      }
+      for (const ext of externalEditsRef.current.values()) {
+        if (
+          !ext.disconnected &&
+          ext.path === path &&
+          sameSessionTuple(ext, targetTuple) &&
+          isSessionLive({
+            hostId: ext.hostId,
+            hostSessionId: ext.hostSessionId,
+            id: ext.sftpSessionId,
+          })
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [isSessionLive],
+  );
+
   const prepareSave = useCallback(
     async (documentId: string, session: SftpSessionInfo): Promise<FileOperationPlan | null> => {
       if (closeAdmissionFrozenRef.current) return null;
+      if (activePrepareSaveByTabRef.current.has(documentId)) return null;
       const target = documentsRef.current.find((doc) => doc.id === documentId);
+      const hasRecoverableExpiredAuthority = Boolean(target?.authorityExpired);
       if (
         !target ||
         !target.editable ||
@@ -6537,8 +6665,8 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         activeRefreshByTabRef.current.has(documentId) ||
         activeReloadByTabRef.current.has(documentId) ||
         activeRecoveryByTabRef.current.has(documentId) ||
-        !target.editDocumentId ||
-        target.staleRevision ||
+        (!target.editDocumentId && !hasRecoverableExpiredAuthority) ||
+        (target.staleRevision && !hasRecoverableExpiredAuthority) ||
         target.editState === 'openingForEdit' ||
         target.editState === 'savePreparation' ||
         target.editState === 'cancellingSave' ||
@@ -6593,14 +6721,18 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
 
       const owner = ownerTuple(session);
       const baselineText = target.baselineText;
+      const baselineOriginalBytes = target.originalBytes;
+      const baselineContentSha256 = target.baselineContentSha256 ?? null;
       const snapshotText = target.draftText;
       const snapshotGeneration = target.bufferGeneration;
+      const snapshotModelRevision = target.modelRevision;
       const snapshotNewline = target.newline;
       const snapshotBom = target.bom;
       const editDocumentId = target.editDocumentId;
       const expectedAuthGen = target.retainedAuthority?.authorityGeneration ?? null;
       const prepGen = bumpTabGen(documentId);
 
+      activePrepareSaveByTabRef.current.add(documentId);
       updateTab(documentId, (doc) => ({
         ...doc,
         editState: 'savePreparation',
@@ -6608,15 +6740,20 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         editError: null,
       }));
 
-      try {
-        const plan = await filesApi.planTextSave(owner, editDocumentId, snapshotText);
+      const applyPlanSuccess = (
+        plan: FileOperationPlan,
+        boundDocumentId: string,
+        expectedAuthorityGen: number | null,
+      ): FileOperationPlan | null => {
         const current = documentsRef.current.find((doc) => doc.id === documentId);
         if (
           !mountedRef.current ||
+          closeAdmissionFrozenRef.current ||
           !current ||
           current.disconnected ||
           opGenByTabRef.current.get(documentId) !== prepGen ||
-          current.editDocumentId !== editDocumentId ||
+          current.editDocumentId !== boundDocumentId ||
+          (current.retainedAuthority?.authorityGeneration ?? null) !== expectedAuthorityGen ||
           current.editState !== 'savePreparation' ||
           !isSessionLive(owner) ||
           findConflictingMutationProtection(owner, current.path) !== null ||
@@ -6627,7 +6764,9 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           bestEffortDiscardPlan(owner, plan.id);
           if (mountedRef.current && current && !current.disconnected) {
             updateTab(documentId, (doc) =>
-              doc.editState === 'savePreparation' && doc.savePlan === null
+              doc.editState === 'savePreparation' &&
+              doc.savePlan === null &&
+              opGenByTabRef.current.get(documentId) === prepGen
                 ? {
                     ...doc,
                     savePlan: null,
@@ -6653,6 +6792,8 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           ...doc,
           editState: 'savePreparation',
           savePlan: immutablePlan,
+          staleRevision: false,
+          authorityExpired: false,
           editError: null,
         }));
         if (snapshotText !== baselineText) {
@@ -6667,21 +6808,30 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             text: snapshotText,
             newline: snapshotNewline,
             bom: snapshotBom,
-            revisionDocumentId: editDocumentId,
+            revisionDocumentId: boundDocumentId,
             saveOpId: null,
             bufferGeneration: snapshotGeneration,
             modelRevision: current.modelRevision,
           });
         }
         return plan;
-      } catch (reason) {
-        const err = applicationError(reason);
+      };
+
+      const failNonExpiredPlan = (
+        err: AppError,
+        boundDocId: string | null,
+        authGenForGuard: number | null,
+        markAuthorityExpired = false,
+      ): null => {
         const isConflict = err.code === 'conflict';
+        if (boundDocId) {
+          void filesApi.discardTextDocument(owner, boundDocId).catch(() => undefined);
+        }
         updateTab(documentId, (doc) => {
           if (
             doc.editState !== 'savePreparation' ||
             opGenByTabRef.current.get(documentId) !== prepGen ||
-            (doc.retainedAuthority?.authorityGeneration ?? null) !== expectedAuthGen
+            (doc.retainedAuthority?.authorityGeneration ?? null) !== authGenForGuard
           ) {
             return doc;
           }
@@ -6691,12 +6841,12 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
                 usable: false,
                 ownershipState: 'staleCleanupRequired',
               }
-            : editDocumentId
+            : boundDocId
               ? {
-                  documentId: editDocumentId,
+                  documentId: boundDocId,
                   session: owner,
                   path: doc.path,
-                  authorityGeneration: expectedAuthGen ?? -1,
+                  authorityGeneration: authGenForGuard ?? -1,
                   usable: false,
                   ownershipState: 'staleCleanupRequired',
                 }
@@ -6705,6 +6855,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             ...doc,
             savePlan: null,
             staleRevision: true,
+            authorityExpired: markAuthorityExpired,
             editDocumentId: null,
             retainedAuthority: preservedAuthority,
             editState: isConflict ? 'conflictDetected' : 'saveFailed',
@@ -6713,9 +6864,386 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
           };
         });
         return null;
+      };
+
+      const reacquireAfterExpiredAuthority = async (
+        expiredDocId: string | null,
+      ): Promise<FileOperationPlan | null> => {
+        const currentBefore = documentsRef.current.find((doc) => doc.id === documentId);
+        const blockingBefore = findBlockingUnreleasedAuthority(owner, target.path);
+        const preCheckFailReason =
+          !mountedRef.current || closeAdmissionFrozenRef.current || !currentBefore || currentBefore.disconnected
+            ? 'Cannot re-verify editor authority because the document or application is no longer active.'
+            : opGenByTabRef.current.get(documentId) !== prepGen || currentBefore.editState !== 'savePreparation'
+              ? 'Save preparation state changed before re-verifying expired authority.'
+              : !isSessionLive(owner) ||
+                  !sameSessionTuple(currentBefore, {
+                    hostId: owner.hostId,
+                    hostSessionId: owner.hostSessionId,
+                    sftpSessionId: owner.id,
+                  })
+                ? 'Cannot re-verify expired editor authority because the SFTP session is no longer active.'
+                : hasUnresolvedMutationFence(owner, target.path) ||
+                    findConflictingMutationProtection(owner, target.path) !== null
+                  ? 'Cannot re-verify expired editor authority while a file mutation or unresolved fence is active.'
+                  : blockingBefore !== null ||
+                      hasPendingRecoveryForDestination(owner, target.path) ||
+                      hasOtherLiveAuthorityForDestination(documentId, owner, target.path)
+                    ? 'Cannot re-verify expired editor authority while another edit authority or recovery is active for this file.'
+                    : currentBefore.bufferGeneration !== snapshotGeneration ||
+                        currentBefore.baselineText !== baselineText ||
+                        currentBefore.draftText !== snapshotText
+                      ? 'Document text changed while re-verifying expired authority. Press Save again.'
+                      : null;
+
+        if (preCheckFailReason) {
+          if (mountedRef.current && currentBefore && !currentBefore.disconnected) {
+            updateTab(documentId, (doc) =>
+              doc.editState === 'savePreparation' && opGenByTabRef.current.get(documentId) === prepGen
+                ? {
+                    ...doc,
+                    savePlan: null,
+                    staleRevision: true,
+                    authorityExpired: isSessionLive(owner),
+                    editDocumentId: null,
+                    editState: 'saveFailed',
+                    lastSaveOutcome: 'failed',
+                    editError: preCheckFailReason,
+                  }
+                : doc,
+            );
+          }
+          return null;
+        }
+
+        if (expiredDocId) {
+          void filesApi.discardTextDocument(owner, expiredDocId).catch(() => undefined);
+        }
+
+        let acquiredRemote: RemoteTextDocument | null = null;
+        let authorityCommitted = false;
+        try {
+          acquiredRemote = await filesApi.openText(owner, target.path);
+          const fresh = acquiredRemote;
+          const freshOwner: SessionOwnerTuple = {
+            hostId: fresh.hostId,
+            hostSessionId: fresh.hostSessionId,
+            id: fresh.sftpSessionId,
+          };
+          const currentAfterOpen = documentsRef.current.find((doc) => doc.id === documentId);
+          const remoteValidation = validateEditableText(fresh.text, fresh.newline, fresh.bom);
+          const postOpenConflict = findConflictingMutationProtection(owner, target.path);
+          const postOpenBlocked =
+            findBlockingUnreleasedAuthority(owner, target.path) !== null ||
+            hasPendingRecoveryForDestination(owner, target.path) ||
+            hasOtherLiveAuthorityForDestination(documentId, owner, target.path);
+
+          const canAdoptFresh =
+            mountedRef.current &&
+            !closeAdmissionFrozenRef.current &&
+            currentAfterOpen != null &&
+            !currentAfterOpen.disconnected &&
+            opGenByTabRef.current.get(documentId) === prepGen &&
+            currentAfterOpen.editState === 'savePreparation' &&
+            isSessionLive(owner) &&
+            Boolean(fresh.id) &&
+            fresh.hostId === owner.hostId &&
+            fresh.hostSessionId === owner.hostSessionId &&
+            fresh.sftpSessionId === owner.id &&
+            fresh.path === target.path &&
+            sameSessionTuple(currentAfterOpen, {
+              hostId: fresh.hostId,
+              hostSessionId: fresh.hostSessionId,
+              sftpSessionId: fresh.sftpSessionId,
+            }) &&
+            !hasUnresolvedMutationFence(owner, target.path) &&
+            postOpenConflict === null &&
+            !postOpenBlocked &&
+            remoteValidation.canHoldLocally &&
+            currentAfterOpen.bufferGeneration === snapshotGeneration &&
+            currentAfterOpen.baselineText === baselineText &&
+            currentAfterOpen.draftText === snapshotText;
+
+          if (!canAdoptFresh) {
+            if (fresh.id) {
+              fenceOrDiscardAbandonedAuthority(
+                freshOwner,
+                fresh.id,
+                fresh.path,
+                'staleCleanupRequired',
+              );
+            }
+            if (mountedRef.current && currentAfterOpen && !currentAfterOpen.disconnected) {
+              const reasonMsg = !remoteValidation.canHoldLocally
+                ? (remoteValidation.reason ??
+                  'Fresh remote content exceeds local buffer limits. Your draft is preserved.')
+                : currentAfterOpen.bufferGeneration !== snapshotGeneration ||
+                    currentAfterOpen.draftText !== snapshotText
+                  ? 'Document text changed while re-verifying expired authority. Press Save again; your draft was preserved.'
+                  : postOpenConflict !== null
+                    ? formatMutationProtectionReason(postOpenConflict, 'prepare save for', target.path)
+                    : 'Re-verification of expired editor authority was aborted due to a concurrent state or session change. Your draft was preserved.';
+              updateTab(documentId, (doc) =>
+                opGenByTabRef.current.get(documentId) === prepGen && doc.editState === 'savePreparation'
+                  ? {
+                      ...doc,
+                      savePlan: null,
+                      staleRevision: true,
+                      authorityExpired: isSessionLive(owner),
+                      editDocumentId: null,
+                      editState: 'saveFailed',
+                      lastSaveOutcome: 'failed',
+                      editError: reasonMsg,
+                    }
+                  : doc,
+              );
+            }
+            return null;
+          }
+
+          const freshAuthority = allocateAuthority(fresh.id, freshOwner, fresh.path);
+          const freshSha = fresh.contentSha256 ?? null;
+          const shaPresent = Boolean(baselineContentSha256 || freshSha);
+          const shaMatches =
+            !shaPresent ||
+            (Boolean(baselineContentSha256) &&
+              Boolean(freshSha) &&
+              freshSha === baselineContentSha256);
+          const remoteUnchanged =
+            fresh.text === baselineText &&
+            fresh.newline === snapshotNewline &&
+            fresh.bom === snapshotBom &&
+            fresh.originalBytes === baselineOriginalBytes &&
+            shaMatches;
+
+          if (remoteUnchanged) {
+            const boundOk = updateTab(documentId, (doc) => {
+              if (
+                opGenByTabRef.current.get(documentId) !== prepGen ||
+                doc.disconnected ||
+                doc.editState !== 'savePreparation'
+              ) {
+                return doc;
+              }
+              return {
+                ...doc,
+                editDocumentId: fresh.id,
+                retainedAuthority: freshAuthority,
+                authorityExpired: false,
+                staleRevision: false,
+                baselineContentSha256: freshSha ?? baselineContentSha256,
+                originalBytes: fresh.originalBytes,
+                maxBytes: fresh.maxBytes,
+              };
+            });
+            if (!boundOk) {
+              fenceOrDiscardAbandonedAuthority(
+                freshOwner,
+                fresh.id,
+                fresh.path,
+                'staleCleanupRequired',
+                freshAuthority,
+              );
+              return null;
+            }
+            authorityCommitted = true;
+            try {
+              const plan = await filesApi.planTextSave(owner, fresh.id, snapshotText);
+              return applyPlanSuccess(plan, fresh.id, freshAuthority.authorityGeneration);
+            } catch (retryPlanReason) {
+              const retryErr = applicationError(retryPlanReason);
+              return failNonExpiredPlan(
+                retryErr,
+                fresh.id,
+                freshAuthority.authorityGeneration,
+                retryErr.code === 'editorDocumentExpired',
+              );
+            }
+          }
+
+          // Case (b): Remote file changed remotely (content, newline, BOM, byte length, or SHA-256).
+          // Route directly into ConflictRecoveryView with 100% of draft & Session History preserved.
+          const recoveryId = `cr-${++nextRecoveryIdRef.current}`;
+          const acquiredAt = new Date().toISOString();
+          const mergeResult = computeThreeWayMerge({
+            baseText: baselineText,
+            localText: snapshotText,
+            remoteText: fresh.text,
+            baseEncoding: { newline: snapshotNewline, bom: snapshotBom },
+            localEncoding: { newline: snapshotNewline, bom: snapshotBom },
+            remoteEncoding: { newline: fresh.newline, bom: fresh.bom },
+          });
+          const resolvingState: ConflictRecoveryState = {
+            recoveryId,
+            documentId: currentAfterOpen.id,
+            hostId: fresh.hostId,
+            hostSessionId: fresh.hostSessionId,
+            sftpSessionId: fresh.sftpSessionId,
+            path: fresh.path,
+            localBufferGeneration: snapshotGeneration,
+            modelGeneration: peekRegisteredModelGeneration(documentId),
+            originalBaselineText: baselineText,
+            originalAuthorityDocumentId:
+              currentAfterOpen.retainedAuthority?.documentId ?? expiredDocId ?? null,
+            originalNewline: snapshotNewline,
+            originalBom: snapshotBom,
+            localDraftText: snapshotText,
+            phase: 'resolving',
+            remoteRevision: {
+              authority: freshAuthority,
+              text: fresh.text,
+              originalBytes: fresh.originalBytes,
+              newline: fresh.newline,
+              bom: fresh.bom,
+              maxBytes: fresh.maxBytes,
+              contentSha256: freshSha,
+              acquiredAt,
+            },
+            mergeResult,
+            resolutionDraft: INITIAL_CONFLICT_RESOLUTION_DRAFT,
+            failureKind: null,
+            failureMessage: null,
+            startedAt: acquiredAt,
+          };
+          const routedConflict = updateTab(documentId, (doc) => {
+            if (
+              opGenByTabRef.current.get(documentId) !== prepGen ||
+              doc.disconnected ||
+              doc.editState !== 'savePreparation' ||
+              closeAdmissionFrozenRef.current
+            ) {
+              return doc;
+            }
+            return {
+              ...doc,
+              savePlan: null,
+              editDocumentId: null,
+              retainedAuthority: null,
+              staleRevision: true,
+              authorityExpired: false,
+              editState: 'conflictDetected',
+              lastSaveOutcome: 'conflict',
+              conflictRecovery: resolvingState,
+              editError:
+                'The editor authority expired after inactivity and the remote file changed. Resolve the conflict below; your draft and session history were preserved.',
+            };
+          });
+          if (!routedConflict) {
+            fenceOrDiscardAbandonedAuthority(
+              freshOwner,
+              fresh.id,
+              fresh.path,
+              'staleCleanupRequired',
+              freshAuthority,
+            );
+            return null;
+          }
+          authorityCommitted = true;
+          if (snapshotText !== baselineText) {
+            recordTabHistoryVersion({
+              documentId: currentAfterOpen.id,
+              hostId: currentAfterOpen.hostId,
+              hostSessionId: currentAfterOpen.hostSessionId,
+              sftpSessionId: currentAfterOpen.sftpSessionId,
+              path: currentAfterOpen.path,
+              provenance: 'localDraft',
+              captureReason: 'preSaveDraft',
+              text: snapshotText,
+              newline: snapshotNewline,
+              bom: snapshotBom,
+              revisionDocumentId: resolvingState.originalAuthorityDocumentId,
+              saveOpId: null,
+              bufferGeneration: snapshotGeneration,
+              modelRevision: snapshotModelRevision,
+            });
+          }
+          return null;
+        } catch (reacquireReason) {
+          if (acquiredRemote && acquiredRemote.id && !authorityCommitted) {
+            const acquiredOwner: SessionOwnerTuple = {
+              hostId: acquiredRemote.hostId,
+              hostSessionId: acquiredRemote.hostSessionId,
+              id: acquiredRemote.sftpSessionId,
+            };
+            fenceOrDiscardAbandonedAuthority(
+              acquiredOwner,
+              acquiredRemote.id,
+              acquiredRemote.path,
+              'staleCleanupRequired',
+            );
+          }
+          const reacquireErr = applicationError(reacquireReason);
+          updateTab(documentId, (doc) => {
+            if (
+              opGenByTabRef.current.get(documentId) !== prepGen ||
+              doc.disconnected ||
+              doc.editState !== 'savePreparation'
+            ) {
+              return doc;
+            }
+            const preservedAuthority: EditorAuthorityHandle | null = doc.retainedAuthority
+              ? {
+                  ...doc.retainedAuthority,
+                  usable: false,
+                  ownershipState: 'staleCleanupRequired',
+                }
+              : expiredDocId
+                ? {
+                    documentId: expiredDocId,
+                    session: owner,
+                    path: doc.path,
+                    authorityGeneration: expectedAuthGen ?? -1,
+                    usable: false,
+                    ownershipState: 'staleCleanupRequired',
+                  }
+                : null;
+            return {
+              ...doc,
+              savePlan: null,
+              staleRevision: true,
+              authorityExpired: true,
+              editDocumentId: null,
+              retainedAuthority: preservedAuthority,
+              editState: 'saveFailed',
+              lastSaveOutcome: 'failed',
+              editError: `Editor document authority expired and the remote file could not be re-verified (${reacquireErr.message}). Your unsaved draft and session history are preserved.`,
+            };
+          });
+          return null;
+        }
+      };
+
+      try {
+        if (!editDocumentId) {
+          return await reacquireAfterExpiredAuthority(null);
+        }
+        try {
+          const plan = await filesApi.planTextSave(owner, editDocumentId, snapshotText);
+          return applyPlanSuccess(plan, editDocumentId, expectedAuthGen);
+        } catch (reason) {
+          const err = applicationError(reason);
+          if (err.code === 'editorDocumentExpired') {
+            return await reacquireAfterExpiredAuthority(editDocumentId);
+          }
+          return failNonExpiredPlan(err, null, expectedAuthGen, false);
+        }
+      } finally {
+        activePrepareSaveByTabRef.current.delete(documentId);
       }
     },
-    [bumpTabGen, findConflictingMutationProtection, isSessionLive, recordTabHistoryVersion, updateTab],
+    [
+      allocateAuthority,
+      bumpTabGen,
+      fenceOrDiscardAbandonedAuthority,
+      findBlockingUnreleasedAuthority,
+      findConflictingMutationProtection,
+      hasOtherLiveAuthorityForDestination,
+      hasPendingRecoveryForDestination,
+      hasUnresolvedMutationFence,
+      isSessionLive,
+      recordTabHistoryVersion,
+      updateTab,
+    ],
   );
 
   const cancelSavePreparation = useCallback(
@@ -7334,6 +7862,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               newline: fresh.newline,
               bom: fresh.bom,
               maxBytes: fresh.maxBytes,
+              baselineContentSha256: fresh.contentSha256 ?? null,
               editable: true,
               editState: 'editableClean',
               lastSaveOutcome: 'none',
@@ -7349,6 +7878,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               savePlan: null,
               activeTransferJobId: null,
               staleRevision: false,
+              authorityExpired: false,
               editError: null,
               canUndo: false,
               canRedo: false,
@@ -7388,6 +7918,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
                   savePlan: null,
                   editDocumentId: null,
                   staleRevision: true,
+                  authorityExpired: false,
                   editState: fallbackRestoreState({ ...doc, dirty: doc.draftText !== doc.baselineText }),
                   editError: applicationError(reason).message,
                 }
@@ -7435,6 +7966,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             newline: freshRo.newline,
             bom: freshRo.bom,
             maxBytes: freshRo.maxBytes,
+            baselineContentSha256: null,
             modifiedAt: freshRo.modifiedAt,
             permissions: freshRo.permissions,
             editable: false,
@@ -7894,118 +8426,6 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       }
     },
     [findConflictingMutationProtection, hasUnresolvedMutationFence, isSessionLive, recordTabHistoryVersion, updateTab],
-  );
-
-  const findBlockingUnreleasedAuthority = useCallback(
-    (owner: SessionOwnerTuple, path: string): AuthorityFenceRecord | null => {
-      const targetTuple = {
-        hostId: owner.hostId,
-        hostSessionId: owner.hostSessionId,
-        sftpSessionId: owner.id,
-      };
-      for (const rec of unreleasedAuthoritiesRef.current.values()) {
-        if (
-          isSessionLive(rec.authority.session) &&
-          sameSessionTuple(
-            {
-              hostId: rec.authority.session.hostId,
-              hostSessionId: rec.authority.session.hostSessionId,
-              sftpSessionId: rec.authority.session.id,
-            },
-            targetTuple,
-          ) &&
-          rec.authority.path === path
-        ) {
-          return rec;
-        }
-      }
-      return null;
-    },
-    [isSessionLive],
-  );
-
-  const hasPendingRecoveryForDestination = useCallback(
-    (owner: SessionOwnerTuple, path: string, excludeRecoveryId?: string): boolean => {
-      const targetTuple = {
-        hostId: owner.hostId,
-        hostSessionId: owner.hostSessionId,
-        sftpSessionId: owner.id,
-      };
-      for (const recovery of activeRecoveryByTabRef.current.values()) {
-        if (excludeRecoveryId && recovery.recoveryId === excludeRecoveryId) {
-          continue;
-        }
-        if (
-          isSessionLive(recovery.session) &&
-          sameSessionTuple(
-            {
-              hostId: recovery.session.hostId,
-              hostSessionId: recovery.session.hostSessionId,
-              sftpSessionId: recovery.session.id,
-            },
-            targetTuple,
-          ) &&
-          recovery.path === path
-        ) {
-          return true;
-        }
-      }
-      return false;
-    },
-    [isSessionLive],
-  );
-
-  const hasOtherLiveAuthorityForDestination = useCallback(
-    (excludeDocumentId: string, owner: SessionOwnerTuple, path: string): boolean => {
-      const targetTuple = {
-        hostId: owner.hostId,
-        hostSessionId: owner.hostSessionId,
-        sftpSessionId: owner.id,
-      };
-      for (const doc of documentsRef.current) {
-        if (doc.id === excludeDocumentId || doc.disconnected) continue;
-        if (
-          doc.path === path &&
-          sameSessionTuple(doc, targetTuple) &&
-          isSessionLive(tabSession(doc)) &&
-          (doc.editable ||
-            doc.editDocumentId !== null ||
-            doc.retainedAuthority !== null ||
-            doc.conflictRecovery?.remoteRevision != null)
-        ) {
-          return true;
-        }
-      }
-      for (const res of externalReservationsRef.current.values()) {
-        if (
-          res.path === path &&
-          sameSessionTuple(res, targetTuple) &&
-          isSessionLive({
-            hostId: res.hostId,
-            hostSessionId: res.hostSessionId,
-            id: res.sftpSessionId,
-          })
-        ) {
-          return true;
-        }
-      }
-      for (const ext of externalEditsRef.current.values()) {
-        if (
-          !ext.disconnected &&
-          ext.path === path &&
-          sameSessionTuple(ext, targetTuple) &&
-          isSessionLive({
-            hostId: ext.hostId,
-            hostSessionId: ext.hostSessionId,
-            id: ext.sftpSessionId,
-          })
-        ) {
-          return true;
-        }
-      }
-      return false;
-    },
-    [isSessionLive],
   );
 
   const updateConflictRecoveryDraft = useCallback(
@@ -8794,6 +9214,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               newline: fresh.newline,
               bom: fresh.bom,
               maxBytes: fresh.maxBytes,
+              contentSha256: fresh.contentSha256 ?? null,
               acquiredAt,
             },
             mergeResult,
@@ -8817,6 +9238,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
               editDocumentId: null,
               retainedAuthority: null,
               staleRevision: true,
+              authorityExpired: false,
               conflictRecovery: resolvingState,
               editError: null,
             };
@@ -9145,12 +9567,14 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
             newline: remoteRev.newline,
             bom: remoteRev.bom,
             maxBytes: remoteRev.maxBytes,
+            baselineContentSha256: remoteRev.contentSha256 ?? null,
             dirty: nextDirty,
             bufferGeneration: doc.bufferGeneration + 1,
             savePlan: null,
             editDocumentId: remoteRev.authority.documentId,
             retainedAuthority: remoteRev.authority,
             staleRevision: false,
+            authorityExpired: false,
             lastSaveOutcome: 'none',
             editState: nextDirty ? 'editableModified' : 'editableClean',
             conflictRecovery: null,

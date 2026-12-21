@@ -889,11 +889,15 @@ export function useDetachedEditorBridge({
             return;
           }
           const plan = await reg.prepareSave(intent.documentId, ctx.sftp);
+          const updatedTab = registryRef.current.documents.find((d) => d.id === intent.documentId);
+          const handledViaTabState = Boolean(
+            plan || updatedTab?.conflictRecovery || updatedTab?.editError,
+          );
           const latest = sessionRef.current ?? nextSessionBase;
           await pushStateToDetached({
             ...latest,
             appliedFlushId: intent.flushId,
-            syncError: plan ? null : latest.syncError,
+            syncError: handledViaTabState ? null : latest.syncError,
           });
           break;
         }

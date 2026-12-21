@@ -147,6 +147,7 @@ impl Application {
             ));
         }
         let (text, newline, bom) = ubgops_sftp::decode_text(&bytes)?;
+        let content_sha256 = ubgops_sftp::content_sha256_hex(&bytes);
         let id = self.file_plans.register_editor_document(
             client.as_ref(),
             path.clone(),
@@ -166,6 +167,7 @@ impl Application {
             newline,
             bom,
             max_bytes: ubgops_model::MAX_REMOTE_EDITOR_BYTES as u32,
+            content_sha256: Some(content_sha256),
         })
     }
 
