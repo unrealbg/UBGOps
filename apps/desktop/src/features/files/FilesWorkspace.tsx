@@ -12,8 +12,11 @@ import type {
 } from '@ubgops/protocol';
 import { Button, Modal, Notice, Spinner } from '@ubgops/ui';
 import { applicationError, filesApi } from '../../api/client';
+import { isSftpRefreshShortcut } from '../../browserNavigationGuard';
 import { useHostSession } from '../../api/queries';
 import { Icon } from '../../components/Icon';
+import { FileTypeIcon, hasBinaryExtension } from '../../components/FileTypeIcon';
+import { bytesPerSecond } from '../overview/format';
 import { buildRemoteBreadcrumbs, parentRemotePath } from './remotePath';
 import {
   OVERFLOW_MENU_MAX_HEIGHT_PX,
@@ -47,6 +50,8 @@ type Approval = {
   openDocumentWarnings?: readonly string[];
 };
 
+const MAX_REMOTE_EDITOR_BYTES = 1_048_576n;
+
 const KNOWN_FILE_MUTATION_NON_EXECUTION_CODES = new Set<AppError['code']>([
   'conflict',
   'notFound',
@@ -77,6 +82,7 @@ export function FilesWorkspace(props: {
   sftpCoordinator?: HostSftpCoordinatorState;
   editorHoisted?: boolean;
   onRevealEditor?: () => boolean | void;
+  onOpenInDetachedEditor?: () => Promise<boolean> | boolean;
   onDirectorySnapshotChange?: (snapshot: { currentPath: string | null; files: QuickOpenRemoteFile[] }) => void;
   onTransfersCountChange?: (count: number) => void;
   onLegacyModalGuardChange?: (active: boolean) => void;
@@ -107,6 +113,7 @@ function FilesWorkspaceInner({
   sftpCoordinator: externalCoordinator,
   editorHoisted = false,
   onRevealEditor,
+  onOpenInDetachedEditor,
   onDirectorySnapshotChange,
   onTransfersCountChange,
   onLegacyModalGuardChange,
@@ -125,6 +132,7 @@ function FilesWorkspaceInner({
   sftpCoordinator?: HostSftpCoordinatorState;
   editorHoisted?: boolean;
   onRevealEditor?: () => boolean | void;
+  onOpenInDetachedEditor?: () => Promise<boolean> | boolean;
   onDirectorySnapshotChange?: (snapshot: { currentPath: string | null; files: QuickOpenRemoteFile[] }) => void;
   onTransfersCountChange?: (count: number) => void;
   onLegacyModalGuardChange?: (active: boolean) => void;
@@ -169,6 +177,7 @@ function FilesWorkspaceInner({
   const [focusTransfersExpanded, setFocusTransfersExpanded] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [filter, setFilter] = useState('');
+  const [filterOpen, setFilterOpen] = useState(true);
   const [showHidden, setShowHidden] = useState(false);
   const [sort, setSort] = useState<'name' | 'size' | 'modified'>('name');
   const [descending, setDescending] = useState(false);
@@ -177,6 +186,22 @@ function FilesWorkspaceInner({
   const [blockedByMonacoEditor, setBlockedByMonacoEditor] = useState(false);
   const [refreshError, setRefreshError] = useState<{ path: string; message: string } | null>(null);
   const [copyStatus, setCopyStatus] = useState<{ tone: 'neutral' | 'warning'; message: string } | null>(null);
+  const [binaryOpenPrompt, setBinaryOpenPrompt] = useState<{
+    entry: RemoteEntry;
+    reason: string;
+    allowTryText: boolean;
+  } | null>(null);
+  const [rowContextMenu, setRowContextMenu] = useState<{
+    x: number;
+    y: number;
+    path: string | null;
+    entry: RemoteEntry;
+  } | null>(null);
+  const [emptyContextMenu, setEmptyContextMenu] = useState<{
+    x: number;
+    y: number;
+    path: string | null;
+  } | null>(null);
   const [breadcrumbMenuOpen, setBreadcrumbMenuOpen] = useState(false);
   const [breadcrumbWidth, setBreadcrumbWidth] = useState(0);
   const [panelSize, setPanelSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
@@ -191,6 +216,11 @@ function FilesWorkspaceInner({
   const [dialog, setDialog] = useState<EntryDialog>(null);
   const [properties, setProperties] = useState<RemoteEntry | null>(null);
   const [transfers, setTransfers] = useState<TransferJob[]>([]);
+  const [transferSpeeds, setTransferSpeeds] = useState<Record<string, number>>({});
+  const [recentTerminalStrip, setRecentTerminalStrip] = useState<{
+    job: TransferJob;
+    expiresAt: number;
+  } | null>(null);
   const [editor, setEditor] = useState<RemoteTextDocument | null>(null);
   const [openingEditor, setOpeningEditor] = useState(false);
   const [legacyTransferActive, setLegacyTransferActive] = useState(false);
@@ -243,6 +273,9 @@ function FilesWorkspaceInner({
   } | null>(null);
   const activeDispatchedFileMutationRef = useRef<string | null>(null);
   const copyStatusTimerRef = useRef<number | null>(null);
+  const transferSpeedSampleRef = useRef<Map<string, { bytes: bigint; timeMs: number; bps: number }>>(new Map());
+  const seenActiveTransferIdsRef = useRef<Set<string>>(new Set());
+  const recentTerminalTimerRef = useRef<number | null>(null);
 
   useLayoutEffect(() => {
     registryRef.current = registry;
@@ -266,6 +299,10 @@ function FilesWorkspaceInner({
       if (copyStatusTimerRef.current !== null) {
         window.clearTimeout(copyStatusTimerRef.current);
         copyStatusTimerRef.current = null;
+      }
+      if (recentTerminalTimerRef.current !== null) {
+        window.clearTimeout(recentTerminalTimerRef.current);
+        recentTerminalTimerRef.current = null;
       }
     };
   }, []);
@@ -491,6 +528,7 @@ function FilesWorkspaceInner({
         : preFetchRevision;
       recordDirRefreshWatermark(sessionKey, result.path, ackSeq);
       registryRef.current.acknowledgeDirectoryRefresh(session, result.path, ackSeq);
+      listingPathRef.current = result.path;
       setRefreshError(null);
       setListing({
         hostId: result.hostId,
@@ -502,6 +540,10 @@ function FilesWorkspaceInner({
         entryCap: result.entryCap,
       });
       if (isPreserveRefresh) {
+        const addressInputId = `files-address-${session.hostId}`;
+        if (typeof document !== 'undefined' && document.activeElement?.id !== addressInputId) {
+          setAddress(result.path);
+        }
         const presentPaths = new Set(result.entries.map((entry) => entry.path));
         setSelected((current) => {
           if (current.size === 0) return current;
@@ -767,9 +809,65 @@ function FilesWorkspaceInner({
     let active = true;
     const poll = () => {
       void filesApi.transfers(host.id).then((value) => {
-        if (active) {
-          transfersRef.current = value;
-          setTransfers(value);
+        if (!active) return;
+        const nowMs = Date.now();
+        const nextSpeeds: Record<string, number> = {};
+        const nextActiveIds = new Set<string>();
+        let newlyTerminated: TransferJob | null = null;
+        for (const job of value) {
+          if (isActiveTransferState(job.state)) {
+            nextActiveIds.add(job.id);
+            seenActiveTransferIdsRef.current.add(job.id);
+            const currBytes = safeParseBigInt(job.confirmedBytes);
+            const prev = transferSpeedSampleRef.current.get(job.id);
+            if (prev && nowMs > prev.timeMs && currBytes >= prev.bytes) {
+              const deltaBytes = Number(currBytes - prev.bytes);
+              const deltaSec = (nowMs - prev.timeMs) / 1000;
+              const instant = deltaSec > 0 ? deltaBytes / deltaSec : prev.bps;
+              const bps = prev.bps > 0 ? prev.bps * 0.6 + instant * 0.4 : instant;
+              transferSpeedSampleRef.current.set(job.id, { bytes: currBytes, timeMs: nowMs, bps });
+              if (bps > 0) nextSpeeds[job.id] = bps;
+            } else {
+              transferSpeedSampleRef.current.set(job.id, {
+                bytes: currBytes,
+                timeMs: nowMs,
+                bps: prev?.bps ?? 0,
+              });
+              if (prev && prev.bps > 0) nextSpeeds[job.id] = prev.bps;
+            }
+          } else {
+            transferSpeedSampleRef.current.delete(job.id);
+            if (seenActiveTransferIdsRef.current.has(job.id)) {
+              seenActiveTransferIdsRef.current.delete(job.id);
+              newlyTerminated = job;
+            }
+          }
+        }
+        // Prune speed cache entries no longer present in value.
+        for (const cachedId of Array.from(transferSpeedSampleRef.current.keys())) {
+          if (!nextActiveIds.has(cachedId)) {
+            transferSpeedSampleRef.current.delete(cachedId);
+          }
+        }
+        transfersRef.current = value;
+        setTransfers(value);
+        setTransferSpeeds(nextSpeeds);
+        if (newlyTerminated) {
+          const ttlMs =
+            newlyTerminated.state === 'failed' || newlyTerminated.state === 'outcomeUnknown'
+              ? 8_000
+              : 4_000;
+          const expiresAt = nowMs + ttlMs;
+          setRecentTerminalStrip({ job: newlyTerminated, expiresAt });
+          if (recentTerminalTimerRef.current !== null) {
+            window.clearTimeout(recentTerminalTimerRef.current);
+          }
+          recentTerminalTimerRef.current = window.setTimeout(() => {
+            recentTerminalTimerRef.current = null;
+            setRecentTerminalStrip((current) =>
+              current && current.expiresAt <= Date.now() ? null : current,
+            );
+          }, ttlMs);
         }
       }).catch(() => undefined);
     };
@@ -783,6 +881,9 @@ function FilesWorkspaceInner({
     return [...(listing?.entries ?? [])]
       .filter((entry) => (showHidden || !entry.name.startsWith('.')) && entry.displayName.toLocaleLowerCase().includes(query))
       .sort((left, right) => {
+        const leftIsDir = left.kind === 'directory' ? 0 : 1;
+        const rightIsDir = right.kind === 'directory' ? 0 : 1;
+        if (leftIsDir !== rightIsDir) return leftIsDir - rightIsDir;
         let comparison = 0;
         if (sort === 'name') comparison = left.displayName.localeCompare(right.displayName);
         if (sort === 'size') comparison = compareOptionalBigInt(left.sizeBytes, right.sizeBytes);
@@ -812,21 +913,23 @@ function FilesWorkspaceInner({
     } catch (reason) { if (session && isCurrent(session, generation)) setError(applicationError(reason).message); }
     finally { endPlanningFileOp(); }
   }
-  async function download() {
+  async function download(explicitPaths?: string[]) {
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
     setError(null);
     beginPlanningFileOp();
     try {
       session = owner(); generation = approvalGeneration.current;
-      const paths = selectedEntries.filter((entry) => entry.kind === 'file').map((entry) => entry.path); if (!paths.length) return;
+      const paths = explicitPaths ?? selectedEntries.filter((entry) => entry.kind === 'file').map((entry) => entry.path);
+      if (!paths.length) return;
       const grant = await filesApi.chooseDownloadDirectory(session); if (!grant) return;
       if (!isCurrent(session, generation)) { void filesApi.discardGrant(session, grant.id).catch(() => undefined); return; }
       publishPlans(session, generation, [await filesApi.planDownload(session, grant.id, paths, conflictPolicy)]);
     } catch (reason) { if (session && isCurrent(session, generation)) setError(applicationError(reason).message); }
     finally { endPlanningFileOp(); }
   }
-  async function prepareDelete() {
+  async function prepareDelete(explicitEntries?: RemoteEntry[]) {
+    const targetsToDelete = explicitEntries ?? selectedEntries;
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
     setError(null);
@@ -836,7 +939,7 @@ function FilesWorkspaceInner({
     beginPlanningFileOp();
     try {
       session = owner(); generation = approvalGeneration.current;
-      const targets: FileMutationTarget[] = selectedEntries.map((entry) => ({
+      const targets: FileMutationTarget[] = targetsToDelete.map((entry) => ({
         sourcePath: entry.path,
         kind: entry.kind,
       }));
@@ -852,8 +955,8 @@ function FilesWorkspaceInner({
         setError(protection.blockingReasons.join(' '));
         return;
       }
-      for (let i = 0; i < selectedEntries.length; i += 1) {
-        const entry = selectedEntries[i]!;
+      for (let i = 0; i < targetsToDelete.length; i += 1) {
+        const entry = targetsToDelete[i]!;
         if (!isCurrent(session, generation)) break;
         const plan = await filesApi.planDelete(session, entry.path);
         next.push(plan);
@@ -1226,16 +1329,71 @@ function FilesWorkspaceInner({
     }
     await registry.openDocument(sftp, entry.path);
   }
-  async function openInMonaco(entry: RemoteEntry) {
+  async function openInMonaco(
+    entry: RemoteEntry,
+    options?: { onFilePolicyError?: (message: string) => void },
+  ) {
     if (entry.kind !== 'file' || editor || !sftp || !connected || !ownsConnection || stale) return;
     setError(null);
     setBlockedByMonacoEditor(false);
+    setBinaryOpenPrompt(null);
     if (editorHoisted) {
       if (onRevealEditor?.() === false) return;
     } else {
       updateViewerOpen(true);
     }
-    await registry.openEditableDocument(sftp, entry.path);
+    await registry.openEditableDocument(sftp, entry.path, options);
+  }
+  async function openInDetachedMonaco(
+    entry: RemoteEntry,
+    options?: { onFilePolicyError?: (message: string) => void },
+  ) {
+    if (entry.kind !== 'file' || editor || !sftp || !connected || !ownsConnection || stale) return;
+    setError(null);
+    setBlockedByMonacoEditor(false);
+    setBinaryOpenPrompt(null);
+    const opened = await registry.openEditableDocument(sftp, entry.path, options);
+    if (!opened) return;
+    if (onOpenInDetachedEditor) {
+      const detached = await onOpenInDetachedEditor();
+      if (detached) return;
+    }
+    if (editorHoisted) {
+      onRevealEditor?.();
+    } else {
+      updateViewerOpen(true);
+    }
+  }
+  function handleEntryDoubleClick(entry: RemoteEntry) {
+    if (entry.kind === 'directory' && sftp) {
+      setRowContextMenu(null);
+      void loadDirectory(sftp, entry.path);
+      return;
+    }
+    if (entry.kind !== 'file' || !sftp || !canMutate || editor) return;
+    setRowContextMenu(null);
+    const oversized = entry.sizeBytes != null && BigInt(entry.sizeBytes) > MAX_REMOTE_EDITOR_BYTES;
+    const likelyBinary = hasBinaryExtension(entry.name);
+    if (oversized || likelyBinary) {
+      setBinaryOpenPrompt({
+        entry,
+        reason: oversized
+          ? `"${entry.displayName}" exceeds the 1 MiB inline editor limit.`
+          : `"${entry.displayName}" appears to be a binary or archive file.`,
+        allowTryText: !oversized,
+      });
+      return;
+    }
+    void openInDetachedMonaco(entry, {
+      onFilePolicyError: (message) => {
+        registry.clearHostError(host.id);
+        setBinaryOpenPrompt({
+          entry,
+          reason: message || `"${entry.displayName}" cannot be opened in the inline text editor.`,
+          allowTryText: false,
+        });
+      },
+    });
   }
   async function retry(job: TransferJob) {
     let session: SftpSessionInfo | null = null;
@@ -1270,6 +1428,28 @@ function FilesWorkspaceInner({
     if (!target) return;
     void loadDirectory(sftp, target);
   }
+
+  const refreshCurrentDirectory = useCallback(() => {
+    const activeSftp = activeSession.current ?? sftp;
+    const targetPath = listingPathRef.current ?? listing?.path ?? null;
+    if (!activeSftp || !targetPath || loading) return;
+    void loadDirectory(activeSftp, targetPath, { type: 'refresh-preserve' });
+  }, [listing?.path, loadDirectory, loading, sftp]);
+
+  useEffect(() => {
+    if (!visible || !sftp || editor) return;
+    const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (!isSftpRefreshShortcut(event)) return;
+      if (document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      if (event.repeat) return;
+      refreshCurrentDirectory();
+    };
+    window.addEventListener('keydown', handleWindowKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleWindowKeyDown);
+    };
+  }, [editor, refreshCurrentDirectory, sftp, visible]);
 
   function handleWorkspaceKeyDown(event: KeyboardEvent<HTMLElement>) {
     if (editor || !sftp) return;
@@ -1493,13 +1673,14 @@ function FilesWorkspaceInner({
     copyTargetPath && listing && sftp && connected && ownsConnection && !stale,
   );
 
-  async function handleCopyRemotePath() {
-    if (!canCopyRemotePath || !copyTargetPath) return;
+  async function handleCopyRemotePath(explicitPath?: string) {
+    const targetPath = explicitPath ?? copyTargetPath;
+    if (!targetPath || (!explicitPath && !canCopyRemotePath)) return;
     if (copyStatusTimerRef.current !== null) {
       window.clearTimeout(copyStatusTimerRef.current);
       copyStatusTimerRef.current = null;
     }
-    if (hasUnsafeClipboardPathChars(copyTargetPath)) {
+    if (hasUnsafeClipboardPathChars(targetPath)) {
       setCopyStatus({
         tone: 'warning',
         message: 'Cannot copy a remote path containing control or bidirectional override characters.',
@@ -1507,11 +1688,11 @@ function FilesWorkspaceInner({
       return;
     }
     try {
-      await writeText(copyTargetPath);
+      await writeText(targetPath);
       if (!mounted.current) return;
       setCopyStatus({
         tone: 'neutral',
-        message: `Copied path: ${canonicalDisplayPath(copyTargetPath)}`,
+        message: `Copied path: ${canonicalDisplayPath(targetPath)}`,
       });
       copyStatusTimerRef.current = window.setTimeout(() => {
         if (mounted.current) setCopyStatus(null);
@@ -1525,11 +1706,38 @@ function FilesWorkspaceInner({
     }
   }
 
+  const activeRowContextMenu =
+    visible && rowContextMenu && rowContextMenu.path === currentPath ? rowContextMenu : null;
+  const activeEmptyContextMenu =
+    visible && emptyContextMenu && emptyContextMenu.path === currentPath ? emptyContextMenu : null;
+
+  useEffect(() => {
+    if (!activeRowContextMenu && !activeEmptyContextMenu) return;
+    const close = () => {
+      setRowContextMenu(null);
+      setEmptyContextMenu(null);
+    };
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      setRowContextMenu(null);
+      setEmptyContextMenu(null);
+    };
+    window.addEventListener('pointerdown', close, { once: true });
+    window.addEventListener('keydown', closeOnEscape, true);
+    return () => {
+      window.removeEventListener('pointerdown', close);
+      window.removeEventListener('keydown', closeOnEscape, true);
+    };
+  }, [activeEmptyContextMenu, activeRowContextMenu]);
+
   const hasNotices = Boolean(
     !connected ||
       ((stale || (!!listing && !ownsConnection)) && connected) ||
       displayedError ||
       refreshError ||
+      binaryOpenPrompt ||
       copyStatus,
   );
 
@@ -1707,6 +1915,48 @@ function FilesWorkspaceInner({
           </div>
         </Notice>
       )}
+      {binaryOpenPrompt && (
+        <Notice tone="warning" data-testid="files-binary-prompt">
+          <span>
+            {binaryOpenPrompt.reason} Download it locally instead?
+          </span>
+          <div className="notice-action files-binary-prompt-actions">
+            <Button
+              variant="primary"
+              disabled={!canMutate}
+              onClick={() => {
+                const target = binaryOpenPrompt.entry;
+                setBinaryOpenPrompt(null);
+                void download([target.path]);
+              }}
+            >
+              Download…
+            </Button>
+            {binaryOpenPrompt.allowTryText && (
+              <Button
+                disabled={!canMutate || !!editor}
+                onClick={() => {
+                  const target = binaryOpenPrompt.entry;
+                  setBinaryOpenPrompt(null);
+                  void openInDetachedMonaco(target, {
+                    onFilePolicyError: (message) => {
+                      registry.clearHostError(host.id);
+                      setBinaryOpenPrompt({
+                        entry: target,
+                        reason: message || `"${target.displayName}" cannot be opened in the inline text editor.`,
+                        allowTryText: false,
+                      });
+                    },
+                  });
+                }}
+              >
+                Try opening as text
+              </Button>
+            )}
+            <Button onClick={() => setBinaryOpenPrompt(null)}>Dismiss</Button>
+          </div>
+        </Notice>
+      )}
       {copyStatus && (
         <Notice tone={copyStatus.tone} data-testid="files-copy-status-notice">
           {copyStatus.message}
@@ -1719,49 +1969,51 @@ function FilesWorkspaceInner({
       )}
       {!showReadOnlyViewer && (
         <>
-      <div className="files-toolbar" aria-label="File navigation">
-        <div className="files-nav-group" role="group" aria-label="Directory navigation">
-          <button
-            type="button"
-            className="files-nav-btn"
-            disabled={!canGoBack}
-            aria-label="Back"
-            title={canGoBack ? 'Back to previous directory (Alt+Left)' : 'No previous directory in history (Alt+Left)'}
-            onClick={() => visitHistory(historyIndex - 1)}
-          >
-            <Icon name="arrowLeft" size={16} />
-          </button>
-          <button
-            type="button"
-            className="files-nav-btn"
-            disabled={!canGoForward}
-            aria-label="Forward"
-            title={canGoForward ? 'Forward in directory history (Alt+Right)' : 'No forward directory in history (Alt+Right)'}
-            onClick={() => visitHistory(historyIndex + 1)}
-          >
-            <Icon name="arrowRight" size={16} />
-          </button>
-          <button
-            type="button"
-            className="files-nav-btn"
-            disabled={!canGoParent}
-            aria-label="Parent directory"
-            title={parentPath ? `Open parent directory ${parentPath} (Alt+Up)` : 'Already at root directory (/)'}
-            onClick={up}
-          >
-            <Icon name="arrowUp" size={16} />
-          </button>
-          <button
-            type="button"
-            className="files-nav-btn"
-            disabled={!canRefresh}
-            aria-label="Refresh"
-            title={canRefresh ? 'Refresh current directory' : 'Directory unavailable to refresh'}
-            onClick={() => { if (sftp && listing) void loadDirectory(sftp, listing.path, { type: 'history' }); }}
-          >
-            <Icon name="refresh" size={15} />
-          </button>
-        </div>
+      <div className={`files-toolbar ${compact && density.consolidateActions ? 'files-toolbar--compact-path' : ''}`} aria-label="File navigation">
+        {!(compact && density.consolidateActions) && (
+          <div className="files-nav-group" role="group" aria-label="Directory navigation">
+            <button
+              type="button"
+              className="files-nav-btn"
+              disabled={!canGoBack}
+              aria-label="Back"
+              title={canGoBack ? 'Back to previous directory (Alt+Left)' : 'No previous directory in history (Alt+Left)'}
+              onClick={() => visitHistory(historyIndex - 1)}
+            >
+              <Icon name="arrowLeft" size={16} />
+            </button>
+            <button
+              type="button"
+              className="files-nav-btn"
+              disabled={!canGoForward}
+              aria-label="Forward"
+              title={canGoForward ? 'Forward in directory history (Alt+Right)' : 'No forward directory in history (Alt+Right)'}
+              onClick={() => visitHistory(historyIndex + 1)}
+            >
+              <Icon name="arrowRight" size={16} />
+            </button>
+            <button
+              type="button"
+              className="files-nav-btn"
+              disabled={!canGoParent}
+              aria-label="Parent directory"
+              title={parentPath ? `Open parent directory ${parentPath} (Alt+Up)` : 'Already at root directory (/)'}
+              onClick={up}
+            >
+              <Icon name="arrowUp" size={16} />
+            </button>
+            <button
+              type="button"
+              className="files-nav-btn"
+              disabled={!canRefresh}
+              aria-label="Refresh"
+              title={canRefresh ? 'Refresh current directory' : 'Directory unavailable to refresh'}
+              onClick={refreshCurrentDirectory}
+            >
+              <Icon name="refresh" size={15} />
+            </button>
+          </div>
+        )}
         <form className="files-address" onSubmit={(event) => { event.preventDefault(); if (sftp) void loadDirectory(sftp, address); }}>
           <label className="sr-only" htmlFor={`files-address-${host.id}`}>Remote path</label>
           <input
@@ -1776,7 +2028,7 @@ function FilesWorkspaceInner({
         <Button
           type="button"
           variant="ghost"
-          className="files-copy-path-btn"
+          className={`files-copy-path-btn ${compact && density.consolidateActions ? 'files-icon-btn' : ''}`}
           aria-label="Copy remote path"
           title={
             copyTargetPath
@@ -1788,7 +2040,13 @@ function FilesWorkspaceInner({
             void handleCopyRemotePath();
           }}
         >
-          {density.veryNarrow ? 'Copy' : 'Copy path'}
+          {compact && density.consolidateActions ? (
+            <Icon name="copy" size={13} />
+          ) : density.veryNarrow ? (
+            'Copy'
+          ) : (
+            'Copy path'
+          )}
         </Button>
       </div>
       {listing && breadcrumbs.length > 0 && (
@@ -1948,28 +2206,117 @@ function FilesWorkspaceInner({
       >
         {density.consolidateActions ? (
           <>
+            {compact && (
+              <>
+                <button
+                  type="button"
+                  className="files-icon-btn"
+                  disabled={!canGoBack}
+                  aria-label="Back"
+                  title={canGoBack ? 'Back to previous directory (Alt+Left)' : 'No previous directory in history (Alt+Left)'}
+                  onClick={() => visitHistory(historyIndex - 1)}
+                >
+                  <Icon name="arrowLeft" size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="files-icon-btn"
+                  disabled={!canGoForward}
+                  aria-label="Forward"
+                  title={canGoForward ? 'Forward in directory history (Alt+Right)' : 'No forward directory in history (Alt+Right)'}
+                  onClick={() => visitHistory(historyIndex + 1)}
+                >
+                  <Icon name="arrowRight" size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="files-icon-btn"
+                  disabled={!canGoParent}
+                  aria-label="Parent directory"
+                  title={parentPath ? `Open parent directory ${parentPath} (Alt+Up)` : 'Already at root directory (/)'}
+                  onClick={up}
+                >
+                  <Icon name="arrowUp" size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="files-icon-btn"
+                  disabled={!canRefresh}
+                  aria-label="Refresh"
+                  title={canRefresh ? 'Refresh current directory' : 'Directory unavailable to refresh'}
+                  onClick={refreshCurrentDirectory}
+                >
+                  <Icon name="refresh" size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="files-icon-btn"
+                  disabled={!canMutate}
+                  aria-label="Upload files"
+                  title="Upload files…"
+                  onClick={() => void upload()}
+                >
+                  <Icon name="upload" size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="files-icon-btn"
+                  disabled={!canMutate || !selectedEntries.some((entry) => entry.kind === 'file')}
+                  aria-label="Download files"
+                  title="Download selected files…"
+                  onClick={() => void download()}
+                >
+                  <Icon name="download" size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="files-icon-btn"
+                  disabled={!canMutate}
+                  aria-label="New folder"
+                  title="New folder"
+                  onClick={() => openEntryDialog({ type: 'mkdir', value: '' })}
+                >
+                  <Icon name="folderPlus" size={13} />
+                </button>
+                <button
+                  type="button"
+                  className={`files-icon-btn ${filterOpen ? 'is-active' : ''}`}
+                  aria-label="Toggle filter"
+                  aria-pressed={filterOpen}
+                  title="Filter loaded entries"
+                  onClick={() => setFilterOpen((current) => !current)}
+                >
+                  <Icon name="filter" size={13} />
+                </button>
+              </>
+            )}
             <Button
               aria-label="Edit in Monaco"
               title="Edit in Monaco"
+              className={compact ? 'files-icon-btn' : undefined}
               disabled={!canMutate || !!editor || !singleSelectedFile}
               onClick={() => { if (singleSelectedFile) void openInMonaco(singleSelectedFile); }}
             >
-              {density.veryNarrow ? 'Monaco' : 'Edit in Monaco'}
+              {compact ? <Icon name="edit" size={13} /> : density.veryNarrow ? 'Monaco' : 'Edit in Monaco'}
             </Button>
             <Button
               aria-label="View (Read-only)"
               title="View (Read-only)"
+              className={compact ? 'files-icon-btn' : undefined}
               disabled={!canMutate || !!editor || !singleSelectedFile}
               onClick={() => { if (singleSelectedFile) void viewReadOnly(singleSelectedFile); }}
             >
-              {density.narrow ? 'View' : 'View (Read-only)'}
+              {compact ? <Icon name="eye" size={13} /> : density.narrow ? 'View' : 'View (Read-only)'}
             </Button>
             <Button
               variant="danger"
+              aria-label="Delete"
+              title="Delete selected"
+              className={compact ? 'files-icon-btn files-icon-btn--danger' : undefined}
               disabled={!canMutate || selectedEntries.length === 0}
               onClick={() => void prepareDelete()}
             >
-              Delete
+              {compact ? <Icon name="trash" size={13} /> : 'Delete'}
             </Button>
             <div
               ref={actionsOverflowRef}
@@ -2166,15 +2513,17 @@ function FilesWorkspaceInner({
       </div>
       {density.condenseViewOptions ? (
         <div className="files-view-options files-view-options--compact">
-          <label className="files-filter-field">
-            <span className="sr-only">Filter loaded entries</span>
-            <input
-              aria-label="Filter loaded entries"
-              placeholder="Filter…"
-              value={filter}
-              onChange={(event) => setFilter(event.target.value)}
-            />
-          </label>
+          {filterOpen && (
+            <label className="files-filter-field">
+              <span className="sr-only">Filter loaded entries</span>
+              <input
+                aria-label="Filter loaded entries"
+                placeholder="Filter…"
+                value={filter}
+                onChange={(event) => setFilter(event.target.value)}
+              />
+            </label>
+          )}
           <label className="files-hidden-toggle" title="Show hidden files">
             <input
               type="checkbox"
@@ -2319,7 +2668,28 @@ function FilesWorkspaceInner({
             registry.restoreHistoryVersion(documentId, versionId, options)
           }
         />
-      ) : <div className="files-table-wrap">
+      ) : (
+        <div
+          className="files-table-wrap"
+          onScroll={() => {
+            if (rowContextMenu) setRowContextMenu(null);
+            if (emptyContextMenu) setEmptyContextMenu(null);
+          }}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            const bounds = workspaceRef.current?.getBoundingClientRect();
+            const relX = bounds ? event.clientX - bounds.left : event.clientX;
+            const relY = bounds ? event.clientY - bounds.top : event.clientY;
+            const maxW = bounds ? Math.max(8, bounds.width - 196) : event.clientX;
+            const maxH = bounds ? Math.max(8, bounds.height - 170) : event.clientY;
+            setRowContextMenu(null);
+            setEmptyContextMenu({
+              x: Math.min(Math.max(8, relX), maxW),
+              y: Math.min(Math.max(8, relY), maxH),
+              path: currentPath,
+            });
+          }}
+        >
         {loading && !listing ? <Spinner label="Loading remote directory…" /> : (
           <table className="files-table">
             <thead><tr><th><span className="sr-only">Select</span></th><th><button onClick={() => { if (sort === 'name') setDescending(!descending); else { setSort('name'); setDescending(false); } }}>Name</button></th><th>Type</th><th><button onClick={() => { if (sort === 'size') setDescending(!descending); else { setSort('size'); setDescending(false); } }}>Size</button></th><th><button onClick={() => { if (sort === 'modified') setDescending(!descending); else { setSort('modified'); setDescending(false); } }}>Modified</button></th><th>Mode</th><th><span className="sr-only">Actions</span></th></tr></thead>
@@ -2349,37 +2719,178 @@ function FilesWorkspaceInner({
                   <td />
                 </tr>
               )}
-              {entries.map((entry) => <tr key={entry.path} className={selected.has(entry.path) ? 'is-selected' : ''} onDoubleClick={() => { if (entry.kind === 'directory' && sftp) void loadDirectory(sftp, entry.path); }}>
-              <td><input aria-label={`Select ${entry.displayName}`} type="checkbox" checked={selected.has(entry.path)} onChange={(event) => toggle(entry.path, event.target.checked)} /></td>
-              <td><button className="file-name" title={entry.displayName} onClick={() => toggle(entry.path, !selected.has(entry.path))} onKeyDown={(event) => { if (event.key === 'Enter' && entry.kind === 'directory' && sftp) void loadDirectory(sftp, entry.path); }}>{entry.kind === 'directory' ? '📁' : entry.kind === 'symlink' ? '↗' : '▧'} {entry.displayName}</button></td>
-              <td>{entry.kind}</td><td>{entry.sizeBytes ?? 'Unknown'}</td><td>{entry.modifiedAt ? new Date(entry.modifiedAt).toLocaleString() : 'Unknown'}</td><td>{entry.permissions ?? 'Unknown'}</td>
-              <td className="files-row-actions">
-                {(editorHoisted || !compact) && entry.kind === 'file' && (
-                  <>
+              {entries.map((entry) => (
+                <tr
+                  key={entry.path}
+                  className={selected.has(entry.path) ? 'is-selected' : ''}
+                  onDoubleClick={() => handleEntryDoubleClick(entry)}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const bounds = workspaceRef.current?.getBoundingClientRect();
+                    const relX = bounds ? event.clientX - bounds.left : event.clientX;
+                    const relY = bounds ? event.clientY - bounds.top : event.clientY;
+                    const maxW = bounds ? Math.max(8, bounds.width - 196) : event.clientX;
+                    const maxH = bounds ? Math.max(8, bounds.height - 230) : event.clientY;
+                    if (!selected.has(entry.path)) {
+                      setSelected(new Set([entry.path]));
+                    }
+                    setEmptyContextMenu(null);
+                    setRowContextMenu({
+                      x: Math.min(Math.max(8, relX), maxW),
+                      y: Math.min(Math.max(8, relY), maxH),
+                      path: currentPath,
+                      entry,
+                    });
+                  }}
+                >
+                  <td><input aria-label={`Select ${entry.displayName}`} type="checkbox" checked={selected.has(entry.path)} onChange={(event) => toggle(entry.path, event.target.checked)} /></td>
+                  <td>
                     <button
-                      type="button"
-                      disabled={!canMutate || !!editor}
-                      onClick={() => void viewReadOnly(entry)}
+                      className="file-name"
+                      title={entry.displayName}
+                      onClick={() => toggle(entry.path, !selected.has(entry.path))}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') handleEntryDoubleClick(entry);
+                      }}
                     >
-                      View
+                      <FileTypeIcon entry={entry} size={15} />
+                      <span className="file-name-label">{entry.displayName}</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={!canMutate || !!editor}
-                      onClick={() => void openInMonaco(entry)}
-                    >
-                      Edit in Monaco
-                    </button>
-                  </>
-                )}
-                <button onClick={() => void showProperties(entry)}>Properties</button>
-              </td>
-            </tr>)}</tbody>
+                  </td>
+                  <td>{entry.kind}</td><td>{entry.sizeBytes ?? 'Unknown'}</td><td>{entry.modifiedAt ? new Date(entry.modifiedAt).toLocaleString() : 'Unknown'}</td><td>{entry.permissions ?? 'Unknown'}</td>
+                  <td className="files-row-actions">
+                    {(editorHoisted || !compact) && entry.kind === 'file' && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!canMutate || !!editor}
+                          onClick={() => void viewReadOnly(entry)}
+                        >
+                          View
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canMutate || !!editor}
+                          onClick={() => void openInMonaco(entry)}
+                        >
+                          Edit in Monaco
+                        </button>
+                      </>
+                    )}
+                    <button onClick={() => void showProperties(entry)}>Properties</button>
+                  </td>
+                </tr>
+              ))}</tbody>
           </table>
         )}
         {listing?.partial && <Notice>Partial listing: the safety cap of {listing.entryCap} entries was reached. Sorting and filtering apply only to loaded entries.</Notice>}
-      </div>}
-      <section className="transfer-queue" aria-label="Transfer queue" hidden={(compact && !editorHoisted) || !showTransfersQueue}><h2>Transfers</h2>{transfers.length === 0 ? <p>No transfers in this session.</p> : transfers.map((job) => <div className="transfer-row" key={job.id}><div><strong>{job.direction === 'upload' ? '↑' : '↓'} {job.sourceDisplay}</strong><span> → {job.destinationDisplay}</span></div><div><span className={`transfer-state transfer-state--${job.state}`}>{job.state}</span> <span>{formatProgress(job)}</span>{['queued','preparing','transferring'].includes(job.state) && <button onClick={() => { if (sftp) void filesApi.cancel(sftp, job.id); }}>Cancel</button>}{job.retryable && <button onClick={() => void retry(job)}>Prepare retry</button>}</div>{job.error && <span className="transfer-error">{job.error.message}</span>}</div>)}</section>
+      </div>)}
+      {compact && (() => {
+        const activeJobs = transfers.filter((job) => isActiveTransferState(job.state));
+        const primaryJob = activeJobs[0] ?? recentTerminalStrip?.job ?? null;
+        if (!primaryJob) return null;
+        const queuedCount = Math.max(0, activeJobs.length - 1);
+        const isTerminal = !isActiveTransferState(primaryJob.state);
+        const isError = primaryJob.state === 'failed' || primaryJob.state === 'outcomeUnknown';
+        const isDone = primaryJob.state === 'completed';
+        const isIndeterminate =
+          !isTerminal &&
+          (primaryJob.totalBytes === null ||
+            primaryJob.state === 'preparing' ||
+            primaryJob.state === 'finalizing' ||
+            primaryJob.state === 'queued');
+        const confirmed = safeParseBigInt(primaryJob.confirmedBytes);
+        const total = primaryJob.totalBytes !== null ? safeParseBigInt(primaryJob.totalBytes) : null;
+        const percent =
+          total !== null
+            ? total === 0n
+              ? 100
+              : Math.min(100, Math.max(0, Number((confirmed * 100n) / total)))
+            : isDone
+              ? 100
+              : null;
+        const fileName = transferDisplayName(primaryJob);
+        const speed = transferSpeeds[primaryJob.id];
+        const verb = transferStatusVerb(primaryJob);
+        const canCancelJob =
+          !isTerminal && ['queued', 'preparing', 'transferring'].includes(primaryJob.state) && !!sftp;
+        const fillClass = isError
+          ? 'files-transfer-strip-fill--error'
+          : isDone
+            ? 'files-transfer-strip-fill--done'
+            : isIndeterminate
+              ? 'files-transfer-strip-fill--indeterminate'
+              : 'files-transfer-strip-fill--active';
+        return (
+          <section
+            className={`files-transfer-strip ${isError ? 'files-transfer-strip--error' : isDone ? 'files-transfer-strip--done' : ''}`}
+            data-testid="files-transfer-strip"
+            aria-label="Active transfer progress"
+          >
+            <div className="files-transfer-strip-head">
+              <span className="files-transfer-strip-icon" aria-hidden="true">
+                <Icon name={primaryJob.direction === 'upload' ? 'upload' : 'download'} size={13} />
+              </span>
+              <span className="files-transfer-strip-verb">{verb}</span>
+              <span
+                className="files-transfer-strip-name"
+                title={`${primaryJob.sourceDisplay} → ${primaryJob.destinationDisplay}`}
+              >
+                {fileName}
+              </span>
+              {queuedCount > 0 && (
+                <span className="files-transfer-strip-queued">+{queuedCount} queued</span>
+              )}
+              {canCancelJob ? (
+                <button
+                  type="button"
+                  className="files-transfer-strip-cancel"
+                  aria-label={`Cancel ${fileName}`}
+                  onClick={() => { if (sftp) void filesApi.cancel(sftp, primaryJob.id); }}
+                >
+                  Cancel
+                </button>
+              ) : isTerminal ? (
+                <button
+                  type="button"
+                  className="files-transfer-strip-cancel"
+                  aria-label="Dismiss transfer notice"
+                  onClick={() => setRecentTerminalStrip(null)}
+                >
+                  ×
+                </button>
+              ) : null}
+            </div>
+            <div
+              className="files-transfer-strip-bar"
+              role="progressbar"
+              aria-label="Transfer progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percent ?? undefined}
+            >
+              <span
+                className={`files-transfer-strip-fill ${fillClass}`}
+                style={{ width: percent !== null ? `${percent}%` : '40%' }}
+              />
+            </div>
+            <div className="files-transfer-strip-meta">
+              <span>
+                {percent !== null ? `${percent}% · ` : ''}
+                {total !== null
+                  ? `${formatTransferBytes(primaryJob.confirmedBytes)} / ${formatTransferBytes(primaryJob.totalBytes!)}`
+                  : formatTransferBytes(primaryJob.confirmedBytes)}
+                {!isTerminal && speed && speed > 0 ? ` · ${bytesPerSecond(speed)}` : ''}
+              </span>
+              {primaryJob.error && (
+                <span className="files-transfer-strip-error">{primaryJob.error.message}</span>
+              )}
+            </div>
+          </section>
+        );
+      })()}
+      <section className="transfer-queue" aria-label="Transfer queue" hidden={compact || !showTransfersQueue}><h2>Transfers</h2>{transfers.length === 0 ? <p>No transfers in this session.</p> : transfers.map((job) => <div className="transfer-row" key={job.id}><div><strong>{job.direction === 'upload' ? '↑' : '↓'} {job.sourceDisplay}</strong><span> → {job.destinationDisplay}</span></div><div><span className={`transfer-state transfer-state--${job.state}`}>{job.state}</span> <span>{formatProgress(job)}</span>{['queued','preparing','transferring'].includes(job.state) && <button onClick={() => { if (sftp) void filesApi.cancel(sftp, job.id); }}>Cancel</button>}{job.retryable && <button onClick={() => void retry(job)}>Prepare retry</button>}</div>{job.error && <span className="transfer-error">{job.error.message}</span>}</div>)}</section>
       {editor && editorHoisted && (
         <div
           className="legacy-editor-backdrop"
@@ -2412,6 +2923,208 @@ function FilesWorkspaceInner({
       )}
       {visible && dialog && <Modal title={dialog.type === 'mkdir' ? 'Create remote directory' : 'Rename remote entry'} onClose={closeEntryDialog}><label className="field"><span>Name</span><input autoFocus value={dialog.value} onChange={(event) => setDialog({ ...dialog, value: event.target.value })} /></label><p className="dialog-description">The operation will be prepared as an immutable plan. Rename never overwrites an existing destination.</p>{!connected && <Notice tone="warning">Host disconnected. Reconnect before planning this operation.</Notice>}<div className="modal-actions"><Button onClick={closeEntryDialog}>Cancel</Button><Button disabled={!dialog.value || !canMutate} onClick={() => void prepareEntryDialog()}>Review plan</Button></div></Modal>}
       {visible && liveApproval && <Modal title="Approve file operation" onClose={() => { void discardPlans(); }}><p className="dialog-description">Host: <strong>{host.displayName}</strong>. This one-time approval expires at {new Date(liveApproval.plans[0]!.expiresAt).toLocaleTimeString()}.</p>{liveApproval.plans.map((plan) => <div className="file-plan" key={plan.id}><strong>{plan.kind} · {plan.risk}{plan.conflictPolicy ? ` · Conflict: ${plan.conflictPolicy}` : ''}</strong>{plan.items.map((item, index) => <div key={index}><code>{item.sourceDisplay}</code> → <code>{item.destinationDisplay}</code>{item.sizeBytes && ` · ${item.sizeBytes} bytes`}</div>)}</div>)}{liveApproval.openDocumentWarnings?.length ? <Notice tone="warning" data-testid="files-open-doc-warning">{liveApproval.openDocumentWarnings.join(' ')}</Notice> : null}{liveApproval.plans.some((plan) => plan.kind === 'delete') && <Notice>Delete is permanent. Directories must be empty; symbolic links are removed without following their target.</Notice>}<div className="modal-actions"><Button onClick={() => { void discardPlans(); }}>Cancel</Button><Button variant={liveApproval.plans.some((plan) => plan.kind === 'delete') ? 'danger' : 'primary'} onClick={() => void executePlans()}>Approve and execute</Button></div></Modal>}
+      {activeRowContextMenu && (
+        <div
+          className="files-row-context-menu"
+          role="menu"
+          aria-label="Entry actions"
+          style={{ left: activeRowContextMenu.x, top: activeRowContextMenu.y }}
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          {activeRowContextMenu.entry.kind === 'file' && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!canMutate || !!editor}
+                onClick={() => {
+                  const target = activeRowContextMenu.entry;
+                  setRowContextMenu(null);
+                  void openInDetachedMonaco(target, {
+                    onFilePolicyError: (message) => {
+                      registry.clearHostError(host.id);
+                      setBinaryOpenPrompt({
+                        entry: target,
+                        reason: message || `"${target.displayName}" cannot be opened in the inline text editor.`,
+                        allowTryText: false,
+                      });
+                    },
+                  });
+                }}
+              >
+                <Icon name="edit" size={13} /> Edit in detached window
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!canMutate || !!editor}
+                onClick={() => {
+                  const target = activeRowContextMenu.entry;
+                  setRowContextMenu(null);
+                  void openInMonaco(target, {
+                    onFilePolicyError: (message) => {
+                      registry.clearHostError(host.id);
+                      setBinaryOpenPrompt({
+                        entry: target,
+                        reason: message || `"${target.displayName}" cannot be opened in the inline text editor.`,
+                        allowTryText: false,
+                      });
+                    },
+                  });
+                }}
+              >
+                <Icon name="edit" size={13} /> Edit docked
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!canMutate || !!editor}
+                onClick={() => {
+                  const target = activeRowContextMenu.entry;
+                  setRowContextMenu(null);
+                  void viewReadOnly(target);
+                }}
+              >
+                <Icon name="eye" size={13} /> View (Read-only)
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!canMutate}
+                onClick={() => {
+                  const target = activeRowContextMenu.entry;
+                  const targetPaths = selected.has(target.path)
+                    ? selectedEntries.filter((e) => e.kind === 'file').map((e) => e.path)
+                    : [target.path];
+                  setRowContextMenu(null);
+                  void download(targetPaths.length > 0 ? targetPaths : [target.path]);
+                }}
+              >
+                <Icon name="download" size={13} /> Download…
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!canMutate}
+                onClick={() => {
+                  const target = activeRowContextMenu.entry;
+                  setRowContextMenu(null);
+                  openEntryDialog({ type: 'rename', entry: target, value: target.name });
+                }}
+              >
+                <Icon name="edit" size={13} /> Rename
+              </button>
+            </>
+          )}
+          {activeRowContextMenu.entry.kind === 'directory' && (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!sftp}
+              onClick={() => {
+                const target = activeRowContextMenu.entry;
+                setRowContextMenu(null);
+                if (sftp) void loadDirectory(sftp, target.path);
+              }}
+            >
+              <Icon name="folderOpen" size={13} /> Open
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            className="is-danger"
+            disabled={!canMutate}
+            onClick={() => {
+              const target = activeRowContextMenu.entry;
+              const targets = selected.has(target.path) && selectedEntries.length > 0
+                ? selectedEntries
+                : [target];
+              setRowContextMenu(null);
+              void prepareDelete(targets);
+            }}
+          >
+            <Icon name="trash" size={13} /> Delete
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = activeRowContextMenu.entry;
+              setRowContextMenu(null);
+              void showProperties(target);
+            }}
+          >
+            <Icon name="info" size={13} /> Properties
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = activeRowContextMenu.entry;
+              setRowContextMenu(null);
+              void handleCopyRemotePath(target.path);
+            }}
+          >
+            <Icon name="copy" size={13} /> Copy path
+          </button>
+        </div>
+      )}
+      {activeEmptyContextMenu && (
+        <div
+          className="files-row-context-menu"
+          role="menu"
+          aria-label="Directory actions"
+          style={{ left: activeEmptyContextMenu.x, top: activeEmptyContextMenu.y }}
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!canRefresh}
+            onClick={() => {
+              setEmptyContextMenu(null);
+              refreshCurrentDirectory();
+            }}
+          >
+            <Icon name="refresh" size={13} /> Refresh
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!canMutate}
+            onClick={() => {
+              setEmptyContextMenu(null);
+              void upload();
+            }}
+          >
+            <Icon name="upload" size={13} /> Upload files…
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!canMutate}
+            onClick={() => {
+              setEmptyContextMenu(null);
+              openEntryDialog({ type: 'mkdir', value: '' });
+            }}
+          >
+            <Icon name="folderPlus" size={13} /> New folder
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!canCopyRemotePath || !currentPath}
+            onClick={() => {
+              const target = currentPath;
+              setEmptyContextMenu(null);
+              if (target) void handleCopyRemotePath(target);
+            }}
+          >
+            <Icon name="copy" size={13} /> Copy current path
+          </button>
+        </div>
+      )}
       {visible && properties && <Modal title="Remote properties" onClose={() => setProperties(null)}><dl className="properties"><dt>Name</dt><dd>{properties.displayName}</dd><dt>Type</dt><dd>{properties.kind}</dd><dt>Size</dt><dd>{properties.sizeBytes ?? 'Unknown'}</dd><dt>Modified</dt><dd>{properties.modifiedAt ?? 'Unknown'}</dd><dt>Permissions</dt><dd>{properties.permissions ?? 'Unknown'}</dd><dt>UID / GID</dt><dd>{properties.uid ?? 'Unknown'} / {properties.gid ?? 'Unknown'}</dd></dl><div className="modal-actions"><Button onClick={() => setProperties(null)}>Close</Button></div></Modal>}
     </section>
   );
@@ -2419,3 +3132,52 @@ function FilesWorkspaceInner({
 
 function compareOptionalBigInt(left: string | null, right: string | null) { if (left === right) return 0; if (left === null) return 1; if (right === null) return -1; const a = BigInt(left); const b = BigInt(right); return a < b ? -1 : a > b ? 1 : 0; }
 function formatProgress(job: TransferJob) { if (!job.totalBytes) return `${job.confirmedBytes} bytes`; const confirmed = BigInt(job.confirmedBytes); const total = BigInt(job.totalBytes); const percent = total === 0n ? 100n : (confirmed * 100n) / total; return `${confirmed} / ${total} bytes (${percent}%)`; }
+function isActiveTransferState(state: TransferJob['state']): boolean {
+  return (
+    state === 'queued' ||
+    state === 'preparing' ||
+    state === 'awaitingDecision' ||
+    state === 'transferring' ||
+    state === 'cancelRequested' ||
+    state === 'finalizing'
+  );
+}
+function safeParseBigInt(raw: string): bigint {
+  try {
+    return BigInt(raw);
+  } catch {
+    return 0n;
+  }
+}
+function formatTransferBytes(raw: string): string {
+  const value = safeParseBigInt(raw);
+  if (value <= 0n) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+  let idx = 0;
+  let scaled = value;
+  while (scaled >= 1024n && idx < units.length - 1) {
+    scaled /= 1024n;
+    idx += 1;
+  }
+  if (idx === 0) return `${value} B`;
+  const denom = 1024n ** BigInt(idx);
+  const whole = value / denom;
+  const tenth = ((value % denom) * 10n) / denom;
+  return `${whole}.${tenth} ${units[idx]}`;
+}
+function transferDisplayName(job: TransferJob): string {
+  const full = job.direction === 'upload' ? job.destinationDisplay : job.sourceDisplay;
+  const normalized = full.replaceAll('\\', '/');
+  const slash = normalized.lastIndexOf('/');
+  return slash >= 0 && slash < normalized.length - 1 ? normalized.slice(slash + 1) : full;
+}
+function transferStatusVerb(job: TransferJob): string {
+  if (job.state === 'completed') return job.direction === 'upload' ? 'Uploaded' : 'Downloaded';
+  if (job.state === 'failed' || job.state === 'outcomeUnknown') return 'Failed';
+  if (job.state === 'cancelled') return 'Cancelled';
+  if (job.state === 'queued') return 'Queued';
+  if (job.state === 'preparing') return 'Preparing';
+  if (job.state === 'finalizing') return 'Finalizing';
+  if (job.state === 'cancelRequested') return 'Cancelling';
+  return job.direction === 'upload' ? 'Uploading' : 'Downloading';
+}

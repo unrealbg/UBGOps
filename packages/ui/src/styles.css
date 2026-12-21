@@ -28,6 +28,7 @@
   --danger-text: #fca5a5;
   --danger-bg: rgba(239, 68, 68, 0.14);
   --focus: #22d3ee;
+  --mono: 'DejaVu Sans Mono', 'Consolas', 'Liberation Mono', monospace;
   --radius-sm: 6px;
   --radius: 8px;
   --radius-lg: 12px;

@@ -1,43 +1,211 @@
-import { bytesPerSecond } from './format';
-import { formatPercent, useHostMonitoring, type MonitoringProps } from './useHostMonitoring';
+import type { DiscoverySnapshot } from '@ubgops/protocol';
+import { Icon } from '../../components/Icon';
+import { bytes, bytesPerSecond, percentage, uptime } from './format';
+import { useHostMonitoring, type MonitoringProps } from './useHostMonitoring';
 
-export function CompactMonitorStrip(props: MonitoringProps) {
+interface DiskMountSummary {
+  readonly mount: string;
+  readonly usedBytes: number | null;
+  readonly totalBytes: number | null;
+  readonly percent: number | null;
+  readonly unavailable: boolean;
+}
+
+function thresholdTone(percent: number | null | undefined): '' | 'compact-monitor-item--warn' | 'compact-monitor-item--danger' {
+  if (percent === null || percent === undefined || !Number.isFinite(percent)) return '';
+  if (percent >= 90) return 'compact-monitor-item--danger';
+  if (percent >= 80) return 'compact-monitor-item--warn';
+  return '';
+}
+
+function MicroBar({ percent }: { percent: number | null | undefined }) {
+  const valid = percent !== null && percent !== undefined && Number.isFinite(percent);
+  const clamped = valid ? Math.min(100, Math.max(0, percent)) : 0;
+  const toneClass = valid
+    ? clamped >= 90
+      ? 'compact-microbar-fill--danger'
+      : clamped >= 80
+        ? 'compact-microbar-fill--warn'
+        : ''
+    : '';
+  return (
+    <span className="compact-microbar" aria-hidden="true">
+      <span className={`compact-microbar-fill ${toneClass}`} style={{ width: `${clamped}%` }} />
+    </span>
+  );
+}
+
+function formatCompactRate(value: number | null | undefined, unavailable: boolean): string {
+  if (unavailable) return 'n/a';
+  if (value === null || value === undefined || !Number.isFinite(value)) return '…';
+  return bytesPerSecond(value);
+}
+
+export function CompactMonitorStrip({
+  discovery = null,
+  hostLabel,
+  ...props
+}: MonitoringProps & {
+  discovery?: DiscoverySnapshot | null;
+  hostLabel?: string;
+}) {
   const monitor = useHostMonitoring(props);
   if (!props.visible) return null;
   const { sample } = monitor;
-  const cpu = monitor.cpuUnavailable
-    ? 'Unavailable'
-    : sample?.cpuUsagePercent == null
-      ? 'Warming up'
-      : formatPercent(sample.cpuUsagePercent);
-  const rate = (value: number | null | undefined) =>
-    monitor.networkUnavailable
-      ? 'Unavailable'
-      : value == null
-        ? 'Warming up'
-        : bytesPerSecond(value);
+
+  const hostname = discovery?.hostname ?? hostLabel ?? null;
+  const cpuPercent = sample?.cpuUsagePercent ?? null;
+  const cpuText = monitor.cpuUnavailable
+    ? 'n/a'
+    : cpuPercent === null
+      ? '…'
+      : `${cpuPercent.toFixed(1)}%`;
+
+  const memUsed = sample?.memoryUsedBytes ?? discovery?.memoryUsedBytes ?? null;
+  const memTotal = sample?.memoryTotalBytes ?? discovery?.memoryTotalBytes ?? null;
+  const memPercent = percentage(memUsed, memTotal);
+  const memText = monitor.memoryUnavailable
+    ? 'n/a'
+    : memUsed !== null && memTotal !== null && memPercent !== null
+      ? `${bytes(memUsed)} / ${bytes(memTotal)} (${Math.round(memPercent)}%)`
+      : '…';
+
+  const swapTotal = sample?.swapTotalBytes ?? null;
+  const swapUsed = sample?.swapUsedBytes ?? null;
+  const swapPercent = percentage(swapUsed, swapTotal);
+  const showSwap = !monitor.swapUnavailable && swapTotal !== null && swapTotal > 0 && swapPercent !== null;
+
+  const rootUsed = sample?.rootUsedBytes ?? discovery?.rootUsedBytes ?? null;
+  const rootTotal = sample?.rootTotalBytes ?? discovery?.rootTotalBytes ?? null;
+  const rootPercent = percentage(rootUsed, rootTotal);
+  // Extensible mountpoints array so PR 2a multi-mount disk probes render automatically.
+  const mounts: readonly DiskMountSummary[] = [
+    {
+      mount: '/',
+      usedBytes: rootUsed,
+      totalBytes: rootTotal,
+      percent: rootPercent,
+      unavailable: monitor.diskUnavailable,
+    },
+  ];
+
+  const txText = formatCompactRate(sample?.networkTxBytesPerSecond, monitor.networkUnavailable);
+  const rxText = formatCompactRate(sample?.networkRxBytesPerSecond, monitor.networkUnavailable);
+
+  const uptimeSeconds = discovery?.uptimeSeconds ?? null;
+  const loadOne = discovery?.loadOne ?? null;
+
+  const dotClass = monitor.error
+    ? 'compact-monitor-dot--error'
+    : sample
+      ? monitor.age > 15_000
+        ? 'compact-monitor-dot--stale'
+        : 'compact-monitor-dot--live'
+      : 'compact-monitor-dot--warming';
+
   return (
-    <section className="compact-monitor" aria-label="SSH workspace monitoring">
-      <span className="compact-monitor-freshness" role="status">
+    <section
+      className="compact-monitor"
+      aria-label="SSH workspace monitoring"
+      title={monitor.freshness}
+    >
+      <span className="sr-only" role="status">
         {monitor.freshness}
       </span>
-      <span className="compact-metric-chip">
-        CPU <strong>{cpu}</strong>
+      <span className={`compact-monitor-dot ${dotClass}`} title={monitor.freshness} aria-hidden="true" />
+
+      {hostname && (
+        <span className="compact-monitor-item compact-monitor-item--host" title={`Host: ${hostname}`}>
+          <Icon name="server" size={12} />
+          <strong>{hostname}</strong>
+        </span>
+      )}
+
+      <span
+        className={`compact-monitor-item ${thresholdTone(cpuPercent)}`}
+        title={`CPU utilization (${monitor.freshness})`}
+      >
+        <Icon name="cpu" size={12} />
+        <span className="compact-monitor-label">CPU</span>
+        <MicroBar percent={monitor.cpuUnavailable ? null : cpuPercent} />
+        <strong>{cpuText}</strong>
       </span>
-      <span className="compact-metric-chip">
-        RAM <strong>{monitor.memoryUnavailable ? 'Unavailable' : formatPercent(monitor.memoryPercent)}</strong>
+
+      <span
+        className={`compact-monitor-item ${thresholdTone(memPercent)}`}
+        title={
+          memUsed !== null && memTotal !== null
+            ? `RAM: ${bytes(memUsed)} / ${bytes(memTotal)}`
+            : 'RAM usage'
+        }
+      >
+        <Icon name="memory" size={12} />
+        <span className="compact-monitor-label">RAM</span>
+        <MicroBar percent={monitor.memoryUnavailable ? null : memPercent} />
+        <strong>{memText}</strong>
       </span>
-      <span className="compact-metric-chip">
-        Root <strong>{monitor.diskUnavailable ? 'Unavailable' : formatPercent(monitor.diskPercent)}</strong>
+
+      {showSwap && (
+        <span
+          className={`compact-monitor-item ${thresholdTone(swapPercent)}`}
+          title={`Swap: ${bytes(swapUsed)} / ${bytes(swapTotal)}`}
+        >
+          <span className="compact-monitor-label">Swap</span>
+          <strong>{Math.round(swapPercent)}%</strong>
+        </span>
+      )}
+
+      <span
+        className="compact-monitor-item"
+        title={`Network throughput: TX ${txText} / RX ${rxText}`}
+      >
+        <Icon name="activity" size={12} />
+        <strong className="compact-monitor-net">
+          <span className="compact-monitor-tx">↑ {txText}</span>{' '}
+          <span className="compact-monitor-rx">↓ {rxText}</span>
+        </strong>
       </span>
-      <span className="compact-metric-chip">
-        RX <strong>{rate(sample?.networkRxBytesPerSecond)}</strong>
-      </span>
-      <span className="compact-metric-chip">
-        TX <strong>{rate(sample?.networkTxBytesPerSecond)}</strong>
-      </span>
+
+      {mounts.map((item) => {
+        const text = item.unavailable
+          ? 'n/a'
+          : item.percent === null
+            ? '…'
+            : `${Math.round(item.percent)}%`;
+        const title =
+          item.usedBytes !== null && item.totalBytes !== null
+            ? `${item.mount}: ${bytes(item.usedBytes)} / ${bytes(item.totalBytes)}`
+            : `${item.mount} usage`;
+        return (
+          <span
+            key={item.mount}
+            className={`compact-monitor-item ${thresholdTone(item.percent)}`}
+            title={title}
+          >
+            <Icon name="disk" size={12} />
+            <span className="compact-monitor-label">{item.mount}:</span>
+            <MicroBar percent={item.unavailable ? null : item.percent} />
+            <strong>{text}</strong>
+          </span>
+        );
+      })}
+
+      {uptimeSeconds !== null && (
+        <span className="compact-monitor-item" title={`System uptime: ${uptime(uptimeSeconds)}`}>
+          <span className="compact-monitor-label">Up</span>
+          <strong>{uptime(uptimeSeconds)}</strong>
+        </span>
+      )}
+
+      {loadOne !== null && Number.isFinite(loadOne) && (
+        <span className="compact-monitor-item" title="1-minute load average">
+          <span className="compact-monitor-label">Load</span>
+          <strong>{loadOne.toFixed(2)}</strong>
+        </span>
+      )}
+
       {monitor.error && (
-        <span className="monitor-error" role="status">
+        <span className="compact-monitor-item compact-monitor-item--danger" role="status" title={monitor.error}>
           {monitor.error}
         </span>
       )}

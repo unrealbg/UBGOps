@@ -528,6 +528,7 @@ interface RegistryApi {
   readonly openEditableDocument: (
     session: SftpSessionInfo,
     path: string,
+    options?: { onFilePolicyError?: (message: string) => void },
   ) => Promise<ReadOnlyDocumentTab | null>;
   readonly promoteToEditable: (
     documentId: string,
@@ -5971,7 +5972,11 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
   );
 
   const openEditableDocument = useCallback(
-    async (session: SftpSessionInfo, path: string): Promise<ReadOnlyDocumentTab | null> => {
+    async (
+      session: SftpSessionInfo,
+      path: string,
+      options?: { onFilePolicyError?: (message: string) => void },
+    ): Promise<ReadOnlyDocumentTab | null> => {
       if (closeAdmissionFrozenRef.current) return null;
       clearHostError(session.hostId);
       if (!isSessionLive(session)) {
@@ -6209,10 +6214,14 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
         return tab;
       } catch (reason) {
         if (mountedRef.current && !pendingEdit.cancelled) {
+          const appErr = applicationError(reason);
           setErrorsByHost((current) => ({
             ...current,
-            [session.hostId]: applicationError(reason).message,
+            [session.hostId]: appErr.message,
           }));
+          if (appErr.code === 'filePolicy') {
+            options?.onFilePolicyError?.(appErr.message);
+          }
         }
         return null;
       } finally {

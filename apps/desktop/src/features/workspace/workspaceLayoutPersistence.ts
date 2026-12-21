@@ -4,8 +4,9 @@ import {
   type WorkspaceVisibility,
 } from './WorkspaceSplitLayout';
 
-export const WORKSPACE_LAYOUT_STORAGE_KEY = 'ubgops.workspace.layout.v1';
-export const WORKSPACE_LAYOUT_SCHEMA_VERSION = 1 as const;
+export const LEGACY_WORKSPACE_LAYOUT_STORAGE_KEY_V1 = 'ubgops.workspace.layout.v1';
+export const WORKSPACE_LAYOUT_STORAGE_KEY = 'ubgops.workspace.layout.v2';
+export const WORKSPACE_LAYOUT_SCHEMA_VERSION = 2 as const;
 
 export const MIN_LEFT_FRACTION = 0.15;
 export const MAX_LEFT_FRACTION = 0.65;
@@ -24,7 +25,7 @@ export const DEFAULT_WORKSPACE_LAYOUT_PREFERENCES: PersistedWorkspaceLayoutPrefe
   leftFraction: DEFAULT_LEFT_FRACTION,
   editorFraction: DEFAULT_EDITOR_FRACTION,
   defaultPanels: {
-    files: false,
+    files: true,
     editor: false,
     terminal: true,
   },
@@ -73,7 +74,9 @@ function sanitizePanels(value: unknown): WorkspaceVisibility {
 
 /**
  * Validates and clamps a persisted global workspace layout object against the
- * minimal v1 schema. Strictly retains only ratios and default visibility flags.
+ * minimal v2 schema. Strictly retains only ratios and default visibility flags.
+ * Migrates valid v1 records by preserving clamped split ratios and resetting
+ * defaultPanels to the v2 MobaXterm layout ({ files: true, editor: false, terminal: true }).
  */
 export function sanitizeWorkspaceLayoutPreferences(
   candidate: unknown,
@@ -81,6 +84,22 @@ export function sanitizeWorkspaceLayoutPreferences(
   if (!isPlainRecord(candidate)) {
     return {
       ...DEFAULT_WORKSPACE_LAYOUT_PREFERENCES,
+      defaultPanels: { ...DEFAULT_WORKSPACE_LAYOUT_PREFERENCES.defaultPanels },
+    };
+  }
+  if (candidate.version === 1) {
+    return {
+      version: WORKSPACE_LAYOUT_SCHEMA_VERSION,
+      leftFraction: sanitizeRatio(
+        candidate.leftFraction,
+        DEFAULT_LEFT_FRACTION,
+        clampLeftFraction,
+      ),
+      editorFraction: sanitizeRatio(
+        candidate.editorFraction,
+        DEFAULT_EDITOR_FRACTION,
+        clampEditorFraction,
+      ),
       defaultPanels: { ...DEFAULT_WORKSPACE_LAYOUT_PREFERENCES.defaultPanels },
     };
   }
@@ -140,8 +159,17 @@ export function loadWorkspaceLayoutPreferences(
     return sanitizeWorkspaceLayoutPreferences(null);
   }
   try {
-    const raw = storage.getItem(WORKSPACE_LAYOUT_STORAGE_KEY);
-    return parseWorkspaceLayoutPreferences(raw);
+    const rawV2 = storage.getItem(WORKSPACE_LAYOUT_STORAGE_KEY);
+    if (typeof rawV2 === 'string' && rawV2.trim()) {
+      return parseWorkspaceLayoutPreferences(rawV2);
+    }
+    const rawV1 = storage.getItem(LEGACY_WORKSPACE_LAYOUT_STORAGE_KEY_V1);
+    if (typeof rawV1 === 'string' && rawV1.trim()) {
+      const migrated = parseWorkspaceLayoutPreferences(rawV1);
+      saveWorkspaceLayoutPreferences(migrated, storage);
+      return migrated;
+    }
+    return sanitizeWorkspaceLayoutPreferences(null);
   } catch {
     return sanitizeWorkspaceLayoutPreferences(null);
   }

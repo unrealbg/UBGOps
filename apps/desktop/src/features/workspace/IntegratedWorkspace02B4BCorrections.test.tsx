@@ -605,13 +605,13 @@ describe('02B.4B Corrective Regressions (REV-02B4B-01 through REV-02B4B-07)', ()
     vi.clearAllMocks();
   });
 
-  function renderApp() {
+  function renderApp(initialSection?: 'overview' | 'terminal' | 'files') {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } },
     });
     const view = render(
       <QueryClientProvider client={client}>
-        <App />
+        <App initialSection={initialSection} />
       </QueryClientProvider>,
     );
     return { ...view, client };
@@ -1364,9 +1364,8 @@ describe('02B.4B Corrective Regressions (REV-02B4B-01 through REV-02B4B-07)', ()
         .mockReturnValueOnce(openA.promise)
         .mockResolvedValueOnce(makeSftp(hostB.id, 'hs-b1', 'host-b-sftp-1', 3));
 
-      renderApp();
+      renderApp('terminal');
       await userEvent.click(await screen.findByRole('button', { name: `Open ${hostA.displayName}` }));
-      await userEvent.click(within(screen.getByRole('navigation', { name: 'Host navigation' })).getByRole('button', { name: 'Terminal' }));
       expect(filesApi.open).not.toHaveBeenCalled();
 
       // Enable Files on Host A (openA in flight), then switch to Host B before openA resolves

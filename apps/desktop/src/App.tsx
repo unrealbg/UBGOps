@@ -13,9 +13,11 @@ import { ConnectionBadge } from './components/ConnectionBadge';
 import { HostSidebar, type WorkspaceSection } from './components/HostSidebar';
 import { Icon } from './components/Icon';
 import { UpdateCheck } from './components/UpdateCheck';
+import { isBrowserReloadOrNavigationKey } from './browserNavigationGuard';
 import { HostForm } from './features/hosts/HostForm';
 import { HostList } from './features/hosts/HostList';
 import { HostOverview } from './features/overview/HostOverview';
+import { CompactMonitorStrip } from './features/overview/CompactMonitorStrip';
 import { LiveMonitoring } from './features/overview/LiveMonitoring';
 import { TerminalWorkspace, type TerminalWorkspaceHandle } from './features/terminal/TerminalWorkspace';
 import { FilesWorkspace } from './features/files/FilesWorkspace';
@@ -102,7 +104,7 @@ function createDefaultHostLayout(
 
 function sectionPresetPanels(
   section: WorkspaceSection,
-  defaultPanels: WorkspaceVisibility = { files: false, editor: false, terminal: true },
+  defaultPanels: WorkspaceVisibility = { files: true, editor: false, terminal: true },
 ): WorkspaceVisibility {
   if (section === 'files') {
     return { files: true, editor: false, terminal: false };
@@ -135,6 +137,7 @@ function SshWorkspace({
   chromeFocus,
   sidebarCollapsed,
   onCollapseSidebar,
+  hostSessionId = null,
   monitoringOpen = false,
   monitoringSlot,
   onToggleMonitoring,
@@ -162,6 +165,7 @@ function SshWorkspace({
   chromeFocus: boolean;
   sidebarCollapsed: boolean;
   onCollapseSidebar: () => void;
+  hostSessionId?: string | null;
   monitoringOpen?: boolean;
   monitoringSlot?: ReactNode;
   onToggleMonitoring?: () => void;
@@ -184,7 +188,7 @@ function SshWorkspace({
   detachedInitialUiState?: Partial<ReadOnlyEditorPanelUiState>;
   onRegisterDetachedContext?: (hostId: string, ctx: HostDetachedContext | null) => void;
   onNotifyDetachedContextUpdated?: (hostId: string) => void;
-  onRequestDetach?: (hostId: string) => void;
+  onRequestDetach?: (hostId: string) => Promise<boolean> | void;
   onRequestReattach?: () => void;
   onFocusDetachedWindow?: () => void;
 }) {
@@ -525,6 +529,18 @@ function SshWorkspace({
     onUpdateLayout,
   ]);
 
+  const openInDetachedEditor = useCallback(async (): Promise<boolean> => {
+    if (isDetachedActive) {
+      onFocusDetachedWindow?.();
+      return true;
+    }
+    if (!isTauri() || !onRequestDetach) {
+      return false;
+    }
+    const detached = await onRequestDetach(host.id);
+    return detached === true;
+  }, [host.id, isDetachedActive, onFocusDetachedWindow, onRequestDetach]);
+
   const revealEditorAttention = useCallback(() => {
     if (!revealEditor()) return;
     if (hiddenEditorSummary.attentionTabId) {
@@ -841,6 +857,7 @@ function SshWorkspace({
               sftpCoordinator={sftpCoordinator}
               editorHoisted
               onRevealEditor={revealEditor}
+              onOpenInDetachedEditor={openInDetachedEditor}
               onTextEditorOpenChange={setLegacyEditorOpen}
               onLegacyModalGuardChange={handleFilesGuardChange}
               onDirectorySnapshotChange={setDirectorySnapshot}
@@ -1003,6 +1020,16 @@ function SshWorkspace({
           ) : null
         }
       />
+      {embedded && !monitoringSlot && (
+        <CompactMonitorStrip
+          hostId={host.id}
+          hostSessionId={hostSessionId}
+          connected={connected}
+          visible={hostVisible && !chromeFocus}
+          discovery={connection.data?.discovery ?? null}
+          hostLabel={host.displayName}
+        />
+      )}
     </div>
   );
 }
@@ -1157,6 +1184,23 @@ function AppShellContent({
   const [chromeFocus, setChromeFocus] = useState(false);
   const [systemInfoOpen, setSystemInfoOpen] = useState(false);
   const [terminalMonitoringOpen, setTerminalMonitoringOpen] = useState(initialTerminalMonitoring);
+  useEffect(() => {
+    const suppressNativeContextMenu = (event: MouseEvent) => {
+      if (event.defaultPrevented) return;
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest('input, textarea, [contenteditable="true"], [contenteditable=""], .monaco-editor')
+      ) {
+        return;
+      }
+      event.preventDefault();
+    };
+    document.addEventListener('contextmenu', suppressNativeContextMenu);
+    return () => {
+      document.removeEventListener('contextmenu', suppressNativeContextMenu);
+    };
+  }, []);
   const [closeListenerReady, setCloseListenerReady] = useState(false);
   const [closePrompt, setClosePrompt] = useState<ClosePromptState | null>(null);
   const [resolvingClose, setResolvingClose] = useState(false);
@@ -1571,6 +1615,10 @@ function AppShellContent({
 
   useEffect(() => {
     const handleGlobalKey = (event: KeyboardEvent) => {
+      if (isBrowserReloadOrNavigationKey(event)) {
+        event.preventDefault();
+        return;
+      }
       if (
         (event.ctrlKey || event.metaKey) &&
         !event.shiftKey &&
@@ -2055,6 +2103,7 @@ function AppShellContent({
                 chromeFocus={activeChromeFocus && isSelected}
                 sidebarCollapsed={sidebarCollapsed}
                 onCollapseSidebar={() => setSidebarCollapsed(true)}
+                hostSessionId={isSelected ? (selectedSession.data?.hostSessionId ?? null) : null}
                 monitoringOpen={terminalMonitoringOpen}
                 monitoringSlot={
                   showMonitoringHere ? (
@@ -2087,9 +2136,7 @@ function AppShellContent({
                 detachedInitialUiState={detachedBridge.initialUiStateByHost[host.id]}
                 onRegisterDetachedContext={detachedBridge.registerHostContext}
                 onNotifyDetachedContextUpdated={detachedBridge.notifyHostContextUpdated}
-                onRequestDetach={(targetHostId) => {
-                  void detachedBridge.requestDetach(targetHostId);
-                }}
+                onRequestDetach={(targetHostId) => detachedBridge.requestDetach(targetHostId)}
                 onRequestReattach={() => {
                   void detachedBridge.requestReattach('dock', true);
                 }}

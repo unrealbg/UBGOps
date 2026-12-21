@@ -340,18 +340,32 @@ export function useDetachedEditorBridge({
         readonly wordWrap?: 'off' | 'on' | null;
         readonly focusMain?: boolean;
         readonly unexpectedNotice?: string | null;
+        readonly reason?: 'dock' | 'osClose' | 'hostSwitch';
       },
     ) => {
       const reg = registryRef.current;
       const ctx = hostContextsRef.current.get(session.hostId);
       const hostTabs = reg.documents.filter((doc) => doc.hostId === session.hostId);
+      const hasDirtyTabs = hostTabs.some((doc) => doc.dirty);
+      const hasProtectedTabs =
+        hasDirtyTabs ||
+        hostTabs.some(
+          (doc) =>
+            doc.savePlan !== null ||
+            Boolean(doc.conflictRecovery) ||
+            doc.lastSettledSave?.outcome === 'outcomeUnknown',
+        );
+      const isCleanOsClose =
+        options.reason === 'osClose' && !hasProtectedTabs && !options.unexpectedNotice;
 
-      for (const tab of hostTabs) {
-        reg.captureLocalDraftCheckpoint(tab.id);
-        seedRetainedViewState(tab.id, session.viewStatesByDocId[tab.id]);
-      }
-      if (options.activeTabId && hostTabs.some((t) => t.id === options.activeTabId)) {
-        reg.selectDocument(session.hostId, options.activeTabId);
+      if (!isCleanOsClose) {
+        for (const tab of hostTabs) {
+          reg.captureLocalDraftCheckpoint(tab.id);
+          seedRetainedViewState(tab.id, session.viewStatesByDocId[tab.id]);
+        }
+        if (options.activeTabId && hostTabs.some((t) => t.id === options.activeTabId)) {
+          reg.selectDocument(session.hostId, options.activeTabId);
+        }
       }
 
       if (options.viewMode || options.fontSize || options.wordWrap) {
@@ -367,12 +381,20 @@ export function useDetachedEditorBridge({
 
       const epochToClose = session.windowEpoch;
       commitSession(null);
-      ctx?.onRevealDockedEditor();
 
-      if (options.unexpectedNotice) {
-        setNotice(options.unexpectedNotice);
-      } else if (hostTabs.length > 0) {
-        setNotice(DETACHED_UNDO_RESET_NOTICE);
+      if (isCleanOsClose) {
+        reg.closeHostDocuments(session.hostId);
+        reg.clearHostError(session.hostId);
+        setNotice(null);
+      } else {
+        ctx?.onRevealDockedEditor();
+        if (options.unexpectedNotice) {
+          setNotice(options.unexpectedNotice);
+        } else if (hasDirtyTabs) {
+          setNotice(DETACHED_UNDO_RESET_NOTICE);
+        } else {
+          setNotice(null);
+        }
       }
 
       if (epochToClose > 0 && !options.unexpectedNotice) {
@@ -457,7 +479,7 @@ export function useDetachedEditorBridge({
         return false;
       }
 
-      await finalizeReattachToDocked(latest, { focusMain });
+      await finalizeReattachToDocked(latest, { focusMain, reason });
       return true;
     },
     [finalizeReattachToDocked, pushStateToDetached],
@@ -537,7 +559,7 @@ export function useDetachedEditorBridge({
         appliedFlushId: null,
         flushRequestId: null,
         syncError: null,
-        undoResetNotice: hostTabs.length > 0 ? DETACHED_UNDO_RESET_NOTICE : null,
+        undoResetNotice: hostTabs.some((doc) => doc.dirty) ? DETACHED_UNDO_RESET_NOTICE : null,
         detachedConfirmOpen: false,
         viewStatesByDocId: viewStates,
         uiState,
@@ -829,6 +851,7 @@ export function useDetachedEditorBridge({
             fontSize: intent.fontSize,
             wordWrap: intent.wordWrap,
             focusMain: true,
+            reason: intent.reason,
           });
           break;
         }

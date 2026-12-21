@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { listen } from '@tauri-apps/api/event';
 import { Notice, Spinner } from '@ubgops/ui';
 import { applicationError, detachedEditorApi } from '../../api/client';
+import { isBrowserReloadOrNavigationKey } from '../../browserNavigationGuard';
 import {
   ReadOnlyEditorPanel,
   type ReadOnlyEditorPanelHandle,
@@ -154,6 +155,36 @@ export default function DetachedEditorApp({
       setBootError(null);
       setRetiredEpoch(retiredEpochRef.current);
     }
+  }, []);
+
+  useEffect(() => {
+    const suppressNativeContextMenu = (event: MouseEvent) => {
+      if (event.defaultPrevented) return;
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest('input, textarea, [contenteditable="true"], [contenteditable=""], .monaco-editor')
+      ) {
+        return;
+      }
+      event.preventDefault();
+    };
+    document.addEventListener('contextmenu', suppressNativeContextMenu);
+    return () => {
+      document.removeEventListener('contextmenu', suppressNativeContextMenu);
+    };
+  }, []);
+
+  useEffect(() => {
+    const guardBrowserReloadAndNav = (event: KeyboardEvent) => {
+      if (isBrowserReloadOrNavigationKey(event)) {
+        event.preventDefault();
+      }
+    };
+    window.addEventListener('keydown', guardBrowserReloadAndNav, true);
+    return () => {
+      window.removeEventListener('keydown', guardBrowserReloadAndNav, true);
+    };
   }, []);
 
   useEffect(() => {
