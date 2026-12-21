@@ -5919,3 +5919,81 @@ dialog.modal:has(.save-review-diff-shell) {
   font-family: inherit;
   overflow-wrap: anywhere;
 }
+
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.imported-key-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: var(--radius);
+  background: rgba(56, 189, 248, 0.08);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.imported-key-chip > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.files-workspace {
+  position: relative;
+}
+
+.files-drop-overlay {
+  position: absolute;
+  inset: 6px;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 2px dashed rgba(34, 211, 238, 0.85);
+  border-radius: var(--radius);
+  background: rgba(6, 12, 23, 0.82);
+  color: var(--accent);
+  pointer-events: none;
+  text-align: center;
+  padding: 12px;
+}
+
+.files-drop-overlay strong {
+  color: var(--text);
+  font-size: 13px;
+}
+
+.files-drop-overlay .mono {
+  color: var(--muted);
+  font-size: 11px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.files-conflict-policy {
+  margin-bottom: 10px;
+}
+
+.files-conflict-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(251, 191, 36, 0.16);
+  color: #fbbf24;
+  font-size: 10.5px;
+  font-weight: 600;
+}

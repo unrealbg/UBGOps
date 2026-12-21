@@ -214,4 +214,37 @@ describe('compact monitoring ownership and cadence', () => {
     expect(bar.querySelectorAll('.compact-microbar').length).toBe(3);
     expect(mocks.sample).toHaveBeenCalledTimes(1);
   });
+
+  it('renders multi-mount filesystems, established connections, and logged-in users when provided', async () => {
+    mocks.sample.mockResolvedValue(sample({
+      cpuUsagePercent: 12.5,
+      memoryTotalBytes: 2 * 1024 ** 3,
+      memoryUsedBytes: 1024 ** 3,
+      filesystems: [
+        { mountPoint: '/', totalBytes: 100 * 1024 ** 3, usedBytes: 85 * 1024 ** 3 },
+        { mountPoint: '/boot', totalBytes: 1024 ** 3, usedBytes: 150 * 1024 ** 2 },
+        { mountPoint: '/data', totalBytes: 200 * 1024 ** 3, usedBytes: 106 * 1024 ** 3 },
+      ],
+      activeConnections: [
+        { port: 22, count: 2 },
+        { port: 443, count: 4 },
+      ],
+      loggedInUsers: [
+        { username: 'root', sessions: 2 },
+        { username: 'deploy', sessions: 1 },
+      ],
+    }));
+
+    render(<CompactMonitorStrip {...props} hostLabel="Prod" />);
+    await flush();
+
+    const bar = screen.getByRole('region', { name: 'SSH workspace monitoring' });
+    expect(bar).toHaveTextContent('/:85%');
+    expect(bar).toHaveTextContent('/boot:15%');
+    expect(bar).toHaveTextContent('/data:53%');
+    expect(screen.getByTestId('compact-monitor-connections')).toHaveTextContent('2(:22) 4(:443)');
+    expect(screen.getByTestId('compact-monitor-users')).toHaveTextContent('root×2, deploy');
+    // CPU + RAM + 3 mountpoints = 5 micro-bars.
+    expect(bar.querySelectorAll('.compact-microbar').length).toBe(5);
+  });
 });

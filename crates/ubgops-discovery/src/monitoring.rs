@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use ubgops_model::{
-    AppError, DiskDeviceKind, DiskIoDeviceSample, DiskIoSample, ErrorCode, HostId,
-    HostMonitorSample, HostSessionId,
+    ActiveConnectionBucket, AppError, DiskDeviceKind, DiskIoDeviceSample, DiskIoSample, ErrorCode,
+    FilesystemMountSample, HostId, HostMonitorSample, HostSessionId, LoggedInUserCount,
 };
 use ubgops_operations::{OperationEngine, ReadOnlyCommand, RemoteSession};
 
@@ -15,6 +15,9 @@ const MAX_DISK_STAT_LINES: usize = 512;
 const MAX_BLOCK_DEVICES: usize = 128;
 const MAX_REPORTED_DISK_DEVICES: usize = 16;
 const MAX_DEVICE_NAME: usize = 64;
+const MAX_MOUNT_SAMPLES: usize = 8;
+const MAX_USER_BUCKETS: usize = 8;
+const MAX_CONNECTION_BUCKETS: usize = 6;
 const SECTOR_BYTES: u128 = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +98,9 @@ pub struct MonitorReading {
     pub network_observed_at: Option<Instant>,
     pub disk_io: Option<DiskCounters>,
     pub disk_observed_at: Option<Instant>,
+    pub filesystems: Option<Vec<FilesystemMountSample>>,
+    pub logged_in_users: Option<Vec<LoggedInUserCount>>,
+    pub active_connections: Option<Vec<ActiveConnectionBucket>>,
     pub warnings: Vec<AppError>,
 }
 
@@ -695,6 +701,9 @@ pub async fn observe_monitor(
         network_observed_at: None,
         disk_io: None,
         disk_observed_at: None,
+        filesystems: None,
+        logged_in_users: None,
+        active_connections: None,
         warnings: Vec::new(),
     };
     let mut raw_diskstats = None;
@@ -799,8 +808,239 @@ pub async fn observe_monitor(
             }
         }
     }
+    // Additive MobaXterm-style probes degrade silently to None if unavailable on the host.
+    for command in [
+        ReadOnlyCommand::MountedFilesystems,
+        ReadOnlyCommand::LoggedInUsers,
+        ReadOnlyCommand::EstablishedConnections,
+    ] {
+        if cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
+        match engine
+            .execute(session, &engine.plan(command), cancellation.clone())
+            .await
+        {
+            Ok(output) => match command {
+                ReadOnlyCommand::MountedFilesystems => {
+                    if let Ok(mounts) = parse_mounted_filesystems(&output)
+                        && !mounts.is_empty()
+                    {
+                        reading.filesystems = Some(mounts);
+                    }
+                }
+                ReadOnlyCommand::LoggedInUsers => {
+                    if let Ok(users) = parse_logged_in_users(&output) {
+                        reading.logged_in_users = Some(users);
+                    }
+                }
+                ReadOnlyCommand::EstablishedConnections => {
+                    if let Ok(buckets) = parse_established_connections(&output) {
+                        reading.active_connections = Some(buckets);
+                    }
+                }
+                _ => unreachable!(),
+            },
+            Err(error) if error.code == ErrorCode::Cancelled || cancellation.is_cancelled() => {
+                return Err(cancelled());
+            }
+            Err(error) if error.code == ErrorCode::Connection => return Err(error),
+            Err(_) => {}
+        }
+    }
     reading.observed_at = chrono::Utc::now().to_rfc3339();
     Ok(reading)
+}
+
+fn is_pseudo_filesystem_source(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "tmpfs"
+            | "devtmpfs"
+            | "udev"
+            | "overlay"
+            | "squashfs"
+            | "efivarfs"
+            | "proc"
+            | "sysfs"
+            | "mqueue"
+            | "hugetlbfs"
+            | "debugfs"
+            | "tracefs"
+            | "fusectl"
+            | "configfs"
+            | "pstore"
+            | "bpf"
+            | "ramfs"
+            | "none"
+            | "sunrpc"
+            | "gvfsd-fuse"
+            | "portal"
+            | "nsfs"
+    ) || lower.starts_with("cgroup")
+}
+
+fn is_noisy_mount_point(mount: &str) -> bool {
+    !mount.starts_with('/')
+        || mount == "/dev"
+        || mount.starts_with("/dev/")
+        || mount == "/proc"
+        || mount.starts_with("/proc/")
+        || mount == "/sys"
+        || mount.starts_with("/sys/")
+        || mount == "/run"
+        || mount.starts_with("/run/")
+        || mount.starts_with("/snap/")
+        || mount.starts_with("/var/lib/docker/")
+        || mount.starts_with("/var/lib/containerd/")
+        || mount.chars().any(char::is_control)
+        || mount.len() > 256
+}
+
+/// Parses `LC_ALL=C df -Pk` (including wrapped 2-line rows) into bounded real mountpoints.
+pub fn parse_mounted_filesystems(output: &str) -> Result<Vec<FilesystemMountSample>, AppError> {
+    let mut by_mount: BTreeMap<String, FilesystemMountSample> = BTreeMap::new();
+    let mut pending_source: Option<&str> = None;
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("Filesystem ") {
+            pending_source = None;
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let (source, blocks_kib, used_kib, mount) = if let Some(prev) = pending_source.take() {
+            if cols.len() >= 5 {
+                let mount = cols[4..].join(" ");
+                (prev, cols[0], cols[1], mount)
+            } else {
+                continue;
+            }
+        } else if cols.len() == 1 {
+            pending_source = Some(cols[0]);
+            continue;
+        } else if cols.len() >= 6 {
+            let mount = cols[5..].join(" ");
+            (cols[0], cols[1], cols[2], mount)
+        } else {
+            continue;
+        };
+        if is_pseudo_filesystem_source(source) || is_noisy_mount_point(&mount) {
+            continue;
+        }
+        let (Ok(total_kib), Ok(used_kib)) = (blocks_kib.parse::<u64>(), used_kib.parse::<u64>())
+        else {
+            continue;
+        };
+        let (Some(total_bytes), Some(used_bytes)) =
+            (total_kib.checked_mul(1024), used_kib.checked_mul(1024))
+        else {
+            continue;
+        };
+        if total_bytes == 0 {
+            continue;
+        }
+        by_mount
+            .entry(mount.clone())
+            .or_insert(FilesystemMountSample {
+                mount_point: mount,
+                total_bytes,
+                used_bytes: used_bytes.min(total_bytes),
+            });
+    }
+    let mut mounts: Vec<FilesystemMountSample> = by_mount.into_values().collect();
+    mounts.sort_by(
+        |a, b| match (a.mount_point.as_str(), b.mount_point.as_str()) {
+            ("/", "/") => std::cmp::Ordering::Equal,
+            ("/", _) => std::cmp::Ordering::Less,
+            (_, "/") => std::cmp::Ordering::Greater,
+            (left, right) => left.cmp(right),
+        },
+    );
+    mounts.truncate(MAX_MOUNT_SAMPLES);
+    Ok(mounts)
+}
+
+/// Parses `LC_ALL=C who` output into bounded per-user session counts.
+pub fn parse_logged_in_users(output: &str) -> Result<Vec<LoggedInUserCount>, AppError> {
+    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(username) = line.split_whitespace().next() else {
+            continue;
+        };
+        if username.is_empty()
+            || username.len() > 64
+            || username
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            continue;
+        }
+        let entry = counts.entry(username.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+    let mut users: Vec<LoggedInUserCount> = counts
+        .into_iter()
+        .map(|(username, sessions)| LoggedInUserCount { username, sessions })
+        .collect();
+    users.sort_by(|a, b| {
+        b.sessions
+            .cmp(&a.sessions)
+            .then_with(|| a.username.cmp(&b.username))
+    });
+    users.truncate(MAX_USER_BUCKETS);
+    Ok(users)
+}
+
+fn parse_socket_port(addr: &str) -> Option<u16> {
+    let (_host, port_raw) = addr.rsplit_once(':')?;
+    let port_clean = port_raw.trim_end_matches(']');
+    port_clean.parse::<u16>().ok()
+}
+
+/// Parses `LC_ALL=C ss -H -ntu state established` into bounded top local-port buckets.
+pub fn parse_established_connections(
+    output: &str,
+) -> Result<Vec<ActiveConnectionBucket>, AppError> {
+    let mut counts: BTreeMap<u16, u32> = BTreeMap::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // `ss -H -ntu state established` yields:
+        //   netid  state  recv-q  send-q  local:port  peer:port ...
+        // When `state` is omitted by the filter on some ss builds, columns are:
+        //   netid  recv-q  send-q  local:port  peer:port ...
+        let local_col = if cols.len() >= 6
+            && (cols[1].eq_ignore_ascii_case("ESTAB")
+                || cols[1].eq_ignore_ascii_case("ESTABLISHED"))
+        {
+            cols[4]
+        } else if cols.len() >= 5 && cols[1].parse::<u64>().is_ok() {
+            cols[3]
+        } else if cols.len() >= 5 {
+            cols[4]
+        } else {
+            continue;
+        };
+        if let Some(port) = parse_socket_port(local_col) {
+            let entry = counts.entry(port).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+    let mut buckets: Vec<ActiveConnectionBucket> = counts
+        .into_iter()
+        .map(|(port, count)| ActiveConnectionBucket { port, count })
+        .collect();
+    buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.port.cmp(&b.port)));
+    buckets.truncate(MAX_CONNECTION_BUCKETS);
+    Ok(buckets)
 }
 
 fn metric_warning(metric: &str, code: ErrorCode) -> AppError {
@@ -880,6 +1120,9 @@ pub fn derive_sample(
         network_rx_bytes_per_second,
         network_tx_bytes_per_second,
         disk_io,
+        filesystems: reading.filesystems,
+        logged_in_users: reading.logged_in_users,
+        active_connections: reading.active_connections,
         warnings: reading.warnings,
     };
     (sample, baseline)
@@ -911,6 +1154,9 @@ mod tests {
                 .unwrap(),
             ),
             disk_observed_at: None,
+            filesystems: None,
+            logged_in_users: None,
+            active_connections: None,
             warnings: vec![],
         }
     }
@@ -1231,6 +1477,9 @@ mod tests {
                     ReadOnlyCommand::NetworkDevices => Ok("a\nb\n eth0: 100 0 0 0 0 0 0 0 200 0 0 0 0 0 0 0\n".into()),
                     ReadOnlyCommand::DiskStats => Ok(" 8 0 sda 1 0 100 0 1 0 200 0 0 0 0 0 0 0 0 0 0\n".into()),
                     ReadOnlyCommand::BlockDeviceMetadata => Ok(String::new()),
+                    ReadOnlyCommand::MountedFilesystems
+                    | ReadOnlyCommand::LoggedInUsers
+                    | ReadOnlyCommand::EstablishedConnections => Ok(String::new()),
                     _ => unreachable!(),
                 }
             }
@@ -1257,6 +1506,78 @@ mod tests {
         assert_eq!(
             reading.warnings[0].message,
             "disk I/O monitoring is unavailable."
+        );
+    }
+
+    #[test]
+    fn parses_mounted_filesystems_with_wrapped_lines_filtering_and_cap() {
+        let df = "\
+Filesystem     1024-blocks      Used Available Capacity Mounted on
+tmpfs              1048576      1024   1047552       1% /run
+udev               2097152         0   2097152       0% /dev
+overlay           10485760   5242880   5242880      50% /var/lib/docker/overlay2/abc
+/dev/loop0           65536     65536         0     100% /snap/core/1
+/dev/sda1         20971520  10485760  10485760      50% /boot
+/dev/mapper/ubuntu--vg-root
+                  52428800  41943040  10485760      80% /
+/dev/sdb1        104857600  52428800  52428800      50% /data
+/dev/sdc1         10485760   1048576   9437184      10% /m1
+/dev/sdd1         10485760   1048576   9437184      10% /m2
+/dev/sde1         10485760   1048576   9437184      10% /m3
+/dev/sdf1         10485760   1048576   9437184      10% /m4
+/dev/sdg1         10485760   1048576   9437184      10% /m5
+/dev/sdh1         10485760   1048576   9437184      10% /m6
+";
+        let mounts = parse_mounted_filesystems(df).unwrap();
+        assert_eq!(mounts.len(), MAX_MOUNT_SAMPLES);
+        assert_eq!(mounts[0].mount_point, "/");
+        assert_eq!(mounts[0].total_bytes, 52_428_800 * 1024);
+        assert_eq!(mounts[0].used_bytes, 41_943_040 * 1024);
+        assert_eq!(mounts[1].mount_point, "/boot");
+        assert_eq!(mounts[2].mount_point, "/data");
+        assert!(!mounts.iter().any(|m| m.mount_point.starts_with("/snap")));
+        assert!(!mounts.iter().any(|m| m.mount_point == "/run"));
+    }
+
+    #[test]
+    fn parses_logged_in_users_and_established_connections_cleanly() {
+        assert!(parse_logged_in_users("").unwrap().is_empty());
+        let who = "alice pts/0 2026-12-21 10:00 (10.0.0.2)\nroot pts/1 2026-12-21 10:01 (10.0.0.3)\nroot pts/2 2026-12-21 10:02 (10.0.0.4)\n";
+        let users = parse_logged_in_users(who).unwrap();
+        assert_eq!(
+            users,
+            vec![
+                LoggedInUserCount {
+                    username: "root".into(),
+                    sessions: 2,
+                },
+                LoggedInUserCount {
+                    username: "alice".into(),
+                    sessions: 1,
+                },
+            ]
+        );
+
+        assert!(parse_established_connections("").unwrap().is_empty());
+        let ss = "\
+tcp ESTAB 0 0 10.0.0.5:22 10.0.0.1:50001
+tcp ESTAB 0 0 10.0.0.5:22 10.0.0.1:50002
+tcp ESTAB 0 0 [::ffff:10.0.0.5]:443 [::ffff:203.0.113.1]:54321
+tcp 0 0 10.0.0.5:8080 10.0.0.9:40000
+tcp ESTAB 0 0 10.0.0.5:9001 10.0.0.9:40001
+tcp ESTAB 0 0 10.0.0.5:9002 10.0.0.9:40002
+tcp ESTAB 0 0 10.0.0.5:9003 10.0.0.9:40003
+tcp ESTAB 0 0 10.0.0.5:9004 10.0.0.9:40004
+";
+        let buckets = parse_established_connections(ss).unwrap();
+        assert_eq!(buckets.len(), MAX_CONNECTION_BUCKETS);
+        assert_eq!(buckets[0], ActiveConnectionBucket { port: 22, count: 2 });
+        assert_eq!(
+            buckets[1],
+            ActiveConnectionBucket {
+                port: 443,
+                count: 1
+            }
         );
     }
 }

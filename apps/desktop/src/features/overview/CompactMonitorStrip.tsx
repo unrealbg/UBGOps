@@ -78,16 +78,29 @@ export function CompactMonitorStrip({
   const rootUsed = sample?.rootUsedBytes ?? discovery?.rootUsedBytes ?? null;
   const rootTotal = sample?.rootTotalBytes ?? discovery?.rootTotalBytes ?? null;
   const rootPercent = percentage(rootUsed, rootTotal);
-  // Extensible mountpoints array so PR 2a multi-mount disk probes render automatically.
-  const mounts: readonly DiskMountSummary[] = [
-    {
-      mount: '/',
-      usedBytes: rootUsed,
-      totalBytes: rootTotal,
-      percent: rootPercent,
-      unavailable: monitor.diskUnavailable,
-    },
-  ];
+  const mounts: readonly DiskMountSummary[] =
+    sample?.filesystems && sample.filesystems.length > 0
+      ? sample.filesystems.map((fs) => ({
+          mount: fs.mountPoint,
+          usedBytes: fs.usedBytes,
+          totalBytes: fs.totalBytes,
+          percent: percentage(fs.usedBytes, fs.totalBytes),
+          unavailable: false,
+        }))
+      : [
+          {
+            mount: '/',
+            usedBytes: rootUsed,
+            totalBytes: rootTotal,
+            percent: rootPercent,
+            unavailable: monitor.diskUnavailable,
+          },
+        ];
+
+  const connections = sample?.activeConnections ?? [];
+  const totalConnections = connections.reduce((sum, bucket) => sum + bucket.count, 0);
+  const users = sample?.loggedInUsers ?? [];
+  const totalUserSessions = users.reduce((sum, user) => sum + user.sessions, 0);
 
   const txText = formatCompactRate(sample?.networkTxBytesPerSecond, monitor.networkUnavailable);
   const rxText = formatCompactRate(sample?.networkRxBytesPerSecond, monitor.networkUnavailable);
@@ -194,6 +207,39 @@ export function CompactMonitorStrip({
         <span className="compact-monitor-item" title={`System uptime: ${uptime(uptimeSeconds)}`}>
           <span className="compact-monitor-label">Up</span>
           <strong>{uptime(uptimeSeconds)}</strong>
+        </span>
+      )}
+
+      {connections.length > 0 && (
+        <span
+          className="compact-monitor-item"
+          data-testid="compact-monitor-connections"
+          title={`Established connections (${totalConnections}): ${connections.map((b) => `${b.count} on port ${b.port}`).join(', ')}`}
+        >
+          <span className="compact-monitor-label">Conn</span>
+          <strong>
+            {connections
+              .slice(0, 3)
+              .map((b) => `${b.count}(:${b.port})`)
+              .join(' ')}
+          </strong>
+        </span>
+      )}
+
+      {users.length > 0 && (
+        <span
+          className="compact-monitor-item"
+          data-testid="compact-monitor-users"
+          title={`Logged-in users (${totalUserSessions}): ${users.map((u) => `${u.username} × ${u.sessions}`).join(', ')}`}
+        >
+          <span className="compact-monitor-label">Users</span>
+          <strong>
+            {users
+              .slice(0, 2)
+              .map((u) => (u.sessions > 1 ? `${u.username}×${u.sessions}` : u.username))
+              .join(', ')}
+            {users.length > 2 ? ` +${users.length - 2}` : ''}
+          </strong>
         </span>
       )}
 

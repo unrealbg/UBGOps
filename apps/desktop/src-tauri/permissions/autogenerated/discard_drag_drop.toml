@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-discard-drag-drop"
+description = "Enables the discard_drag_drop command without any pre-configured scope."
+commands.allow = ["discard_drag_drop"]
+
+[[permission]]
+identifier = "deny-discard-drag-drop"
+description = "Denies the discard_drag_drop command without any pre-configured scope."
+commands.deny = ["discard_drag_drop"]

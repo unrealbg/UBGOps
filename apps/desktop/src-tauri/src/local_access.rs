@@ -1,17 +1,25 @@
 use std::{
     collections::HashMap,
+    io::Read as _,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use ubgops_model::{
     AppError, ErrorCode, HostId, HostSessionId, LocalGrantId, LocalGrantKind, LocalSelectionGrant,
-    LocalSelectionItem, SftpSessionId,
+    LocalSelectionItem, PendingDropId, PrivateKeyImportGrant, SftpSessionId,
 };
+use ubgops_secrets::Zeroizing;
 use ubgops_sftp::{LocalDirectory, LocalItem};
 
 const GRANT_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const GRANT_CAP: usize = 64;
 const FILE_CAP: usize = 32;
+const KEY_IMPORT_LIFETIME: Duration = Duration::from_secs(5 * 60);
+const KEY_IMPORT_CAP: usize = 8;
+const MAX_PRIVATE_KEY_BYTES: u64 = 65_536;
+const PENDING_DROP_LIFETIME: Duration = Duration::from_secs(15);
+const PENDING_DROP_CAP: usize = 8;
 
 enum GrantValue {
     Upload(Vec<LocalItem>),
@@ -29,8 +37,21 @@ struct StoredGrant {
     expires: Instant,
 }
 
+struct StoredPrivateKey {
+    material: Zeroizing<String>,
+    expires: Instant,
+}
+
+struct StoredPendingDrop {
+    paths: Vec<PathBuf>,
+    created: Instant,
+    expires: Instant,
+}
+
 pub struct LocalAccessService {
     grants: Arc<Mutex<HashMap<LocalGrantId, StoredGrant>>>,
+    private_keys: Arc<Mutex<HashMap<LocalGrantId, StoredPrivateKey>>>,
+    pending_drops: Arc<Mutex<HashMap<PendingDropId, StoredPendingDrop>>>,
     lifetime: Duration,
 }
 
@@ -38,6 +59,8 @@ impl Default for LocalAccessService {
     fn default() -> Self {
         Self {
             grants: Arc::default(),
+            private_keys: Arc::default(),
+            pending_drops: Arc::default(),
             lifetime: GRANT_LIFETIME,
         }
     }
@@ -109,6 +132,269 @@ impl LocalAccessService {
         )
     }
 
+    pub async fn choose_private_key_file(&self) -> Result<Option<PrivateKeyImportGrant>, AppError> {
+        let mut dialog = rfd::AsyncFileDialog::new().set_title("Import SSH private key");
+        if let Some(ssh_dir) = default_ssh_directory()
+            && ubgops_sftp::validate_local_directory(&ssh_dir).is_ok()
+        {
+            dialog = dialog.set_directory(ssh_dir);
+        }
+        let Some(handle) = dialog.pick_file().await else {
+            return Ok(None);
+        };
+        let path = handle.path().to_path_buf();
+        self.import_private_key_from_path(&path).map(Some)
+    }
+
+    pub(crate) fn import_private_key_from_path(
+        &self,
+        path: &Path,
+    ) -> Result<PrivateKeyImportGrant, AppError> {
+        if let Some(parent) = path.parent() {
+            ubgops_sftp::validate_local_directory(parent)?;
+        }
+        let path_meta = std::fs::symlink_metadata(path)
+            .map_err(|_| local_error("The selected private key file is unavailable."))?;
+        if !path_meta.file_type().is_file() || is_reparse_point(&path_meta) {
+            return Err(local_error(
+                "SSH private key import accepts only regular non-symlink files.",
+            ));
+        }
+        if path_meta.len() == 0 || path_meta.len() > MAX_PRIVATE_KEY_BYTES {
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "The selected private key file must be non-empty and at most 64 KiB.",
+            ));
+        }
+        let file = std::fs::File::open(path)
+            .map_err(|_| local_error("The selected private key file could not be opened."))?;
+        let file_meta = file
+            .metadata()
+            .map_err(|_| local_error("The selected private key file metadata is unavailable."))?;
+        if !file_meta.file_type().is_file()
+            || is_reparse_point(&file_meta)
+            || file_meta.len() == 0
+            || file_meta.len() > MAX_PRIVATE_KEY_BYTES
+        {
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "The selected private key file must be a regular file up to 64 KiB.",
+            ));
+        }
+        let mut raw = Zeroizing::new(Vec::with_capacity(file_meta.len() as usize));
+        file.take(MAX_PRIVATE_KEY_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| local_error("The selected private key file could not be read."))?;
+        if raw.is_empty() || raw.len() as u64 > MAX_PRIVATE_KEY_BYTES {
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "The selected private key file must be non-empty and at most 64 KiB.",
+            ));
+        }
+        if raw.contains(&0) {
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "The selected private key file contains binary NUL bytes.",
+            ));
+        }
+        let text = match std::str::from_utf8(&raw) {
+            Ok(valid) => Zeroizing::new(valid.to_owned()),
+            Err(_) => {
+                return Err(AppError::new(
+                    ErrorCode::Validation,
+                    "The selected private key file must be valid UTF-8 text.",
+                ));
+            }
+        };
+        let (key_format, encrypted) = ubgops_core::inspect_private_key(&text)?;
+        let display_name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(ubgops_sftp::display_name)
+            .unwrap_or_else(|| "private-key".into());
+        let id = LocalGrantId::new();
+        let expires = Instant::now() + KEY_IMPORT_LIFETIME;
+        let mut keys = self
+            .private_keys
+            .lock()
+            .map_err(|_| local_error("Private key import grants are unavailable."))?;
+        let now = Instant::now();
+        keys.retain(|_, grant| grant.expires > now);
+        if keys.len() >= KEY_IMPORT_CAP {
+            return Err(local_error(
+                "Too many imported private keys are awaiting save.",
+            ));
+        }
+        keys.insert(
+            id,
+            StoredPrivateKey {
+                material: text,
+                expires,
+            },
+        );
+        schedule_private_key_expiry(Arc::downgrade(&self.private_keys), id, expires);
+        let expires_at = (chrono::Utc::now()
+            + chrono::Duration::from_std(KEY_IMPORT_LIFETIME)
+                .map_err(|_| local_error("The private key import lifetime is invalid."))?)
+        .to_rfc3339();
+        Ok(PrivateKeyImportGrant {
+            id,
+            display_name,
+            key_format,
+            encrypted,
+            expires_at,
+        })
+    }
+
+    pub fn consume_private_key_import(
+        &self,
+        id: LocalGrantId,
+    ) -> Result<Zeroizing<String>, AppError> {
+        let mut keys = self
+            .private_keys
+            .lock()
+            .map_err(|_| local_error("Private key import grants are unavailable."))?;
+        let grant = keys.remove(&id).ok_or_else(|| {
+            local_error("The imported private key grant is missing or was already used.")
+        })?;
+        if Instant::now() > grant.expires {
+            return Err(local_error("The imported private key grant expired."));
+        }
+        Ok(grant.material)
+    }
+
+    pub fn discard_private_key_import(&self, id: LocalGrantId) -> Result<(), AppError> {
+        let mut keys = self
+            .private_keys
+            .lock()
+            .map_err(|_| local_error("Private key import grants are unavailable."))?;
+        keys.remove(&id);
+        Ok(())
+    }
+
+    pub fn stage_drag_drop(&self, paths: Vec<PathBuf>) -> Option<(PendingDropId, Vec<String>)> {
+        if paths.is_empty() {
+            return None;
+        }
+        let display_names: Vec<String> = paths
+            .iter()
+            .take(FILE_CAP)
+            .filter_map(|path| path.file_name().and_then(|value| value.to_str()))
+            .map(ubgops_sftp::display_name)
+            .collect();
+        let id = PendingDropId::new();
+        let now = Instant::now();
+        let expires = now + PENDING_DROP_LIFETIME;
+        let Ok(mut drops) = self.pending_drops.lock() else {
+            return None;
+        };
+        drops.retain(|_, drop_entry| drop_entry.expires > now);
+        while drops.len() >= PENDING_DROP_CAP {
+            let Some(oldest_id) = drops
+                .iter()
+                .min_by_key(|(_, entry)| entry.created)
+                .map(|(entry_id, _)| *entry_id)
+            else {
+                break;
+            };
+            drops.remove(&oldest_id);
+        }
+        drops.insert(
+            id,
+            StoredPendingDrop {
+                paths,
+                created: now,
+                expires,
+            },
+        );
+        schedule_drop_expiry(Arc::downgrade(&self.pending_drops), id, expires);
+        Some((id, display_names))
+    }
+
+    pub fn claim_drag_drop_upload(
+        &self,
+        drop_id: PendingDropId,
+        scope: GrantScope,
+    ) -> Result<LocalSelectionGrant, AppError> {
+        let staged = {
+            let mut drops = self
+                .pending_drops
+                .lock()
+                .map_err(|_| local_error("Pending drag-and-drop uploads are unavailable."))?;
+            drops.remove(&drop_id).ok_or_else(|| {
+                local_error("The dropped file selection expired or was already used.")
+            })?
+        };
+        if Instant::now() > staged.expires {
+            return Err(local_error("The dropped file selection expired."));
+        }
+        if staged.paths.is_empty() || staged.paths.len() > FILE_CAP {
+            return Err(local_error("Drop between 1 and 32 regular files."));
+        }
+        let mut items = Vec::with_capacity(staged.paths.len());
+        let mut views = Vec::with_capacity(staged.paths.len());
+        for path in staged.paths {
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|_| local_error("A dropped file is unavailable."))?;
+            if meta.file_type().is_dir() {
+                return Err(AppError::new(
+                    ErrorCode::FilePolicy,
+                    "Folder drag-and-drop is not supported yet; drop regular files to upload.",
+                ));
+            }
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or_else(|| local_error("A dropped filename cannot be represented losslessly."))?
+                .to_owned();
+            ubgops_sftp::validate_child_name(&name)?;
+            let item = ubgops_sftp::open_local_source(path, name.clone())?;
+            views.push(LocalSelectionItem {
+                display_name: ubgops_sftp::display_name(&name),
+                size_bytes: Some(item.size.to_string()),
+            });
+            items.push(item);
+        }
+        self.insert(
+            LocalGrantKind::UploadFiles,
+            views,
+            GrantValue::Upload(items),
+            scope,
+        )?
+        .ok_or_else(|| local_error("Could not create upload grant from dropped files."))
+    }
+
+    pub fn discard_drag_drop(&self, drop_id: PendingDropId) -> Result<(), AppError> {
+        let mut drops = self
+            .pending_drops
+            .lock()
+            .map_err(|_| local_error("Pending drag-and-drop uploads are unavailable."))?;
+        drops.remove(&drop_id);
+        Ok(())
+    }
+
+    pub fn peek_upload(
+        &self,
+        id: LocalGrantId,
+        scope: GrantScope,
+    ) -> Result<Vec<LocalItem>, AppError> {
+        match self.peek(id, scope)? {
+            GrantValue::Upload(items) => Ok(items),
+            _ => Err(local_error("The local grant has the wrong scope.")),
+        }
+    }
+
+    pub fn peek_download_directory(
+        &self,
+        id: LocalGrantId,
+        scope: GrantScope,
+    ) -> Result<LocalDirectory, AppError> {
+        match self.peek(id, scope)? {
+            GrantValue::DownloadDirectory(directory) => Ok(directory),
+            _ => Err(local_error("The local grant has the wrong scope.")),
+        }
+    }
+
     pub fn consume_upload(
         &self,
         id: LocalGrantId,
@@ -133,6 +419,14 @@ impl LocalAccessService {
         self.grants
             .lock()
             .map_err(|_| local_error("Local access grants are unavailable."))?
+            .clear();
+        self.private_keys
+            .lock()
+            .map_err(|_| local_error("Private key import grants are unavailable."))?
+            .clear();
+        self.pending_drops
+            .lock()
+            .map_err(|_| local_error("Pending drag-and-drop uploads are unavailable."))?
             .clear();
         Ok(())
     }
@@ -206,6 +500,30 @@ impl LocalAccessService {
             .to_rfc3339(),
         }))
     }
+    fn peek(&self, id: LocalGrantId, scope: GrantScope) -> Result<GrantValue, AppError> {
+        let grants = self
+            .grants
+            .lock()
+            .map_err(|_| local_error("Local access grants are unavailable."))?;
+        let grant = grants.get(&id).ok_or_else(|| {
+            local_error("The local selection grant is missing or was already used.")
+        })?;
+        if Instant::now() > grant.expires {
+            return Err(local_error("The local selection grant expired."));
+        }
+        if grant.scope != scope {
+            return Err(local_error(
+                "The local selection grant belongs to a different SFTP session.",
+            ));
+        }
+        Ok(match &grant.value {
+            GrantValue::Upload(items) => GrantValue::Upload(items.clone()),
+            GrantValue::DownloadDirectory(directory) => {
+                GrantValue::DownloadDirectory(directory.clone())
+            }
+        })
+    }
+
     fn consume(&self, id: LocalGrantId, scope: GrantScope) -> Result<GrantValue, AppError> {
         let mut grants = self
             .grants
@@ -247,6 +565,64 @@ fn schedule_grant_expiry(
             grants.remove(&id);
         }
     });
+}
+fn schedule_private_key_expiry(
+    keys: Weak<Mutex<HashMap<LocalGrantId, StoredPrivateKey>>>,
+    id: LocalGrantId,
+    expires: Instant,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(expires)).await;
+        let Some(keys) = keys.upgrade() else {
+            return;
+        };
+        if let Ok(mut keys) = keys.lock()
+            && keys.get(&id).is_some_and(|grant| grant.expires == expires)
+        {
+            keys.remove(&id);
+        }
+    });
+}
+fn schedule_drop_expiry(
+    drops: Weak<Mutex<HashMap<PendingDropId, StoredPendingDrop>>>,
+    id: PendingDropId,
+    expires: Instant,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(expires)).await;
+        let Some(drops) = drops.upgrade() else {
+            return;
+        };
+        if let Ok(mut drops) = drops.lock()
+            && drops.get(&id).is_some_and(|grant| grant.expires == expires)
+        {
+            drops.remove(&id);
+        }
+    });
+}
+fn default_ssh_directory() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE")?;
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME")?;
+    let candidate = PathBuf::from(home).join(".ssh");
+    candidate.is_dir().then_some(candidate)
+}
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+#[cfg(not(windows))]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
 }
 fn local_error(message: &'static str) -> AppError {
     AppError::new(ErrorCode::LocalAccess, message)
@@ -407,6 +783,8 @@ mod tests {
         };
         let service = LocalAccessService {
             grants: Arc::default(),
+            private_keys: Arc::default(),
+            pending_drops: Arc::default(),
             lifetime: Duration::from_secs(10),
         };
         let first = service
@@ -477,5 +855,129 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(service.grants.lock().unwrap().is_empty());
         std::fs::rename(&expiring_path, parent.path().join("expiry-released")).unwrap();
+    }
+
+    #[test]
+    fn private_key_import_is_bounded_zeroized_one_shot_and_rejects_bad_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_file = dir.path().join("notes.txt");
+        std::fs::write(&bad_file, "hello world").unwrap();
+        let big_file = dir.path().join("big.pem");
+        std::fs::write(&big_file, vec![b'a'; (MAX_PRIVATE_KEY_BYTES + 1) as usize]).unwrap();
+        let nul_file = dir.path().join("bin.pem");
+        std::fs::write(&nul_file, b"abc\0def").unwrap();
+        let enc_pem = format!(
+            "{}ENCRYPTED {}{}\nMIIFDjBABgkqhkiG9w0BBQ0w\n{}ENCRYPTED {}{}\n",
+            "-----BEGIN ", "PRIVATE KEY", "-----", "-----END ", "PRIVATE KEY", "-----",
+        );
+        let good_file = dir.path().join("id_ed25519");
+        std::fs::write(&good_file, &enc_pem).unwrap();
+
+        let service = LocalAccessService::default();
+        assert_eq!(
+            service
+                .import_private_key_from_path(&bad_file)
+                .unwrap_err()
+                .code,
+            ErrorCode::Validation
+        );
+        assert_eq!(
+            service
+                .import_private_key_from_path(&big_file)
+                .unwrap_err()
+                .code,
+            ErrorCode::Validation
+        );
+        assert_eq!(
+            service
+                .import_private_key_from_path(&nul_file)
+                .unwrap_err()
+                .code,
+            ErrorCode::Validation
+        );
+
+        let grant = service.import_private_key_from_path(&good_file).unwrap();
+        assert_eq!(grant.display_name, "id_ed25519");
+        assert!(grant.encrypted);
+        assert_eq!(
+            service
+                .consume_private_key_import(grant.id)
+                .unwrap()
+                .as_str(),
+            enc_pem
+        );
+        assert_eq!(
+            service
+                .consume_private_key_import(grant.id)
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalAccess
+        );
+
+        for _ in 0..KEY_IMPORT_CAP {
+            service.import_private_key_from_path(&good_file).unwrap();
+        }
+        assert_eq!(
+            service
+                .import_private_key_from_path(&good_file)
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalAccess
+        );
+        service.revoke_all().unwrap();
+        assert!(service.private_keys.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn drag_drop_stage_claim_rejects_directories_and_enforces_one_shot_and_peek() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("release.txt");
+        std::fs::write(&file, b"payload").unwrap();
+        let subdir = dir.path().join("folder");
+        std::fs::create_dir(&subdir).unwrap();
+        let scope = GrantScope {
+            host_id: HostId::new(),
+            host_session_id: HostSessionId::new(),
+            sftp_session_id: SftpSessionId::new(),
+        };
+        let service = LocalAccessService::default();
+
+        // Directory drop yields friendly non-destructive FilePolicy error.
+        let (dir_drop, names) = service.stage_drag_drop(vec![subdir]).unwrap();
+        assert_eq!(names, vec!["folder"]);
+        let err = service.claim_drag_drop_upload(dir_drop, scope).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FilePolicy);
+        assert!(err.message.contains("Folder drag-and-drop"));
+
+        // Regular file drop succeeds, is one-shot on drop_id, and supports peek + consume.
+        let (file_drop, names) = service.stage_drag_drop(vec![file]).unwrap();
+        assert_eq!(names, vec!["release.txt"]);
+        let grant = service.claim_drag_drop_upload(file_drop, scope).unwrap();
+        assert_eq!(grant.items.len(), 1);
+        assert_eq!(grant.items[0].display_name, "release.txt");
+        assert_eq!(
+            service
+                .claim_drag_drop_upload(file_drop, scope)
+                .unwrap_err()
+                .code,
+            ErrorCode::LocalAccess
+        );
+        assert_eq!(service.peek_upload(grant.id, scope).unwrap().len(), 1);
+        assert_eq!(service.consume_upload(grant.id, scope).unwrap().len(), 1);
+        assert_eq!(
+            service.consume_upload(grant.id, scope).unwrap_err().code,
+            ErrorCode::LocalAccess
+        );
+
+        // Cap enforcement keeps most recent PENDING_DROP_CAP entries.
+        for i in 0..(PENDING_DROP_CAP + 2) {
+            let p = dir.path().join(format!("f{i}.txt"));
+            std::fs::write(&p, b"x").unwrap();
+            service.stage_drag_drop(vec![p]).unwrap();
+        }
+        assert_eq!(
+            service.pending_drops.lock().unwrap().len(),
+            PENDING_DROP_CAP
+        );
     }
 }

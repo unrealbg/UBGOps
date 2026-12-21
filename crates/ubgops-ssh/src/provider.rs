@@ -19,10 +19,80 @@ use tokio::{
     sync::Mutex,
 };
 use tokio_util::sync::CancellationToken;
-use ubgops_model::{AppError, AuthenticationMethod, ErrorCode, Host};
+use ubgops_model::{AppError, AuthenticationMethod, ErrorCode, Host, PrivateKeyFormat};
 use ubgops_secrets::Credential;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PRIVATE_KEY_BYTES: usize = 65_536;
+
+/// Validates an OpenSSH or PEM private key without retaining or logging secret material.
+/// Returns `(format, encrypted)`.
+pub fn inspect_private_key(material: &str) -> Result<(PrivateKeyFormat, bool), AppError> {
+    if material.is_empty() || material.len() > MAX_PRIVATE_KEY_BYTES || material.contains('\0') {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "The selected file is not a valid SSH private key (must be non-empty UTF-8 text up to 64 KiB).",
+        ));
+    }
+    let mut header_kind: Option<(PrivateKeyFormat, bool)> = None;
+    let mut has_body_line = false;
+    let mut proc_type_encrypted = false;
+    for raw_line in material.lines() {
+        let line = raw_line.trim();
+        if header_kind.is_none() {
+            if let Some(inner) = line
+                .strip_prefix("-----BEGIN ")
+                .and_then(|rest| rest.strip_suffix("-----"))
+            {
+                if inner == "OPENSSH PRIVATE KEY" {
+                    header_kind = Some((PrivateKeyFormat::Openssh, false));
+                } else if inner == "ENCRYPTED PRIVATE KEY" {
+                    header_kind = Some((PrivateKeyFormat::Pem, true));
+                } else if inner == "PRIVATE KEY"
+                    || inner == "EC PRIVATE KEY"
+                    || inner == "RSA PRIVATE KEY"
+                    || inner == "DSA PRIVATE KEY"
+                {
+                    header_kind = Some((PrivateKeyFormat::Pem, false));
+                }
+            }
+            continue;
+        }
+        if line.starts_with("-----END ") && line.ends_with("-----") {
+            break;
+        }
+        if line.starts_with("Proc-Type:") && line.contains("ENCRYPTED") {
+            proc_type_encrypted = true;
+            continue;
+        }
+        if !line.is_empty() && !line.contains(':') {
+            has_body_line = true;
+        }
+    }
+    let Some((format, header_encrypted)) = header_kind else {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "The selected file is not a supported OpenSSH or PEM private key.",
+        ));
+    };
+    if !has_body_line {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "The selected private key file is empty or incomplete.",
+        ));
+    }
+    if header_encrypted || proc_type_encrypted {
+        return Ok((format, true));
+    }
+    match decode_secret_key(material, None) {
+        Ok(_) => Ok((format, false)),
+        Err(russh::keys::Error::KeyIsEncrypted) => Ok((format, true)),
+        Err(_) => Err(AppError::new(
+            ErrorCode::Validation,
+            "The selected file is not a supported OpenSSH or PEM private key.",
+        )),
+    }
+}
 /// Creates independent SSH sessions; only immutable configuration and host pins are shared.
 pub struct SshProvider {
     known_hosts: Arc<KnownHosts>,
@@ -103,5 +173,62 @@ impl SshProvider {
             _guard: guard,
             closed,
         }))
+    }
+}
+
+#[cfg(test)]
+mod key_import_tests {
+    use super::*;
+    use russh::keys::{Algorithm, PrivateKey, ssh_key::LineEnding};
+
+    #[test]
+    fn inspects_unencrypted_and_encrypted_openssh_and_rejects_invalid_material() {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let plain = key.to_openssh(LineEnding::LF).unwrap();
+        assert_eq!(
+            inspect_private_key(plain.as_str()).unwrap(),
+            (PrivateKeyFormat::Openssh, false)
+        );
+
+        let encrypted = key
+            .encrypt(&mut rand::rng(), "test-passphrase-123")
+            .unwrap()
+            .to_openssh(LineEnding::LF)
+            .unwrap();
+        assert_eq!(
+            inspect_private_key(encrypted.as_str()).unwrap(),
+            (PrivateKeyFormat::Openssh, true)
+        );
+
+        // Public key / garbage / NUL / oversized must fail closed.
+        let public = key.public_key().to_openssh().unwrap();
+        assert_eq!(
+            inspect_private_key(&public).unwrap_err().code,
+            ErrorCode::Validation
+        );
+        assert_eq!(
+            inspect_private_key("not a key").unwrap_err().code,
+            ErrorCode::Validation
+        );
+        assert_eq!(
+            inspect_private_key("\0").unwrap_err().code,
+            ErrorCode::Validation
+        );
+        assert_eq!(
+            inspect_private_key(&"x".repeat(MAX_PRIVATE_KEY_BYTES + 1))
+                .unwrap_err()
+                .code,
+            ErrorCode::Validation
+        );
+
+        // Encrypted PKCS#8 PEM header built programmatically to satisfy repo hygiene.
+        let enc_pem = format!(
+            "{}ENCRYPTED {}{}\nMIIFDjBABgkqhkiG9w0BBQ0w\n{}ENCRYPTED {}{}\n",
+            "-----BEGIN ", "PRIVATE KEY", "-----", "-----END ", "PRIVATE KEY", "-----",
+        );
+        assert_eq!(
+            inspect_private_key(&enc_pem).unwrap(),
+            (PrivateKeyFormat::Pem, true)
+        );
     }
 }

@@ -24,6 +24,7 @@ macro_rules! opaque_id {
 
 opaque_id!(SftpSessionId);
 opaque_id!(LocalGrantId);
+opaque_id!(PendingDropId);
 opaque_id!(FilePlanId);
 opaque_id!(TransferJobId);
 opaque_id!(EditorDocumentId);
@@ -176,13 +177,40 @@ pub struct LocalSelectionGrant {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub enum PrivateKeyFormat {
+    Openssh,
+    Pem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateKeyImportGrant {
+    pub id: LocalGrantId,
+    pub display_name: String,
+    pub key_format: PrivateKeyFormat,
+    pub encrypted: bool,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub enum FileOperationKind {
     Upload,
     Download,
     CreateDirectory,
+    CreateFile,
     Rename,
     Delete,
     EditText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum PlannedDestinationAction {
+    CreateNew,
+    Skip,
+    ReplaceExisting,
+    KeepBoth,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -191,6 +219,12 @@ pub struct FilePlanItem {
     pub source_display: String,
     pub destination_display: String,
     pub size_bytes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub action: Option<PlannedDestinationAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub has_conflict: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

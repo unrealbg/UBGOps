@@ -464,6 +464,31 @@ impl Application {
             .plan_mutation(client, MutationSpec::CreateDirectory { path })
     }
 
+    pub async fn plan_create_file(
+        &self,
+        host_id: HostId,
+        host_session_id: HostSessionId,
+        sftp_session_id: SftpSessionId,
+        parent: String,
+        name: String,
+    ) -> Result<FileOperationPlan, AppError> {
+        ubgops_sftp::validate_child_name(&name)?;
+        let path = ubgops_sftp::join_remote(&parent, &name)?;
+        let startup = self.sftp_lifecycle_gate(host_id).await;
+        let _startup_guard = startup.lock().await;
+        let client = self
+            .owned_sftp(host_id, host_session_id, sftp_session_id)
+            .await?;
+        if client.identity(&path).await?.is_some() {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "The remote destination already exists.",
+            ));
+        }
+        self.file_plans
+            .plan_mutation(client, MutationSpec::CreateFile { path })
+    }
+
     pub async fn plan_rename(
         &self,
         host_id: HostId,
@@ -561,6 +586,7 @@ impl Application {
         let audit_kind = match plan.view.kind {
             FileOperationKind::EditText => "file.editor_save.accepted",
             FileOperationKind::CreateDirectory => "file.create_directory",
+            FileOperationKind::CreateFile => "file.create_file",
             FileOperationKind::Rename => "file.rename",
             FileOperationKind::Delete => "file.delete",
             _ => "file.transfer.accepted",

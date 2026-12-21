@@ -40,6 +40,7 @@ import type {
   DirectoryListing,
   FileOperationPlan,
   LocalSelectionGrant,
+  PrivateKeyImportGrant,
   RemoteEntry,
   RemoteReadOnlyDocument,
   RemoteTextDocument,
@@ -87,8 +88,11 @@ async function request<T>(command: string, args?: Record<string, unknown>): Prom
 /** The only frontend/native boundary. There is deliberately no command execution API. */
 export const hostApi = {
   list: () => request<Host[]>('list_hosts'),
-  save: (input: HostInput, credential: CredentialInput | null) =>
-    request<Host>('save_host', { input, credential }),
+  save: (input: HostInput, credential: CredentialInput | null, keyImportGrantId?: string | null) =>
+    request<Host>('save_host', { input, credential, keyImportGrantId: keyImportGrantId ?? null }),
+  choosePrivateKeyFile: () => request<PrivateKeyImportGrant | null>('choose_private_key_file'),
+  discardPrivateKeyImport: (grantId: string) =>
+    request<void>('discard_private_key_import', { grantId }),
   delete: (hostId: string) => request<void>('delete_host', { hostId }),
   session: (hostId: string) => request<HostSession>('get_session', { hostId }),
   connect: (hostId: string) => request<void>('connect_host', { hostId }),
@@ -274,9 +278,32 @@ export const filesApi = {
   discardTextDocument: (session: SftpOwnership, documentId: string) => request<void>('discard_remote_text_document', { ...sftpArgs(session), documentId }),
   chooseUploadFiles: (session: SftpOwnership) => request<LocalSelectionGrant | null>('choose_upload_files', sftpArgs(session)),
   chooseDownloadDirectory: (session: SftpOwnership) => request<LocalSelectionGrant | null>('choose_download_directory', sftpArgs(session)),
-  planUpload: (session: SftpOwnership, grantId: string, remoteDirectory: string, conflictPolicy: ConflictPolicy) => request<FileOperationPlan>('plan_upload', { request: { ...sftpArgs(session), grantId, remoteDirectory, conflictPolicy } }),
-  planDownload: (session: SftpOwnership, grantId: string, remotePaths: string[], conflictPolicy: ConflictPolicy) => request<FileOperationPlan>('plan_download', { request: { ...sftpArgs(session), grantId, remotePaths, conflictPolicy } }),
+  claimDragDropUpload: (session: SftpOwnership, dropId: string) =>
+    request<LocalSelectionGrant>('claim_drag_drop_upload', { ...sftpArgs(session), dropId }),
+  discardDragDrop: (dropId: string) => request<void>('discard_drag_drop', { dropId }),
+  planUpload: (
+    session: SftpOwnership,
+    grantId: string,
+    remoteDirectory: string,
+    conflictPolicy: ConflictPolicy,
+    retainGrantOnConflict = false,
+  ) =>
+    request<FileOperationPlan>('plan_upload', {
+      request: { ...sftpArgs(session), grantId, remoteDirectory, conflictPolicy, retainGrantOnConflict },
+    }),
+  planDownload: (
+    session: SftpOwnership,
+    grantId: string,
+    remotePaths: string[],
+    conflictPolicy: ConflictPolicy,
+    retainGrantOnConflict = false,
+  ) =>
+    request<FileOperationPlan>('plan_download', {
+      request: { ...sftpArgs(session), grantId, remotePaths, conflictPolicy, retainGrantOnConflict },
+    }),
   planCreateDirectory: (session: SftpOwnership, parent: string, name: string) => request<FileOperationPlan>('plan_create_directory', { ...sftpArgs(session), parent, name }),
+  planCreateFile: (session: SftpOwnership, parent: string, name: string) =>
+    request<FileOperationPlan>('plan_create_file', { ...sftpArgs(session), parent, name }),
   planRename: (session: SftpOwnership, source: string, newName: string) => request<FileOperationPlan>('plan_rename', { ...sftpArgs(session), source, newName }),
   planDelete: (session: SftpOwnership, path: string) => request<FileOperationPlan>('plan_delete', { ...sftpArgs(session), path }),
   execute: (session: SftpOwnership, planId: string) => request<TransferJob[]>('execute_file_plan', { ...sftpArgs(session), planId }),

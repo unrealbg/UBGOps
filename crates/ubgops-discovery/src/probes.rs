@@ -47,6 +47,9 @@ impl HostProbe for LinuxProbe {
                 snapshot.root_used_bytes = Some(used);
             }
             ReadOnlyCommand::CpuStat
+            | ReadOnlyCommand::MountedFilesystems
+            | ReadOnlyCommand::LoggedInUsers
+            | ReadOnlyCommand::EstablishedConnections
             | ReadOnlyCommand::NetworkDevices
             | ReadOnlyCommand::DiskStats
             | ReadOnlyCommand::BlockDeviceMetadata

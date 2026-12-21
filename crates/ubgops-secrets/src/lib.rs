@@ -4,7 +4,8 @@ use serde::Deserialize;
 use ts_rs::TS;
 use ubgops_model::{AppError, AuthenticationMethod, ErrorCode, HostId};
 pub use vault::{EncryptedSecretStore, KeyProvider, PlatformKeyProvider};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+pub use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// One-shot IPC input. Intentionally neither Debug nor Serialize.
 #[derive(Deserialize, TS, Zeroize, ZeroizeOnDrop)]

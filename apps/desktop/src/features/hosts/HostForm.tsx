@@ -1,7 +1,13 @@
-import { useRef, useState, type FormEvent } from 'react';
-import type { AuthenticationMethod, CredentialInput, Host, HostInput } from '@ubgops/protocol';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import type {
+  AuthenticationMethod,
+  CredentialInput,
+  Host,
+  HostInput,
+  PrivateKeyImportGrant,
+} from '@ubgops/protocol';
 import { Button, Modal, Notice } from '@ubgops/ui';
-import { applicationError } from '../../api/client';
+import { applicationError, hostApi } from '../../api/client';
 import { Icon } from '../../components/Icon';
 import { validateHost } from './validation';
 
@@ -11,7 +17,11 @@ export function HostForm({
   onClose,
 }: {
   host: Host | null;
-  onSave: (input: HostInput, credential: CredentialInput | null) => Promise<void>;
+  onSave: (
+    input: HostInput,
+    credential: CredentialInput | null,
+    keyImportGrantId?: string | null,
+  ) => Promise<void>;
   onClose: () => void;
 }) {
   const [displayName, setDisplayName] = useState(host?.displayName ?? '');
@@ -22,19 +32,67 @@ export function HostForm({
     host?.connection.authentication ?? 'privateKey',
   );
   const [replaceCredential, setReplaceCredential] = useState(!host);
+  const [importedKey, setImportedKey] = useState<PrivateKeyImportGrant | null>(null);
+  const [importingKey, setImportingKey] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   // Uncontrolled inputs keep secrets out of React state, Zustand and query caches.
   const passwordRef = useRef<HTMLInputElement>(null);
   const privateKeyRef = useRef<HTMLTextAreaElement>(null);
   const passphraseRef = useRef<HTMLInputElement>(null);
+  const importedKeyRef = useRef<PrivateKeyImportGrant | null>(null);
+  const submittedGrantIdRef = useRef<string | null>(null);
   const needsCredential =
     replaceCredential || !host || authentication !== host.connection.authentication;
+
+  useEffect(() => {
+    importedKeyRef.current = importedKey;
+  }, [importedKey]);
+
+  useEffect(() => {
+    return () => {
+      const pending = importedKeyRef.current;
+      if (pending && pending.id !== submittedGrantIdRef.current) {
+        void hostApi.discardPrivateKeyImport(pending.id).catch(() => undefined);
+      }
+    };
+  }, []);
+
+  function discardImportedKey(grant: PrivateKeyImportGrant | null = importedKeyRef.current) {
+    importedKeyRef.current = null;
+    setImportedKey(null);
+    if (grant && grant.id !== submittedGrantIdRef.current) {
+      void hostApi.discardPrivateKeyImport(grant.id).catch(() => undefined);
+    }
+  }
 
   function clearSecrets() {
     if (passwordRef.current) passwordRef.current.value = '';
     if (privateKeyRef.current) privateKeyRef.current.value = '';
     if (passphraseRef.current) passphraseRef.current.value = '';
+    discardImportedKey();
+  }
+  async function importKeyFile() {
+    setError(null);
+    setImportingKey(true);
+    try {
+      const grant = await hostApi.choosePrivateKeyFile();
+      if (!grant) return;
+      const previous = importedKeyRef.current;
+      if (previous && previous.id !== grant.id) {
+        void hostApi.discardPrivateKeyImport(previous.id).catch(() => undefined);
+      }
+      if (privateKeyRef.current) privateKeyRef.current.value = '';
+      importedKeyRef.current = grant;
+      setImportedKey(grant);
+      if (grant.encrypted) {
+        queueMicrotask(() => passphraseRef.current?.focus());
+      }
+    } catch (failure) {
+      setError(applicationError(failure).message);
+    } finally {
+      setImportingKey(false);
+    }
   }
   function close() {
     if (!saving) {
@@ -59,15 +117,23 @@ export function HostForm({
       setError(validation);
       return;
     }
+    const activeImportedGrant =
+      needsCredential && authentication === 'privateKey' ? importedKeyRef.current : null;
     const credential: CredentialInput | null = needsCredential
       ? {
           password: authentication === 'password' ? (passwordRef.current?.value ?? '') : null,
-          privateKey: authentication === 'privateKey' ? (privateKeyRef.current?.value ?? '') : null,
+          privateKey:
+            authentication === 'privateKey'
+              ? activeImportedGrant
+                ? null
+                : (privateKeyRef.current?.value ?? '')
+              : null,
           passphrase: authentication === 'privateKey' ? passphraseRef.current?.value || null : null,
         }
       : null;
     if (
       credential &&
+      !activeImportedGrant &&
       !(authentication === 'password' ? credential.password : credential.privateKey)?.trim()
     ) {
       setError(
@@ -77,11 +143,19 @@ export function HostForm({
     }
     setError(null);
     setSaving(true);
+    if (activeImportedGrant) {
+      submittedGrantIdRef.current = activeImportedGrant.id;
+    }
     clearSecrets();
     try {
-      await onSave(input, credential);
+      if (activeImportedGrant) {
+        await onSave(input, credential, activeImportedGrant.id);
+      } else {
+        await onSave(input, credential);
+      }
       onClose();
     } catch (failure) {
+      submittedGrantIdRef.current = null;
       setError(applicationError(failure).message);
     } finally {
       setSaving(false);
@@ -179,25 +253,60 @@ export function HostForm({
           {needsCredential ? (
             authentication === 'privateKey' ? (
               <>
+                <div className="field">
+                  <div className="field-label-row">
+                    <label htmlFor="host-private-key-input">Private key</label>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      disabled={importingKey}
+                      onClick={() => void importKeyFile()}
+                    >
+                      {importingKey ? 'Opening…' : 'Import key file…'}
+                    </Button>
+                  </div>
+                  {importedKey ? (
+                    <div className="imported-key-chip" data-testid="imported-key-chip">
+                      <Icon name="key" size={14} />
+                      <span>
+                        <strong>{importedKey.displayName}</strong> ·{' '}
+                        {importedKey.keyFormat === 'openssh' ? 'OpenSSH' : 'PEM'} key (
+                        {importedKey.encrypted ? 'encrypted' : 'unencrypted'})
+                      </span>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        onClick={() => discardImportedKey()}
+                      >
+                        Clear
+                      </Button>
+                    </div>
+                  ) : (
+                    <textarea
+                      id="host-private-key-input"
+                      ref={privateKeyRef}
+                      rows={5}
+                      autoComplete="off"
+                      spellCheck={false}
+                      autoCapitalize="none"
+                      placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                      required
+                    />
+                  )}
+                </div>
                 <label className="field">
-                  Private key
-                  <textarea
-                    ref={privateKeyRef}
-                    rows={5}
-                    autoComplete="off"
-                    spellCheck={false}
-                    autoCapitalize="none"
-                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
-                    required
-                  />
-                </label>
-                <label className="field">
-                  Passphrase <span className="field-optional">Optional</span>
+                  <span>
+                    Passphrase{' '}
+                    <span className="field-optional">
+                      {importedKey?.encrypted ? 'Required for encrypted key' : 'Optional'}
+                    </span>
+                  </span>
                   <input
                     ref={passphraseRef}
                     type="password"
                     autoComplete="new-password"
                     placeholder="For an encrypted private key"
+                    required={Boolean(importedKey?.encrypted)}
                   />
                 </label>
               </>

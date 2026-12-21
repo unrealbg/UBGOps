@@ -12,5 +12,5 @@ mod systemd_start;
 mod systemd_try_restart;
 
 pub use known_hosts::KnownHosts;
-pub use provider::SshProvider;
+pub use provider::{SshProvider, inspect_private_key};
 pub use session::SshSession;

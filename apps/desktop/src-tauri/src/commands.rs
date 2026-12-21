@@ -13,19 +13,20 @@ use serde::Deserialize;
 use tauri::{Emitter, Manager, State};
 use ubgops_core::Application;
 use ubgops_model::{
-    AppError, ContainerSnapshot, DnsConfigurationSnapshot, Host, HostId, HostInput,
-    HostKeyChallenge, HostKeyRotationPlan, HostKeyRotationPlanId, HostMonitorSample, HostSession,
-    HostSessionId, ListeningPortSnapshot, NetworkRouteSnapshot, NetworkSnapshot,
-    RemoteOperationPlanId, ServiceObservationId, ServiceReloadPlan, ServiceReloadResult,
-    ServiceResetFailedPlan, ServiceResetFailedResult, ServiceSnapshot, ServiceStartPlan,
-    ServiceStartResult, ServiceTryRestartPlan, ServiceTryRestartResult, SshEndpointTrust,
-    SystemJournalSnapshot, TerminalOutputBatch, TerminalSession, TerminalSessionId, TerminalSize,
-    UpdateAnnouncementId, UpdateOperationSnapshot, VerifiedArtifactId,
+    AppError, AuthenticationMethod, ContainerSnapshot, DnsConfigurationSnapshot, ErrorCode, Host,
+    HostId, HostInput, HostKeyChallenge, HostKeyRotationPlan, HostKeyRotationPlanId,
+    HostMonitorSample, HostSession, HostSessionId, ListeningPortSnapshot, NetworkRouteSnapshot,
+    NetworkSnapshot, RemoteOperationPlanId, ServiceObservationId, ServiceReloadPlan,
+    ServiceReloadResult, ServiceResetFailedPlan, ServiceResetFailedResult, ServiceSnapshot,
+    ServiceStartPlan, ServiceStartResult, ServiceTryRestartPlan, ServiceTryRestartResult,
+    SshEndpointTrust, SystemJournalSnapshot, TerminalOutputBatch, TerminalSession,
+    TerminalSessionId, TerminalSize, UpdateAnnouncementId, UpdateOperationSnapshot,
+    VerifiedArtifactId,
 };
 use ubgops_model::{
     ConflictPolicy, DirectoryListing, FileOperationPlan, FilePlanId, LocalGrantId,
-    LocalSelectionGrant, ReadOnlyDocumentId, RemoteEntry, RemoteReadOnlyDocument, SftpSessionId,
-    SftpSessionInfo, TransferJob, TransferJobId,
+    LocalSelectionGrant, PendingDropId, PrivateKeyImportGrant, ReadOnlyDocumentId, RemoteEntry,
+    RemoteReadOnlyDocument, SftpSessionId, SftpSessionInfo, TransferJob, TransferJobId,
 };
 use ubgops_secrets::CredentialInput;
 
@@ -85,6 +86,8 @@ pub struct PlanUploadRequest {
     grant_id: LocalGrantId,
     remote_directory: String,
     conflict_policy: ConflictPolicy,
+    #[serde(default)]
+    retain_grant_on_conflict: bool,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +99,8 @@ pub struct PlanDownloadRequest {
     grant_id: LocalGrantId,
     remote_paths: Vec<String>,
     conflict_policy: ConflictPolicy,
+    #[serde(default)]
+    retain_grant_on_conflict: bool,
 }
 
 #[tauri::command]
@@ -110,11 +115,58 @@ pub fn list_hosts(
 pub async fn save_host(
     lifecycle: State<'_, LifecycleCoordinator>,
     app: State<'_, Application>,
+    local: State<'_, LocalAccessService>,
     input: HostInput,
     credential: Option<CredentialInput>,
+    key_import_grant_id: Option<LocalGrantId>,
 ) -> Result<Host, AppError> {
     let _permit = lifecycle.admit()?;
-    app.save_host(input, credential).await
+    let merged_credential = if let Some(grant_id) = key_import_grant_id {
+        if input.connection.authentication != AuthenticationMethod::PrivateKey {
+            let _ = local.discard_private_key_import(grant_id);
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "An imported private key can only be used with SSH private key authentication.",
+            ));
+        }
+        if credential
+            .as_ref()
+            .and_then(|c| c.private_key.as_ref())
+            .is_some_and(|key| !key.is_empty())
+        {
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "Provide either a pasted private key or an imported key file, not both.",
+            ));
+        }
+        let imported_key = local.consume_private_key_import(grant_id)?;
+        let passphrase = credential.and_then(|mut c| c.passphrase.take());
+        Some(CredentialInput {
+            password: None,
+            private_key: Some(imported_key.as_str().to_owned()),
+            passphrase,
+        })
+    } else {
+        credential
+    };
+    app.save_host(input, merged_credential).await
+}
+#[tauri::command]
+pub async fn choose_private_key_file(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    local: State<'_, LocalAccessService>,
+) -> Result<Option<PrivateKeyImportGrant>, AppError> {
+    let _permit = lifecycle.admit()?;
+    local.choose_private_key_file().await
+}
+#[tauri::command]
+pub fn discard_private_key_import(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    local: State<'_, LocalAccessService>,
+    grant_id: LocalGrantId,
+) -> Result<(), AppError> {
+    let _permit = lifecycle.admit()?;
+    local.discard_private_key_import(grant_id)
 }
 #[tauri::command]
 pub async fn delete_host(
@@ -638,6 +690,35 @@ pub async fn choose_download_directory(
     Ok(grant)
 }
 #[tauri::command]
+pub async fn claim_drag_drop_upload(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    app: State<'_, Application>,
+    local: State<'_, LocalAccessService>,
+    host_id: HostId,
+    host_session_id: HostSessionId,
+    sftp_session_id: SftpSessionId,
+    drop_id: PendingDropId,
+) -> Result<LocalSelectionGrant, AppError> {
+    let _permit = lifecycle.admit()?;
+    app.validate_sftp_session(host_id, host_session_id, sftp_session_id)
+        .await?;
+    let scope = crate::local_access::GrantScope {
+        host_id,
+        host_session_id,
+        sftp_session_id,
+    };
+    local.claim_drag_drop_upload(drop_id, scope)
+}
+#[tauri::command]
+pub fn discard_drag_drop(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    local: State<'_, LocalAccessService>,
+    drop_id: PendingDropId,
+) -> Result<(), AppError> {
+    let _permit = lifecycle.admit()?;
+    local.discard_drag_drop(drop_id)
+}
+#[tauri::command]
 pub async fn plan_upload(
     lifecycle: State<'_, LifecycleCoordinator>,
     app: State<'_, Application>,
@@ -650,16 +731,32 @@ pub async fn plan_upload(
         host_session_id: request.host_session_id,
         sftp_session_id: request.sftp_session_id,
     };
-    let sources = local.consume_upload(request.grant_id, scope)?;
-    app.plan_upload(
-        request.host_id,
-        request.host_session_id,
-        request.sftp_session_id,
-        sources,
-        request.remote_directory,
-        request.conflict_policy,
-    )
-    .await
+    let sources = if request.retain_grant_on_conflict {
+        local.peek_upload(request.grant_id, scope)?
+    } else {
+        local.consume_upload(request.grant_id, scope)?
+    };
+    let result = app
+        .plan_upload(
+            request.host_id,
+            request.host_session_id,
+            request.sftp_session_id,
+            sources,
+            request.remote_directory,
+            request.conflict_policy,
+        )
+        .await;
+    if request.retain_grant_on_conflict {
+        let keep = result.as_ref().is_ok_and(|plan| {
+            plan.items
+                .iter()
+                .any(|item| item.has_conflict == Some(true))
+        });
+        if !keep {
+            let _ = local.consume_upload(request.grant_id, scope);
+        }
+    }
+    result
 }
 #[tauri::command]
 pub async fn plan_download(
@@ -674,16 +771,32 @@ pub async fn plan_download(
         host_session_id: request.host_session_id,
         sftp_session_id: request.sftp_session_id,
     };
-    let directory = local.consume_download_directory(request.grant_id, scope)?;
-    app.plan_download(
-        request.host_id,
-        request.host_session_id,
-        request.sftp_session_id,
-        request.remote_paths,
-        directory,
-        request.conflict_policy,
-    )
-    .await
+    let directory = if request.retain_grant_on_conflict {
+        local.peek_download_directory(request.grant_id, scope)?
+    } else {
+        local.consume_download_directory(request.grant_id, scope)?
+    };
+    let result = app
+        .plan_download(
+            request.host_id,
+            request.host_session_id,
+            request.sftp_session_id,
+            request.remote_paths,
+            directory,
+            request.conflict_policy,
+        )
+        .await;
+    if request.retain_grant_on_conflict {
+        let keep = result.as_ref().is_ok_and(|plan| {
+            plan.items
+                .iter()
+                .any(|item| item.has_conflict == Some(true))
+        });
+        if !keep {
+            let _ = local.consume_download_directory(request.grant_id, scope);
+        }
+    }
+    result
 }
 #[tauri::command]
 pub async fn plan_create_directory(
@@ -697,6 +810,20 @@ pub async fn plan_create_directory(
 ) -> Result<FileOperationPlan, AppError> {
     let _permit = lifecycle.admit()?;
     app.plan_create_directory(host_id, host_session_id, sftp_session_id, parent, name)
+        .await
+}
+#[tauri::command]
+pub async fn plan_create_file(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    app: State<'_, Application>,
+    host_id: HostId,
+    host_session_id: HostSessionId,
+    sftp_session_id: SftpSessionId,
+    parent: String,
+    name: String,
+) -> Result<FileOperationPlan, AppError> {
+    let _permit = lifecycle.admit()?;
+    app.plan_create_file(host_id, host_session_id, sftp_session_id, parent, name)
         .await
 }
 #[tauri::command]

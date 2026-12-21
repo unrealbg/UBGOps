@@ -8,6 +8,7 @@ import { hostApi, filesApi } from '../../api/client';
 import { hostKeys } from '../../api/queries';
 import { connected, disconnected, host } from '../../test/fixtures';
 import { FilesWorkspace } from './FilesWorkspace';
+import { formatRemotePermissions } from './remotePath';
 import { ReadOnlyEditorProvider, useReadOnlyEditor } from '../editor/ReadOnlyEditorRegistry';
 
 vi.mock('../editor/MonacoViewerSurface', () => ({
@@ -25,8 +26,15 @@ vi.mock('../../api/client', async (original) => ({
     open: vi.fn(), list: vi.fn(), properties: vi.fn(), chooseUploadFiles: vi.fn(),
     openText: vi.fn(), openReadOnly: vi.fn(), cancelReadOnlyOpen: vi.fn(),
     planTextSave: vi.fn(), discardTextDocument: vi.fn(),
-    chooseDownloadDirectory: vi.fn(), planUpload: vi.fn(), planDownload: vi.fn(),
-    planCreateDirectory: vi.fn(), planRename: vi.fn(), planDelete: vi.fn(),
+    chooseDownloadDirectory: vi.fn(),
+    claimDragDropUpload: vi.fn(),
+    discardDragDrop: vi.fn().mockResolvedValue(undefined),
+    planUpload: vi.fn(),
+    planDownload: vi.fn(),
+    planCreateDirectory: vi.fn(),
+    planCreateFile: vi.fn(),
+    planRename: vi.fn(),
+    planDelete: vi.fn(),
     execute: vi.fn(), discardPlan: vi.fn(), discardGrant: vi.fn(),
     transfers: vi.fn(), cancel: vi.fn(), planRetry: vi.fn(),
   },
@@ -558,7 +566,7 @@ describe('Files workspace boundaries', () => {
     await userEvent.type(address, '/home/other{Enter}');
     await screen.findByDisplayValue('/home/other');
     picker.resolve({ id: 'grant-1', kind: 'uploadFiles', items: [], expiresAt: '2026-09-15T20:00:00Z' });
-    await waitFor(() => expect(filesApi.planUpload).toHaveBeenCalledWith(session, 'grant-1', '/home/test', 'skip'));
+    await waitFor(() => expect(filesApi.planUpload).toHaveBeenCalledWith(session, 'grant-1', '/home/test', 'skip', true));
   });
 
   it('ignores an older delayed directory response and keeps lossless progress text', async () => {
@@ -1368,5 +1376,348 @@ describe('Files workspace boundaries', () => {
     window.dispatchEvent(windowCtrlR);
     expect(windowCtrlR.defaultPrevented).toBe(true);
     await waitFor(() => expect(filesApi.list).toHaveBeenCalledExactlyOnceWith(session, nested));
+  });
+
+  it('auto-executes zero-conflict uploads without modal and re-plans conflicts in place without re-opening picker', async () => {
+    vi.mocked(filesApi.chooseUploadFiles).mockResolvedValueOnce({
+      id: 'grant-clean',
+      kind: 'uploadFiles',
+      items: [{ displayName: 'fresh.bin', sizeBytes: '12' }],
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    vi.mocked(filesApi.planUpload).mockResolvedValueOnce({
+      id: 'plan-clean',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      kind: 'upload',
+      risk: 'moderate',
+      conflictPolicy: 'skip',
+      items: [
+        {
+          sourceDisplay: 'fresh.bin',
+          destinationDisplay: '/home/test/fresh.bin',
+          sizeBytes: '12',
+          action: 'createNew',
+          hasConflict: false,
+        },
+      ],
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    vi.mocked(filesApi.execute).mockResolvedValue([]);
+    vi.mocked(filesApi.discardPlan).mockResolvedValue();
+    vi.mocked(filesApi.discardGrant).mockResolvedValue();
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace host={host} visible presentation="full" onShowOverview={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue('/home/test');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Upload files…' }));
+    await waitFor(() => expect(filesApi.execute).toHaveBeenCalledWith(session, 'plan-clean'));
+    expect(screen.queryByRole('dialog', { name: 'Approve file operation' })).not.toBeInTheDocument();
+
+    // Conflicting upload opens modal with Conflict resolution selector and re-plans using retained grant.
+    vi.mocked(filesApi.chooseUploadFiles).mockResolvedValueOnce({
+      id: 'grant-conflict',
+      kind: 'uploadFiles',
+      items: [{ displayName: 'existing.txt', sizeBytes: '5' }],
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    vi.mocked(filesApi.planUpload)
+      .mockResolvedValueOnce({
+        id: 'plan-conflict-skip',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        kind: 'upload',
+        risk: 'moderate',
+        conflictPolicy: 'skip',
+        items: [
+          {
+            sourceDisplay: 'existing.txt',
+            destinationDisplay: '/home/test/existing.txt',
+            sizeBytes: '5',
+            action: 'skip',
+            hasConflict: true,
+          },
+        ],
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      })
+      .mockResolvedValueOnce({
+        id: 'plan-conflict-replace',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        kind: 'upload',
+        risk: 'moderate',
+        conflictPolicy: 'replace',
+        items: [
+          {
+            sourceDisplay: 'existing.txt',
+            destinationDisplay: '/home/test/existing.txt',
+            sizeBytes: '5',
+            action: 'replaceExisting',
+            hasConflict: true,
+          },
+        ],
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+
+    await userEvent.click(screen.getByRole('button', { name: 'Upload files…' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Approve file operation' });
+    expect(within(dialog).getByTestId('files-conflict-policy')).toBeVisible();
+    await userEvent.selectOptions(within(dialog).getByLabelText('Conflict resolution'), 'replace');
+    await waitFor(() =>
+      expect(filesApi.planUpload).toHaveBeenLastCalledWith(
+        session,
+        'grant-conflict',
+        '/home/test',
+        'replace',
+        true,
+      ),
+    );
+    expect(filesApi.chooseUploadFiles).toHaveBeenCalledTimes(2);
+    expect(filesApi.discardPlan).toHaveBeenCalledWith(session, 'plan-conflict-skip');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Approve and execute' }));
+    await waitFor(() => expect(filesApi.execute).toHaveBeenCalledWith(session, 'plan-conflict-replace'));
+    expect(filesApi.discardGrant).toHaveBeenCalledWith(session, 'grant-conflict');
+  });
+
+  it('creates an empty remote file via New file button and offers Open in editor', async () => {
+    vi.mocked(filesApi.planCreateFile).mockResolvedValueOnce({
+      id: 'plan-create-file',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      kind: 'createFile',
+      risk: 'low',
+      conflictPolicy: null,
+      items: [
+        {
+          sourceDisplay: 'New file',
+          destinationDisplay: 'hello.conf',
+          sizeBytes: '0',
+          action: 'createNew',
+          hasConflict: false,
+        },
+      ],
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    vi.mocked(filesApi.execute).mockResolvedValueOnce([]);
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace host={host} visible presentation="full" onShowOverview={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue('/home/test');
+
+    await userEvent.click(screen.getByRole('button', { name: 'New file' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Create remote file' });
+    await userEvent.type(within(dialog).getByLabelText('Name'), 'hello.conf');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Create file' }));
+
+    await waitFor(() =>
+      expect(filesApi.planCreateFile).toHaveBeenCalledWith(session, '/home/test', 'hello.conf'),
+    );
+    await waitFor(() => expect(filesApi.execute).toHaveBeenCalledWith(session, 'plan-create-file'));
+    const createdNotice = await screen.findByTestId('files-created-notice');
+    expect(createdNotice).toHaveTextContent('Created hello.conf.');
+    expect(within(createdNotice).getByRole('button', { name: 'Open in editor' })).toBeVisible();
+  });
+
+  it('auto-refreshes active nested directory once when matching uploads complete and ignores other dirs or downloads', async () => {
+    const nested = '/data/www/updates';
+    vi.mocked(filesApi.list).mockImplementation(async (owner, path) => ({
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries:
+        path === nested
+          ? [{ name: 'index.html', displayName: 'index.html', path: `${nested}/index.html`, kind: 'file', sizeBytes: '12', modifiedAt: null, permissions: '-rw-r--r--', uid: 1000, gid: 1000 }]
+          : [],
+    }));
+    vi.mocked(filesApi.transfers).mockResolvedValue([
+      {
+        id: 'up-active-1',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload',
+        sourceDisplay: 'release.bin',
+        destinationDisplay: `${nested}/release.bin`,
+        state: 'transferring',
+        confirmedBytes: '5',
+        totalBytes: '10',
+        error: null,
+        retryable: false,
+      },
+      {
+        id: 'up-active-2',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload',
+        sourceDisplay: 'notes.txt',
+        destinationDisplay: `${nested}/notes.txt`,
+        state: 'transferring',
+        confirmedBytes: '2',
+        totalBytes: '4',
+        error: null,
+        retryable: false,
+      },
+    ]);
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace host={host} visible presentation="compact" onShowOverview={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue('/home/test');
+    const addressInput = screen.getByLabelText('Remote path');
+    await userEvent.clear(addressInput);
+    await userEvent.type(addressInput, `${nested}{Enter}`);
+    await screen.findByText('index.html');
+    await waitFor(() => expect(filesApi.transfers).toHaveBeenCalled());
+    vi.mocked(filesApi.list).mockClear();
+
+    // Complete upload to a different directory + completed download -> must NOT refresh active dir.
+    vi.mocked(filesApi.transfers).mockResolvedValue([
+      {
+        id: 'up-active-1',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload',
+        sourceDisplay: 'release.bin',
+        destinationDisplay: `${nested}/release.bin`,
+        state: 'transferring',
+        confirmedBytes: '5',
+        totalBytes: '10',
+        error: null,
+        retryable: false,
+      },
+      {
+        id: 'up-other-dir',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload',
+        sourceDisplay: 'other.bin',
+        destinationDisplay: '/other/dir/other.bin',
+        state: 'completed',
+        confirmedBytes: '10',
+        totalBytes: '10',
+        error: null,
+        retryable: false,
+      },
+      {
+        id: 'dl-same-dir',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'download',
+        sourceDisplay: `${nested}/index.html`,
+        destinationDisplay: 'index.html',
+        state: 'completed',
+        confirmedBytes: '12',
+        totalBytes: '12',
+        error: null,
+        retryable: false,
+      },
+    ]);
+    await waitFor(() => expect(vi.mocked(filesApi.transfers).mock.calls.length).toBeGreaterThanOrEqual(2), {
+      timeout: 2000,
+    });
+    await new Promise((resolve) => window.setTimeout(resolve, 200));
+    expect(filesApi.list).not.toHaveBeenCalled();
+
+    // Both uploads in the active directory complete together -> coalesced single refresh preserving nested path.
+    vi.mocked(filesApi.transfers).mockResolvedValue([
+      {
+        id: 'up-active-1',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload',
+        sourceDisplay: 'release.bin',
+        destinationDisplay: `${nested}/release.bin`,
+        state: 'completed',
+        confirmedBytes: '10',
+        totalBytes: '10',
+        error: null,
+        retryable: false,
+      },
+      {
+        id: 'up-active-2',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload',
+        sourceDisplay: 'notes.txt',
+        destinationDisplay: `${nested}/notes.txt`,
+        state: 'completed',
+        confirmedBytes: '4',
+        totalBytes: '4',
+        error: null,
+        retryable: false,
+      },
+    ]);
+    await waitFor(() => expect(filesApi.list).toHaveBeenCalledWith(session, nested), { timeout: 2500 });
+    await new Promise((resolve) => window.setTimeout(resolve, 250));
+    expect(filesApi.list).toHaveBeenCalledTimes(1);
+  });
+
+  it('formats symbolic and octal permissions in Remote properties', async () => {
+    expect(formatRemotePermissions('drwxr-xr-x')).toBe('rwxr-xr-x (0755)');
+    expect(formatRemotePermissions('-rw-r--r--')).toBe('rw-r--r-- (0644)');
+    expect(formatRemotePermissions('0644')).toBe('rw-r--r-- (0644)');
+    expect(formatRemotePermissions('100755')).toBe('rwxr-xr-x (0755)');
+    expect(formatRemotePermissions('-rwsr-xr-x')).toBe('rwsr-xr-x (4755)');
+    expect(formatRemotePermissions(null)).toBe('Unknown');
+
+    vi.mocked(filesApi.list).mockResolvedValue({
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      path: '/home/test',
+      partial: false,
+      entryCap: 5000,
+      entries: [
+        { name: 'public', displayName: 'public', path: '/home/test/public', kind: 'directory', sizeBytes: null, modifiedAt: null, permissions: 'drwxr-xr-x', uid: 0, gid: 0 },
+        { name: 'index.html', displayName: 'index.html', path: '/home/test/index.html', kind: 'file', sizeBytes: '42', modifiedAt: null, permissions: '-rw-r--r--', uid: 33, gid: 33 },
+      ],
+    });
+    vi.mocked(filesApi.properties)
+      .mockResolvedValueOnce({ name: 'public', displayName: 'public', path: '/home/test/public', kind: 'directory', sizeBytes: null, modifiedAt: null, permissions: 'drwxr-xr-x', uid: 0, gid: 0 })
+      .mockResolvedValueOnce({ name: 'index.html', displayName: 'index.html', path: '/home/test/index.html', kind: 'file', sizeBytes: '42', modifiedAt: null, permissions: '-rw-r--r--', uid: 33, gid: 33 });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace host={host} visible presentation="compact" onShowOverview={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    await screen.findByText('public');
+
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'public' }).closest('tr')!);
+    await userEvent.click(await screen.findByRole('menuitem', { name: 'Properties' }));
+    const dirDialog = await screen.findByRole('dialog', { name: 'Remote properties' });
+    expect(dirDialog).toHaveTextContent('rwxr-xr-x (0755)');
+    await userEvent.click(within(dirDialog).getByRole('button', { name: 'Close' }));
+
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'index.html' }).closest('tr')!);
+    await userEvent.click(await screen.findByRole('menuitem', { name: 'Properties' }));
+    const fileDialog = await screen.findByRole('dialog', { name: 'Remote properties' });
+    expect(fileDialog).toHaveTextContent('rw-r--r-- (0644)');
   });
 });

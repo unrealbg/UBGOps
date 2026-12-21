@@ -13,8 +13,8 @@ use std::{
 };
 use ubgops_model::{
     AppError, ConflictPolicy, EditorDocumentId, ErrorCode, FileOperationKind, FileOperationPlan,
-    FilePlanId, FilePlanItem, HostId, HostSessionId, OperationRisk, RemoteEntryKind, SftpSessionId,
-    TextNewline,
+    FilePlanId, FilePlanItem, HostId, HostSessionId, OperationRisk, PlannedDestinationAction,
+    RemoteEntryKind, SftpSessionId, TextNewline,
 };
 
 const PLAN_LIFETIME: Duration = Duration::from_secs(5 * 60);
@@ -116,6 +116,9 @@ pub enum DestinationAction<T> {
 #[derive(Clone, Debug)]
 pub enum MutationSpec {
     CreateDirectory {
+        path: String,
+    },
+    CreateFile {
         path: String,
     },
     Rename {
@@ -703,6 +706,8 @@ impl FilePlanStore {
                 source_display: "Edited text".into(),
                 destination_display: display_name(&document.path),
                 size_bytes: Some(bytes.len().to_string()),
+                action: None,
+                has_conflict: None,
             }],
             payload: PlanPayload::EditorSave {
                 client,
@@ -798,21 +803,32 @@ impl FilePlanStore {
             validate_child_name(&source.display_name)?;
             let base = join_remote(remote_directory, &source.display_name)?;
             let existing = client.identity(&base).await?;
-            let (destination, action) = match (existing, policy) {
-                (None, _) if supports(&client.info(), "hardlink@openssh.com", "1") => {
-                    (base, DestinationAction::CreateNew)
-                }
+            let has_conflict = existing.is_some();
+            let (destination, action, planned_action) = match (existing, policy) {
+                (None, _) if supports(&client.info(), "hardlink@openssh.com", "1") => (
+                    base,
+                    DestinationAction::CreateNew,
+                    PlannedDestinationAction::CreateNew,
+                ),
                 (None, _) => {
                     return Err(policy_error(
                         "Safe new-file finalization requires hardlink@openssh.com v1.",
                     ));
                 }
-                (Some(_), ConflictPolicy::Skip) => (base, DestinationAction::Skip),
+                (Some(_), ConflictPolicy::Skip) => (
+                    base,
+                    DestinationAction::Skip,
+                    PlannedDestinationAction::Skip,
+                ),
                 (Some(identity), ConflictPolicy::Replace)
                     if identity.kind == RemoteEntryKind::File
                         && supports(&client.info(), "posix-rename@openssh.com", "1") =>
                 {
-                    (base, DestinationAction::ReplaceExisting(identity))
+                    (
+                        base,
+                        DestinationAction::ReplaceExisting(identity),
+                        PlannedDestinationAction::ReplaceExisting,
+                    )
                 }
                 (Some(_), ConflictPolicy::Replace) => {
                     return Err(policy_error(
@@ -828,13 +844,19 @@ impl FilePlanStore {
                     let candidate =
                         keep_both_remote(client.as_ref(), remote_directory, &source.display_name)
                             .await?;
-                    (candidate, DestinationAction::CreateNew)
+                    (
+                        candidate,
+                        DestinationAction::CreateNew,
+                        PlannedDestinationAction::KeepBoth,
+                    )
                 }
             };
             items.push(FilePlanItem {
                 source_display: display_name(&source.display_name),
                 destination_display: display_name(&destination),
                 size_bytes: Some(source.size.to_string()),
+                action: Some(planned_action),
+                has_conflict: Some(has_conflict),
             });
             planned.push(PlannedUpload {
                 source,
@@ -877,13 +899,25 @@ impl FilePlanStore {
             validate_local_directory_handle(&local_directory)?;
             let mut destination = local_directory.path.join(&entry.name);
             let existing = local_identity(&destination)?;
-            let action = match (existing, policy) {
-                (None, _) => DestinationAction::CreateNew,
-                (Some(_), ConflictPolicy::Skip) => DestinationAction::Skip,
-                (Some(value), ConflictPolicy::Replace) => DestinationAction::ReplaceExisting(value),
+            let has_conflict = existing.is_some();
+            let (action, planned_action) = match (existing, policy) {
+                (None, _) => (
+                    DestinationAction::CreateNew,
+                    PlannedDestinationAction::CreateNew,
+                ),
+                (Some(_), ConflictPolicy::Skip) => {
+                    (DestinationAction::Skip, PlannedDestinationAction::Skip)
+                }
+                (Some(value), ConflictPolicy::Replace) => (
+                    DestinationAction::ReplaceExisting(value),
+                    PlannedDestinationAction::ReplaceExisting,
+                ),
                 (Some(_), ConflictPolicy::KeepBoth) => {
                     destination = keep_both_local(&local_directory.path, &entry.name)?;
-                    DestinationAction::CreateNew
+                    (
+                        DestinationAction::CreateNew,
+                        PlannedDestinationAction::KeepBoth,
+                    )
                 }
             };
             let identity = client.identity(&path).await?.ok_or_else(|| {
@@ -893,6 +927,8 @@ impl FilePlanStore {
                 source_display: entry.display_name,
                 destination_display: display_name(&destination.to_string_lossy()),
                 size_bytes: entry.size_bytes,
+                action: Some(planned_action),
+                has_conflict: Some(has_conflict),
             });
             planned.push(PlannedDownload {
                 source: RemoteSource {
@@ -939,6 +975,22 @@ impl FilePlanStore {
                         source_display: "New directory".into(),
                         destination_display: display_name(path),
                         size_bytes: None,
+                        action: None,
+                        has_conflict: None,
+                    },
+                )
+            }
+            MutationSpec::CreateFile { path } => {
+                validate_remote_path(path)?;
+                (
+                    FileOperationKind::CreateFile,
+                    OperationRisk::Low,
+                    FilePlanItem {
+                        source_display: "New file".into(),
+                        destination_display: display_name(path),
+                        size_bytes: Some("0".into()),
+                        action: Some(PlannedDestinationAction::CreateNew),
+                        has_conflict: Some(false),
                     },
                 )
             }
@@ -956,6 +1008,8 @@ impl FilePlanStore {
                         source_display: display_name(source),
                         destination_display: display_name(destination),
                         size_bytes: None,
+                        action: None,
+                        has_conflict: None,
                     },
                 )
             }
@@ -968,6 +1022,8 @@ impl FilePlanStore {
                         source_display: display_name(path),
                         destination_display: "Permanent deletion".into(),
                         size_bytes: None,
+                        action: None,
+                        has_conflict: None,
                     },
                 )
             }
