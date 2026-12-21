@@ -23,7 +23,7 @@ describe('FileTypeIcon', () => {
 
   it('classifies languages, config files, scripts, logs, and text files via detectRemoteFileLanguage', () => {
     const cases: Array<[string, string, string | null, string]> = [
-      ['notes.txt', '/home/op/notes.txt', '0644', 'text'],
+      ['notes.txt', '/srv/notes.txt', '0644', 'text'],
       ['app.log', '/var/log/app.log', '0644', 'log'],
       ['README.md', '/repo/README.md', '0644', 'markdown'],
       ['deploy.sh', '/opt/deploy.sh', '0755', 'shell'],
