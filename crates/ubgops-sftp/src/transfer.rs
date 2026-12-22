@@ -1079,8 +1079,26 @@ async fn run_upload(
         ));
     }
     let result = match action {
-        DestinationAction::ReplaceExisting(_) => client.commit_replace(&staging, destination).await,
-        DestinationAction::CreateNew => client.commit_new(&staging, destination).await,
+        DestinationAction::ReplaceExisting(_) => {
+            if let Err(error) = client
+                .prepare_upload_permissions(&staging, destination, true)
+                .await
+            {
+                let _ = staging_guard.cleanup().await;
+                return Err(error);
+            }
+            client.commit_replace(&staging, destination).await
+        }
+        DestinationAction::CreateNew => {
+            if let Err(error) = client
+                .prepare_upload_permissions(&staging, destination, false)
+                .await
+            {
+                let _ = staging_guard.cleanup().await;
+                return Err(error);
+            }
+            client.commit_new(&staging, destination).await
+        }
         DestinationAction::Skip => Ok(()),
     };
     match result {
@@ -1231,6 +1249,7 @@ async fn execute_mutation(
 ) -> Result<(), AppError> {
     match spec {
         crate::MutationSpec::CreateDirectory { path } => client.create_dir(&path).await,
+        crate::MutationSpec::CreateFile { path } => client.create_empty_file(&path).await,
         crate::MutationSpec::Rename {
             source,
             destination,

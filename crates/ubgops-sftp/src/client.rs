@@ -140,6 +140,20 @@ pub trait SftpClient: Send + Sync {
         ))
     }
     async fn create_dir(&self, path: &str) -> Result<(), AppError>;
+    async fn create_empty_file(&self, _path: &str) -> Result<(), AppError> {
+        Err(AppError::new(
+            ErrorCode::SftpUnavailable,
+            "Creating empty remote files is unavailable.",
+        ))
+    }
+    async fn prepare_upload_permissions(
+        &self,
+        _staging: &str,
+        _destination: &str,
+        _replace: bool,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
     async fn remove_file(&self, path: &str) -> Result<(), AppError>;
     async fn remove_dir(&self, path: &str) -> Result<(), AppError>;
     async fn rename_noclobber(&self, source: &str, destination: &str) -> Result<(), AppError>;
@@ -826,12 +840,79 @@ impl SftpClient for RawSftpClient {
             return Err(conflict());
         }
         let attrs = FileAttributes {
-            permissions: Some(0o040700),
+            permissions: Some(0o040755),
             ..FileAttributes::default()
         };
         Self::mutation_status(
             self.raw.mkdir(path, attrs).await,
             "The create-directory reply was lost; refresh before taking another action.",
+        )
+        .await
+    }
+
+    async fn create_empty_file(&self, path: &str) -> Result<(), AppError> {
+        validate_remote_path(path)?;
+        if self.identity(path).await?.is_some() {
+            return Err(conflict());
+        }
+        let attrs = FileAttributes {
+            permissions: Some(0o100644),
+            ..FileAttributes::default()
+        };
+        let handle = match self
+            .raw
+            .open(
+                path,
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                attrs,
+            )
+            .await
+        {
+            Ok(value) => value.handle,
+            Err(SftpError::Status(status)) => return Err(map_status(status.status_code)),
+            Err(_) => {
+                return Err(AppError::new(
+                    ErrorCode::OutcomeUnknown,
+                    "The create-file reply was lost; refresh before taking another action.",
+                ));
+            }
+        };
+        self.close_handle(handle).await
+    }
+
+    async fn prepare_upload_permissions(
+        &self,
+        staging: &str,
+        destination: &str,
+        replace: bool,
+    ) -> Result<(), AppError> {
+        validate_remote_path(staging)?;
+        validate_remote_path(destination)?;
+        let target_mode = if replace {
+            let existing = self.raw.lstat(destination).await.map_err(map_error)?.attrs;
+            if existing.file_type() != FileType::File {
+                return Err(AppError::new(
+                    ErrorCode::FilePolicy,
+                    "Replace is limited to an existing regular file.",
+                ));
+            }
+            existing
+                .permissions
+                .map(|mode| mode & 0o7777)
+                .unwrap_or(0o644)
+        } else {
+            0o644
+        };
+        Self::status_ok(
+            self.raw
+                .setstat(
+                    staging,
+                    FileAttributes {
+                        permissions: Some(target_mode),
+                        ..FileAttributes::default()
+                    },
+                )
+                .await,
         )
         .await
     }
@@ -2695,5 +2776,194 @@ mod fault_tests {
             err2.code,
             ErrorCode::SftpProtocol | ErrorCode::Transfer
         ));
+    }
+
+    #[tokio::test]
+    async fn sets_0755_on_mkdir_0644_on_new_file_and_new_upload_and_preserves_mode_on_replace() {
+        use russh_sftp::protocol::{Attrs, Handle, Name, Status, Version};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct PermState {
+            mkdir_modes: Vec<(String, u32)>,
+            open_modes: Vec<(String, u32)>,
+            setstat_modes: Vec<(String, u32)>,
+            existing: HashMap<String, u32>,
+        }
+
+        struct PermHandler {
+            state: Arc<Mutex<PermState>>,
+        }
+
+        impl server::Handler for PermHandler {
+            type Error = StatusCode;
+
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+
+            async fn init(
+                &mut self,
+                _version: u32,
+                _extensions: HashMap<String, String>,
+            ) -> Result<Version, Self::Error> {
+                Ok(Version {
+                    version: 3,
+                    extensions: HashMap::from([
+                        ("hardlink@openssh.com".into(), "1".into()),
+                        ("posix-rename@openssh.com".into(), "1".into()),
+                    ]),
+                })
+            }
+
+            async fn mkdir(
+                &mut self,
+                id: u32,
+                path: String,
+                attrs: FileAttributes,
+            ) -> Result<Status, Self::Error> {
+                if let Some(mode) = attrs.permissions {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .mkdir_modes
+                        .push((path.clone(), mode));
+                    self.state.lock().unwrap().existing.insert(path, mode);
+                }
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+
+            async fn open(
+                &mut self,
+                id: u32,
+                path: String,
+                _pflags: OpenFlags,
+                attrs: FileAttributes,
+            ) -> Result<Handle, Self::Error> {
+                let mut state = self.state.lock().unwrap();
+                let mode = attrs.permissions.unwrap_or(0o100600);
+                state.open_modes.push((path.clone(), mode));
+                state.existing.insert(path, mode);
+                Ok(Handle {
+                    id,
+                    handle: "h1".into(),
+                })
+            }
+
+            async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+
+            async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                let state = self.state.lock().unwrap();
+                let Some(mode) = state.existing.get(&path).copied() else {
+                    return Err(StatusCode::NoSuchFile);
+                };
+                Ok(Attrs {
+                    id,
+                    attrs: FileAttributes {
+                        size: Some(0),
+                        permissions: Some(mode),
+                        ..FileAttributes::default()
+                    },
+                })
+            }
+
+            async fn setstat(
+                &mut self,
+                id: u32,
+                path: String,
+                attrs: FileAttributes,
+            ) -> Result<Status, Self::Error> {
+                let mut state = self.state.lock().unwrap();
+                if let Some(mode) = attrs.permissions {
+                    state.setstat_modes.push((path.clone(), mode));
+                    state.existing.insert(path, 0o100000 | (mode & 0o7777));
+                }
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+
+            async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+                Ok(Name {
+                    id,
+                    files: vec![russh_sftp::protocol::File::new(
+                        path,
+                        FileAttributes::default(),
+                    )],
+                })
+            }
+        }
+
+        let state = Arc::new(Mutex::new(PermState::default()));
+        state
+            .lock()
+            .unwrap()
+            .existing
+            .insert("/var/www/script.sh".into(), 0o100755);
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        server::run(
+            server_stream,
+            PermHandler {
+                state: Arc::clone(&state),
+            },
+        )
+        .await;
+        let client = RawSftpClient::connect(client_stream, HostId::new(), HostSessionId::new())
+            .await
+            .unwrap();
+
+        client.create_dir("/var/www/newdir").await.unwrap();
+        client
+            .create_empty_file("/var/www/index.html")
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .create_empty_file("/var/www/index.html")
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        client
+            .prepare_upload_permissions("/var/www/.part1", "/var/www/new.bin", false)
+            .await
+            .unwrap();
+        client
+            .prepare_upload_permissions("/var/www/.part2", "/var/www/script.sh", true)
+            .await
+            .unwrap();
+
+        let captured = state.lock().unwrap();
+        assert_eq!(
+            captured.mkdir_modes,
+            vec![("/var/www/newdir".to_owned(), 0o040755)]
+        );
+        assert_eq!(
+            captured.open_modes,
+            vec![("/var/www/index.html".to_owned(), 0o100644)]
+        );
+        assert_eq!(
+            captured.setstat_modes,
+            vec![
+                ("/var/www/.part1".to_owned(), 0o644),
+                ("/var/www/.part2".to_owned(), 0o755),
+            ]
+        );
     }
 }

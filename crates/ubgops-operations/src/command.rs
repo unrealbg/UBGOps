@@ -11,6 +11,9 @@ pub enum ReadOnlyCommand {
     LoadAverage,
     Memory,
     RootFilesystem,
+    MountedFilesystems,
+    LoggedInUsers,
+    EstablishedConnections,
     CpuStat,
     NetworkDevices,
     DiskStats,
@@ -37,6 +40,9 @@ impl ReadOnlyCommand {
             Self::LoadAverage => "cat /proc/loadavg",
             Self::Memory => "cat /proc/meminfo",
             Self::RootFilesystem => "LC_ALL=C df -Pk /",
+            Self::MountedFilesystems => "LC_ALL=C df -Pk",
+            Self::LoggedInUsers => "LC_ALL=C who",
+            Self::EstablishedConnections => "LC_ALL=C ss -H -ntu state established",
             Self::CpuStat => "cat /proc/stat",
             Self::NetworkDevices => "cat /proc/net/dev",
             Self::DiskStats => "cat /proc/diskstats",
@@ -70,6 +76,9 @@ impl ReadOnlyCommand {
             Self::LoadAverage => "discovery.load",
             Self::Memory => "discovery.memory",
             Self::RootFilesystem => "discovery.root_filesystem",
+            Self::MountedFilesystems => "monitor.filesystems",
+            Self::LoggedInUsers => "monitor.users",
+            Self::EstablishedConnections => "monitor.connections",
             Self::CpuStat => "monitor.cpu",
             Self::NetworkDevices => "monitor.network",
             Self::DiskStats => "monitor.disk_io",
@@ -298,5 +307,44 @@ mod dns_configuration_tests {
         assert!(engine.verify(&plan, &" ".repeat(64 * 1024)).is_ok());
         assert!(engine.verify(&plan, &" ".repeat(64 * 1024 + 1)).is_err());
         assert!(engine.verify(&plan, "\0").is_err());
+    }
+}
+
+#[cfg(test)]
+mod monitor_probe_tests {
+    use super::*;
+    use crate::OperationEngine;
+
+    #[test]
+    fn mobaxterm_monitor_probes_are_fixed_readonly_operations() {
+        let engine = OperationEngine::default();
+        for (command, text, kind) in [
+            (
+                ReadOnlyCommand::MountedFilesystems,
+                "LC_ALL=C df -Pk",
+                "monitor.filesystems",
+            ),
+            (
+                ReadOnlyCommand::LoggedInUsers,
+                "LC_ALL=C who",
+                "monitor.users",
+            ),
+            (
+                ReadOnlyCommand::EstablishedConnections,
+                "LC_ALL=C ss -H -ntu state established",
+                "monitor.connections",
+            ),
+        ] {
+            assert_eq!(command.command(), text);
+            assert_eq!(command.kind(), kind);
+            assert_eq!(command.operation().risk, OperationRisk::ReadOnly);
+            let mut plan = engine.plan(command);
+            assert!(engine.validate(&plan).is_ok());
+            plan.operation.kind = "monitor.cpu".into();
+            assert!(engine.validate(&plan).is_err());
+            plan.operation.kind = kind.into();
+            plan.operation.risk = OperationRisk::Low;
+            assert!(engine.validate(&plan).is_err());
+        }
     }
 }

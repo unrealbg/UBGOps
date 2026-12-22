@@ -2,7 +2,16 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { HostForm } from './HostForm';
+import { hostApi } from '../../api/client';
 import { host } from '../../test/fixtures';
+
+vi.mock('../../api/client', async (original) => ({
+  ...(await original<typeof import('../../api/client')>()),
+  hostApi: {
+    choosePrivateKeyFile: vi.fn(),
+    discardPrivateKeyImport: vi.fn().mockResolvedValue(undefined),
+  },
+}));
 
 describe('host credentials', () => {
   it('retains the existing credential on a metadata-only edit', async () => {
@@ -63,5 +72,53 @@ describe('host credentials', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(password).toHaveValue('');
     expect(close).toHaveBeenCalledOnce();
+  });
+  it('imports an encrypted private key via native grant, submits grantId without key bytes, and discards on cancel', async () => {
+    vi.mocked(hostApi.choosePrivateKeyFile).mockResolvedValueOnce({
+      id: 'key-grant-1',
+      displayName: 'id_ed25519',
+      keyFormat: 'openssh',
+      encrypted: true,
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    });
+    const save = vi.fn().mockResolvedValue(undefined);
+    const close = vi.fn();
+    render(<HostForm host={null} onSave={save} onClose={close} />);
+
+    await userEvent.type(screen.getByLabelText('Display name'), 'Edge');
+    await userEvent.type(screen.getByLabelText('Hostname or IP'), 'edge.example.test');
+    await userEvent.type(screen.getByLabelText('Username'), 'deploy');
+    await userEvent.click(screen.getByRole('button', { name: 'Import key file…' }));
+
+    const chip = await screen.findByTestId('imported-key-chip');
+    expect(chip).toHaveTextContent('id_ed25519 · OpenSSH key (encrypted)');
+    expect(screen.queryByLabelText('Private key')).not.toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText(/Passphrase/), 'my-pass');
+    await userEvent.click(screen.getByRole('button', { name: 'Add host' }));
+
+    await waitFor(() =>
+      expect(save).toHaveBeenCalledWith(
+        expect.objectContaining({ displayName: 'Edge' }),
+        { password: null, privateKey: null, passphrase: 'my-pass' },
+        'key-grant-1',
+      ),
+    );
+    expect(hostApi.discardPrivateKeyImport).not.toHaveBeenCalled();
+
+    // Cancel discards unused grant.
+    vi.mocked(hostApi.choosePrivateKeyFile).mockResolvedValueOnce({
+      id: 'key-grant-2',
+      displayName: 'backup_key',
+      keyFormat: 'pem',
+      encrypted: false,
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    });
+    render(<HostForm host={null} onSave={vi.fn()} onClose={vi.fn()} />);
+    const importButtons = screen.getAllByRole('button', { name: 'Import key file…' });
+    await userEvent.click(importButtons[importButtons.length - 1]!);
+    await screen.findByText(/backup_key/);
+    const clearBtn = screen.getAllByRole('button', { name: 'Clear' });
+    await userEvent.click(clearBtn[clearBtn.length - 1]!);
+    expect(hostApi.discardPrivateKeyImport).toHaveBeenCalledWith('key-grant-2');
   });
 });

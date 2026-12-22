@@ -196,7 +196,9 @@ impl Application {
                 OperationRisk::ReadOnly
             }
             "identity.trust" | "identity.rotate" => OperationRisk::High,
-            "host.save" | "host.delete" | "file.create_directory" => OperationRisk::Low,
+            "host.save" | "host.delete" | "file.create_directory" | "file.create_file" => {
+                OperationRisk::Low
+            }
             "file.rename" | "file.transfer.accepted" | "file.editor_save.accepted" => {
                 OperationRisk::Moderate
             }

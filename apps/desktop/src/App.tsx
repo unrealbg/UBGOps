@@ -1854,8 +1854,14 @@ function AppShellContent({
   }
 
   // Do not move this into useMutation: its cache retains mutation variables, including secrets.
-  async function saveHost(input: HostInput, credential: CredentialInput | null) {
-    const saved = await hostApi.save(input, credential);
+  async function saveHost(
+    input: HostInput,
+    credential: CredentialInput | null,
+    keyImportGrantId?: string | null,
+  ) {
+    const saved = keyImportGrantId
+      ? await hostApi.save(input, credential, keyImportGrantId)
+      : await hostApi.save(input, credential);
     registerHost(saved.id);
     await queryClient.invalidateQueries({ queryKey: hostKeys.all });
     await queryClient.invalidateQueries({ queryKey: hostKeys.session(saved.id) });

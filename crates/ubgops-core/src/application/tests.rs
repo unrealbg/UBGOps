@@ -126,6 +126,9 @@ impl RemoteSession for TestSession {
             ReadOnlyCommand::LoadAverage=>"0.1 0.2 0.3 1/100 1\n",
             ReadOnlyCommand::Memory=>"MemTotal: 8192 kB\nMemAvailable: 4096 kB\nSwapTotal: 1024 kB\nSwapFree: 768 kB\n",
             ReadOnlyCommand::RootFilesystem=>"Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 8192 4096 4096 50% /\n",
+            ReadOnlyCommand::MountedFilesystems=>"Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 8192 4096 4096 50% /\n",
+            ReadOnlyCommand::LoggedInUsers=>"",
+            ReadOnlyCommand::EstablishedConnections=>"",
             ReadOnlyCommand::CpuStat => {
                 let sample = self.monitor_counter.fetch_add(1, Ordering::SeqCst) as u64;
                 return Ok(format!("cpu {} 0 50 {} 10 0 0 0\n", 100 + sample * 50, 850 + sample * 50));
@@ -2950,6 +2953,9 @@ impl ubgops_sftp::SftpClient for LifecycleSftpClient {
     async fn create_dir(&self, _: &str) -> Result<(), AppError> {
         Err(unused_sftp())
     }
+    async fn create_empty_file(&self, _: &str) -> Result<(), AppError> {
+        Ok(())
+    }
     async fn remove_file(&self, _: &str) -> Result<(), AppError> {
         Err(unused_sftp())
     }
@@ -5250,4 +5256,51 @@ async fn observation_revision_enforces_js_safe_integer_ceiling_and_fails_closed(
     client.retire_channel().await;
     let session_err = app.get_session(host).await.unwrap_err();
     assert_eq!(session_err.code, ErrorCode::Policy);
+}
+
+#[tokio::test]
+async fn plan_and_execute_create_file_records_low_risk_audit_event() {
+    let (profile, app, _) = setup(false);
+    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    app.connect_host(host.id).await.unwrap();
+    let slot = app.slot(host.id).await;
+    let host_session_id = slot.data.lock().await.connection_id.unwrap();
+    let client = LifecycleSftpClient::new(host.id, host_session_id);
+    let sftp_session_id = client.info.id;
+    app.sftp_sessions
+        .lock()
+        .await
+        .insert(host.id, client.clone());
+
+    let plan = app
+        .plan_create_file(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            "/tmp".into(),
+            "empty.txt".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.kind, ubgops_model::FileOperationKind::CreateFile);
+    assert_eq!(plan.risk, OperationRisk::Low);
+
+    let jobs = app
+        .execute_file_plan(host.id, host_session_id, sftp_session_id, plan.id)
+        .await
+        .expect("execute_file_plan for CreateFile must not fail audit risk classification");
+    assert!(jobs.is_empty());
+
+    let contents = std::fs::read_to_string(profile.path().join("audit.jsonl")).unwrap();
+    let events: Vec<ubgops_audit::AuditEvent> = contents
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let create_event = events
+        .iter()
+        .find(|event| event.operation.kind == "file.create_file")
+        .expect("persisted file.create_file audit event");
+    assert_eq!(create_event.host, host.id);
+    assert_eq!(create_event.operation.risk, OperationRisk::Low);
+    assert_eq!(create_event.outcome, AuditOutcome::Success);
 }

@@ -51,6 +51,33 @@ pub struct DiskIoSample {
     pub devices: Vec<DiskIoDeviceSample>,
 }
 
+/// Usage summary for one real mounted filesystem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesystemMountSample {
+    pub mount_point: String,
+    #[ts(as = "f64")]
+    pub total_bytes: u64,
+    #[ts(as = "f64")]
+    pub used_bytes: u64,
+}
+
+/// Aggregated session count for one logged-in username.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LoggedInUserCount {
+    pub username: String,
+    pub sessions: u32,
+}
+
+/// Aggregated established connection count bucketed by local port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveConnectionBucket {
+    pub port: u16,
+    pub count: u32,
+}
+
 /// One bounded, read-only observation for a single connected SSH session.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -74,5 +101,14 @@ pub struct HostMonitorSample {
     pub network_rx_bytes_per_second: Option<f64>,
     pub network_tx_bytes_per_second: Option<f64>,
     pub disk_io: Option<DiskIoSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub filesystems: Option<Vec<FilesystemMountSample>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub logged_in_users: Option<Vec<LoggedInUserCount>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub active_connections: Option<Vec<ActiveConnectionBucket>>,
     pub warnings: Vec<AppError>,
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-claim-drag-drop-upload"
+description = "Enables the claim_drag_drop_upload command without any pre-configured scope."
+commands.allow = ["claim_drag_drop_upload"]
+
+[[permission]]
+identifier = "deny-claim-drag-drop-upload"
+description = "Denies the claim_drag_drop_upload command without any pre-configured scope."
+commands.deny = ["claim_drag_drop_upload"]

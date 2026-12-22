@@ -7,3 +7,4 @@ mod sessions;
 pub use application::{Application, ReadOnlyOpenMetrics};
 pub use provider::{ConnectedTransport, ConnectionProvider};
 pub use repository::{HostRepository, StoredHost};
+pub use ubgops_ssh::inspect_private_key;

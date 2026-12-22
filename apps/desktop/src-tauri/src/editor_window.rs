@@ -1291,7 +1291,8 @@ pub fn create_or_rebind_editor_window(
             .minimizable(true)
             .maximizable(true)
             .decorations(true)
-            .focused(true);
+            .focused(true)
+            .disable_drag_drop_handler();
 
             match builder.build() {
                 Ok(win) => {

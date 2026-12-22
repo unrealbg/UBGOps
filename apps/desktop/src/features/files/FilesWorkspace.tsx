@@ -1,4 +1,6 @@
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import type {
   AppError,
@@ -17,7 +19,7 @@ import { useHostSession } from '../../api/queries';
 import { Icon } from '../../components/Icon';
 import { FileTypeIcon, hasBinaryExtension } from '../../components/FileTypeIcon';
 import { bytesPerSecond } from '../overview/format';
-import { buildRemoteBreadcrumbs, parentRemotePath } from './remotePath';
+import { buildRemoteBreadcrumbs, formatRemotePermissions, parentRemotePath } from './remotePath';
 import {
   OVERFLOW_MENU_MAX_HEIGHT_PX,
   buildRenameDestinationPath,
@@ -39,7 +41,14 @@ import {
   useReadOnlyEditor,
 } from '../editor/ReadOnlyEditorRegistry';
 
-type EntryDialog = { type: 'mkdir'; value: string } | { type: 'rename'; entry: RemoteEntry; value: string } | null;
+type EntryDialog =
+  | { type: 'mkdir'; value: string }
+  | { type: 'createFile'; value: string }
+  | { type: 'rename'; entry: RemoteEntry; value: string }
+  | null;
+type HeldTransferGrant =
+  | { kind: 'upload'; grantId: string; remoteDirectory: string }
+  | { kind: 'download'; grantId: string; remotePaths: string[] };
 type Approval = {
   session: SftpSessionInfo;
   generation: number;
@@ -48,7 +57,20 @@ type Approval = {
   protectedTargets?: readonly FileMutationTarget[];
   planTargets?: ReadonlyArray<{ plan: FileOperationPlan; target: FileMutationTarget }>;
   openDocumentWarnings?: readonly string[];
+  heldGrant?: HeldTransferGrant;
 };
+
+function canAutoExecuteTransferPlan(plan: FileOperationPlan): boolean {
+  return (
+    (plan.kind === 'upload' || plan.kind === 'download') &&
+    plan.items.length > 0 &&
+    plan.items.every((item) => item.action === 'createNew' && item.hasConflict === false)
+  );
+}
+
+function isPointInsideRect(x: number, y: number, rect: DOMRect): boolean {
+  return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+}
 
 const MAX_REMOTE_EDITOR_BYTES = 1_048_576n;
 
@@ -186,6 +208,9 @@ function FilesWorkspaceInner({
   const [blockedByMonacoEditor, setBlockedByMonacoEditor] = useState(false);
   const [refreshError, setRefreshError] = useState<{ path: string; message: string } | null>(null);
   const [copyStatus, setCopyStatus] = useState<{ tone: 'neutral' | 'warning'; message: string } | null>(null);
+  const [createdFileNotice, setCreatedFileNotice] = useState<{ path: string; name: string } | null>(null);
+  const [dragHoverCount, setDragHoverCount] = useState<number | null>(null);
+  const [replanningConflict, setReplanningConflict] = useState(false);
   const [binaryOpenPrompt, setBinaryOpenPrompt] = useState<{
     entry: RemoteEntry;
     reason: string;
@@ -276,6 +301,18 @@ function FilesWorkspaceInner({
   const transferSpeedSampleRef = useRef<Map<string, { bytes: bigint; timeMs: number; bps: number }>>(new Map());
   const seenActiveTransferIdsRef = useRef<Set<string>>(new Set());
   const recentTerminalTimerRef = useRef<number | null>(null);
+  const uploadRefreshBaselineInitializedRef = useRef(false);
+  const autoRefreshedUploadJobIdsRef = useRef<Set<string>>(new Set());
+  const pendingUploadRefreshDirsRef = useRef<Set<string>>(new Set());
+  const uploadAutoRefreshTimerRef = useRef<number | null>(null);
+  const triggerCoalescedRefreshRef = useRef<
+    (
+      initialSession: SftpSessionInfo,
+      initialPath: string,
+      initialAckSeq?: number,
+      options?: { force?: boolean },
+    ) => void
+  >(() => undefined);
 
   useLayoutEffect(() => {
     registryRef.current = registry;
@@ -304,8 +341,22 @@ function FilesWorkspaceInner({
         window.clearTimeout(recentTerminalTimerRef.current);
         recentTerminalTimerRef.current = null;
       }
+      if (uploadAutoRefreshTimerRef.current !== null) {
+        window.clearTimeout(uploadAutoRefreshTimerRef.current);
+        uploadAutoRefreshTimerRef.current = null;
+      }
     };
   }, []);
+
+  useEffect(() => {
+    uploadRefreshBaselineInitializedRef.current = false;
+    autoRefreshedUploadJobIdsRef.current.clear();
+    pendingUploadRefreshDirsRef.current.clear();
+    if (uploadAutoRefreshTimerRef.current !== null) {
+      window.clearTimeout(uploadAutoRefreshTimerRef.current);
+      uploadAutoRefreshTimerRef.current = null;
+    }
+  }, [host.id]);
 
   const hostSessionId = coordinator.hostSessionId;
   const connected = coordinator.connected;
@@ -429,9 +480,14 @@ function FilesWorkspaceInner({
     reportFilesGuardNow();
   }, [connectionOwner, reportFilesGuardNow]);
 
+  function discardHeldGrant(session: SftpSessionInfo, heldGrant?: HeldTransferGrant) {
+    if (!heldGrant) return;
+    void filesApi.discardGrant(session, heldGrant.grantId).catch(() => undefined);
+  }
   function clearApproval() {
     approvalRef.current = null;
     setApproval(null);
+    setReplanningConflict(false);
     reportFilesGuardNow();
   }
   function isCurrent(session: SftpSessionInfo, generation: number) {
@@ -449,13 +505,18 @@ function FilesWorkspaceInner({
       protectedTargets?: readonly FileMutationTarget[];
       planTargets?: ReadonlyArray<{ plan: FileOperationPlan; target: FileMutationTarget }>;
       openDocumentWarnings?: readonly string[];
+      heldGrant?: HeldTransferGrant;
     },
   ) {
     if (!isCurrent(session, generation) || plans.some((plan) => !ownsPlan(session, plan))) {
       discardStale(session, plans);
+      discardHeldGrant(session, meta?.heldGrant);
       return;
     }
-    if (approvalRef.current) discardStale(approvalRef.current.session, approvalRef.current.plans);
+    if (approvalRef.current) {
+      discardStale(approvalRef.current.session, approvalRef.current.plans);
+      discardHeldGrant(approvalRef.current.session, approvalRef.current.heldGrant);
+    }
     const next: Approval = {
       session,
       generation,
@@ -464,10 +525,198 @@ function FilesWorkspaceInner({
       ...(meta?.protectedTargets ? { protectedTargets: meta.protectedTargets } : {}),
       ...(meta?.planTargets ? { planTargets: meta.planTargets } : {}),
       ...(meta?.openDocumentWarnings?.length ? { openDocumentWarnings: meta.openDocumentWarnings } : {}),
+      ...(meta?.heldGrant ? { heldGrant: meta.heldGrant } : {}),
     };
     approvalRef.current = next;
     reportFilesGuardNow(true);
     setApproval(next);
+  }
+  const scheduleUploadDirectoryRefresh = useCallback((remoteDir: string) => {
+    const normalized = normalizeRemoteDirPath(remoteDir);
+    if (!normalized) return;
+    pendingUploadRefreshDirsRef.current.add(normalized);
+    if (uploadAutoRefreshTimerRef.current !== null) {
+      window.clearTimeout(uploadAutoRefreshTimerRef.current);
+    }
+    uploadAutoRefreshTimerRef.current = window.setTimeout(() => {
+      uploadAutoRefreshTimerRef.current = null;
+      const pendingDirs = new Set(pendingUploadRefreshDirsRef.current);
+      pendingUploadRefreshDirsRef.current.clear();
+      const activeSftp = activeSession.current;
+      const activeDir = listingPathRef.current;
+      if (
+        mounted.current &&
+        visibleNow.current &&
+        activeSftp &&
+        activeDir &&
+        pendingDirs.has(normalizeRemoteDirPath(activeDir))
+      ) {
+        triggerCoalescedRefreshRef.current(activeSftp, activeDir, 0, { force: true });
+      }
+    }, 120);
+  }, []);
+
+  const ingestTransferSnapshot = useCallback(
+    (value: TransferJob[]) => {
+      const nowMs = Date.now();
+      const nextSpeeds: Record<string, number> = {};
+      const nextActiveIds = new Set<string>();
+      let newlyTerminated: TransferJob | null = null;
+      const baselineReady = uploadRefreshBaselineInitializedRef.current;
+      if (!baselineReady) {
+        uploadRefreshBaselineInitializedRef.current = true;
+      }
+      for (const job of value) {
+        if (isActiveTransferState(job.state)) {
+          nextActiveIds.add(job.id);
+          seenActiveTransferIdsRef.current.add(job.id);
+          const currBytes = safeParseBigInt(job.confirmedBytes);
+          const prev = transferSpeedSampleRef.current.get(job.id);
+          if (prev && nowMs > prev.timeMs && currBytes >= prev.bytes) {
+            const deltaBytes = Number(currBytes - prev.bytes);
+            const deltaSec = (nowMs - prev.timeMs) / 1000;
+            const instant = deltaSec > 0 ? deltaBytes / deltaSec : prev.bps;
+            const bps = prev.bps > 0 ? prev.bps * 0.6 + instant * 0.4 : instant;
+            transferSpeedSampleRef.current.set(job.id, { bytes: currBytes, timeMs: nowMs, bps });
+            if (bps > 0) nextSpeeds[job.id] = bps;
+          } else {
+            transferSpeedSampleRef.current.set(job.id, {
+              bytes: currBytes,
+              timeMs: nowMs,
+              bps: prev?.bps ?? 0,
+            });
+            if (prev && prev.bps > 0) nextSpeeds[job.id] = prev.bps;
+          }
+        } else {
+          transferSpeedSampleRef.current.delete(job.id);
+          if (seenActiveTransferIdsRef.current.has(job.id)) {
+            seenActiveTransferIdsRef.current.delete(job.id);
+            newlyTerminated = job;
+          }
+          if (job.direction === 'upload' && job.state === 'completed') {
+            if (!baselineReady) {
+              autoRefreshedUploadJobIdsRef.current.add(job.id);
+            } else if (!autoRefreshedUploadJobIdsRef.current.has(job.id)) {
+              autoRefreshedUploadJobIdsRef.current.add(job.id);
+              const parentDir = parentRemotePath(job.destinationDisplay);
+              if (
+                parentDir &&
+                listingPathRef.current &&
+                normalizeRemoteDirPath(parentDir) === normalizeRemoteDirPath(listingPathRef.current)
+              ) {
+                scheduleUploadDirectoryRefresh(parentDir);
+              }
+            }
+          }
+        }
+      }
+      // Prune speed cache entries no longer present in value.
+      for (const cachedId of Array.from(transferSpeedSampleRef.current.keys())) {
+        if (!nextActiveIds.has(cachedId)) {
+          transferSpeedSampleRef.current.delete(cachedId);
+        }
+      }
+      transfersRef.current = value;
+      setTransfers(value);
+      setTransferSpeeds(nextSpeeds);
+      if (newlyTerminated) {
+        const ttlMs =
+          newlyTerminated.state === 'failed' || newlyTerminated.state === 'outcomeUnknown'
+            ? 8_000
+            : 4_000;
+        const expiresAt = nowMs + ttlMs;
+        setRecentTerminalStrip({ job: newlyTerminated, expiresAt });
+        if (recentTerminalTimerRef.current !== null) {
+          window.clearTimeout(recentTerminalTimerRef.current);
+        }
+        recentTerminalTimerRef.current = window.setTimeout(() => {
+          recentTerminalTimerRef.current = null;
+          setRecentTerminalStrip((current) =>
+            current && current.expiresAt <= Date.now() ? null : current,
+          );
+        }, ttlMs);
+      }
+    },
+    [scheduleUploadDirectoryRefresh],
+  );
+
+  async function runOrPublishTransferPlan(
+    session: SftpSessionInfo,
+    generation: number,
+    plan: FileOperationPlan,
+    heldGrant?: HeldTransferGrant,
+  ) {
+    if (!isCurrent(session, generation) || !ownsPlan(session, plan)) {
+      discardStale(session, [plan]);
+      discardHeldGrant(session, heldGrant);
+      return;
+    }
+    if (canAutoExecuteTransferPlan(plan)) {
+      // Zero-conflict fast-path: Rust already consumed the grant when no conflict existed.
+      await filesApi.execute(session, plan.id);
+      if (isCurrent(session, generation)) {
+        const refreshed = await filesApi.transfers(host.id).catch(() => null);
+        if (refreshed && isCurrent(session, generation)) {
+          ingestTransferSnapshot(refreshed);
+        }
+      }
+      return;
+    }
+    const hasConflict = plan.items.some((item) => item.hasConflict === true);
+    publishPlans(session, generation, [plan], {
+      heldGrant: hasConflict ? heldGrant : undefined,
+    });
+  }
+  async function replanConflictPolicy(nextPolicy: ConflictPolicy) {
+    const pending = approvalRef.current;
+    if (!pending?.heldGrant) {
+      setConflictPolicy(nextPolicy);
+      return;
+    }
+    const { session, generation, heldGrant, plans: previousPlans } = pending;
+    setConflictPolicy(nextPolicy);
+    setReplanningConflict(true);
+    setError(null);
+    discardStale(session, previousPlans);
+    try {
+      const nextPlan =
+        heldGrant.kind === 'upload'
+          ? await filesApi.planUpload(
+              session,
+              heldGrant.grantId,
+              heldGrant.remoteDirectory,
+              nextPolicy,
+              true,
+            )
+          : await filesApi.planDownload(
+              session,
+              heldGrant.grantId,
+              heldGrant.remotePaths,
+              nextPolicy,
+              true,
+            );
+      if (!isCurrent(session, generation)) {
+        discardStale(session, [nextPlan]);
+        discardHeldGrant(session, heldGrant);
+        return;
+      }
+      const next: Approval = {
+        session,
+        generation,
+        plans: [nextPlan],
+        heldGrant,
+      };
+      approvalRef.current = next;
+      setApproval(next);
+    } catch (reason) {
+      if (isCurrent(session, generation)) {
+        clearApproval();
+        setError(applicationError(reason).message);
+      }
+      discardHeldGrant(session, heldGrant);
+    } finally {
+      setReplanningConflict(false);
+    }
   }
 
   const recordDirRefreshWatermark = useCallback((sessionKey: string, dirPath: string, seq: number) => {
@@ -706,6 +955,10 @@ function FilesWorkspaceInner({
     [loadDirectory],
   );
 
+  useLayoutEffect(() => {
+    triggerCoalescedRefreshRef.current = triggerCoalescedRefresh;
+  }, [triggerCoalescedRefresh]);
+
   useEffect(() => {
     if (!sftp) {
       loadedSessionRef.current = null;
@@ -810,71 +1063,13 @@ function FilesWorkspaceInner({
     const poll = () => {
       void filesApi.transfers(host.id).then((value) => {
         if (!active) return;
-        const nowMs = Date.now();
-        const nextSpeeds: Record<string, number> = {};
-        const nextActiveIds = new Set<string>();
-        let newlyTerminated: TransferJob | null = null;
-        for (const job of value) {
-          if (isActiveTransferState(job.state)) {
-            nextActiveIds.add(job.id);
-            seenActiveTransferIdsRef.current.add(job.id);
-            const currBytes = safeParseBigInt(job.confirmedBytes);
-            const prev = transferSpeedSampleRef.current.get(job.id);
-            if (prev && nowMs > prev.timeMs && currBytes >= prev.bytes) {
-              const deltaBytes = Number(currBytes - prev.bytes);
-              const deltaSec = (nowMs - prev.timeMs) / 1000;
-              const instant = deltaSec > 0 ? deltaBytes / deltaSec : prev.bps;
-              const bps = prev.bps > 0 ? prev.bps * 0.6 + instant * 0.4 : instant;
-              transferSpeedSampleRef.current.set(job.id, { bytes: currBytes, timeMs: nowMs, bps });
-              if (bps > 0) nextSpeeds[job.id] = bps;
-            } else {
-              transferSpeedSampleRef.current.set(job.id, {
-                bytes: currBytes,
-                timeMs: nowMs,
-                bps: prev?.bps ?? 0,
-              });
-              if (prev && prev.bps > 0) nextSpeeds[job.id] = prev.bps;
-            }
-          } else {
-            transferSpeedSampleRef.current.delete(job.id);
-            if (seenActiveTransferIdsRef.current.has(job.id)) {
-              seenActiveTransferIdsRef.current.delete(job.id);
-              newlyTerminated = job;
-            }
-          }
-        }
-        // Prune speed cache entries no longer present in value.
-        for (const cachedId of Array.from(transferSpeedSampleRef.current.keys())) {
-          if (!nextActiveIds.has(cachedId)) {
-            transferSpeedSampleRef.current.delete(cachedId);
-          }
-        }
-        transfersRef.current = value;
-        setTransfers(value);
-        setTransferSpeeds(nextSpeeds);
-        if (newlyTerminated) {
-          const ttlMs =
-            newlyTerminated.state === 'failed' || newlyTerminated.state === 'outcomeUnknown'
-              ? 8_000
-              : 4_000;
-          const expiresAt = nowMs + ttlMs;
-          setRecentTerminalStrip({ job: newlyTerminated, expiresAt });
-          if (recentTerminalTimerRef.current !== null) {
-            window.clearTimeout(recentTerminalTimerRef.current);
-          }
-          recentTerminalTimerRef.current = window.setTimeout(() => {
-            recentTerminalTimerRef.current = null;
-            setRecentTerminalStrip((current) =>
-              current && current.expiresAt <= Date.now() ? null : current,
-            );
-          }, ttlMs);
-        }
+        ingestTransferSnapshot(value);
       }).catch(() => undefined);
     };
     poll();
     const timer = window.setInterval(poll, 500);
     return () => { active = false; window.clearInterval(timer); };
-  }, [host.id, visible, legacyTransferActive, connected]);
+  }, [host.id, visible, legacyTransferActive, connected, ingestTransferSnapshot]);
 
   const entries = useMemo(() => {
     const query = filter.toLocaleLowerCase();
@@ -909,7 +1104,12 @@ function FilesWorkspaceInner({
       session = owner(); generation = approvalGeneration.current; const target = listing?.path; if (!target) return;
       const grant = await filesApi.chooseUploadFiles(session); if (!grant) return;
       if (!isCurrent(session, generation)) { void filesApi.discardGrant(session, grant.id).catch(() => undefined); return; }
-      publishPlans(session, generation, [await filesApi.planUpload(session, grant.id, target, conflictPolicy)]);
+      const plan = await filesApi.planUpload(session, grant.id, target, conflictPolicy, true);
+      await runOrPublishTransferPlan(session, generation, plan, {
+        kind: 'upload',
+        grantId: grant.id,
+        remoteDirectory: target,
+      });
     } catch (reason) { if (session && isCurrent(session, generation)) setError(applicationError(reason).message); }
     finally { endPlanningFileOp(); }
   }
@@ -924,7 +1124,12 @@ function FilesWorkspaceInner({
       if (!paths.length) return;
       const grant = await filesApi.chooseDownloadDirectory(session); if (!grant) return;
       if (!isCurrent(session, generation)) { void filesApi.discardGrant(session, grant.id).catch(() => undefined); return; }
-      publishPlans(session, generation, [await filesApi.planDownload(session, grant.id, paths, conflictPolicy)]);
+      const plan = await filesApi.planDownload(session, grant.id, paths, conflictPolicy, true);
+      await runOrPublishTransferPlan(session, generation, plan, {
+        kind: 'download',
+        grantId: grant.id,
+        remotePaths: paths,
+      });
     } catch (reason) { if (session && isCurrent(session, generation)) setError(applicationError(reason).message); }
     finally { endPlanningFileOp(); }
   }
@@ -1054,6 +1259,24 @@ function FilesWorkspaceInner({
         });
         return;
       }
+      if (dialog.type === 'createFile') {
+        const targetName = dialog.value;
+        const targetDir = listing.path;
+        const plan = await filesApi.planCreateFile(session, targetDir, targetName);
+        if (isCurrent(session, generation)) closeEntryDialog();
+        if (!isCurrent(session, generation)) {
+          discardStale(session, [plan]);
+          return;
+        }
+        await filesApi.execute(session, plan.id);
+        if (isCurrent(session, generation)) {
+          const createdPath = targetDir === '/' ? `/${targetName}` : `${targetDir.replace(/\/+$/, '')}/${targetName}`;
+          setCreatedFileNotice({ path: createdPath, name: targetName });
+          await loadDirectory(session, targetDir, { type: 'refresh-preserve' });
+          setSelected(new Set([createdPath]));
+        }
+        return;
+      }
       const plan = await filesApi.planCreateDirectory(session, listing.path, dialog.value);
       if (isCurrent(session, generation)) closeEntryDialog();
       publishPlans(session, generation, [plan]);
@@ -1070,6 +1293,7 @@ function FilesWorkspaceInner({
     if (!visibleNow.current) return;
     const pending = approvalRef.current; if (!pending) return;
     clearApproval(); setError(null); setBlockedByMonacoEditor(false);
+    discardHeldGrant(pending.session, pending.heldGrant);
     const completedTargets: string[] = [];
     const formatCompletedPrefix = () =>
       completedTargets.length > 0
@@ -1238,6 +1462,7 @@ function FilesWorkspaceInner({
   async function discardPlans() {
     const pending = approvalRef.current; if (!pending) return;
     clearApproval();
+    discardHeldGrant(pending.session, pending.heldGrant);
     const results = await Promise.allSettled(pending.plans.map((plan) => filesApi.discardPlan(pending.session, plan.id)));
     const failure = results.find((result) => result.status === 'rejected');
     if (failure?.status === 'rejected' && isCurrent(pending.session, pending.generation)) setError(applicationError(failure.reason).message);
@@ -1738,8 +1963,89 @@ function FilesWorkspaceInner({
       displayedError ||
       refreshError ||
       binaryOpenPrompt ||
+      createdFileNotice ||
       copyStatus,
   );
+
+  useEffect(() => {
+    if (!visible || !isTauri()) return;
+    let disposed = false;
+    let unlistenHover: (() => void) | null = null;
+    let unlistenDrop: (() => void) | null = null;
+    const hitCountFromEvent = (x: number, y: number): boolean => {
+      const rect = workspaceRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+      const dpr = window.devicePixelRatio || 1;
+      return isPointInsideRect(x / dpr, y / dpr, rect);
+    };
+    void listen<{ phase: 'enter' | 'over' | 'leave'; x: number; y: number; itemCount: number }>(
+      'ubgops://sftp-drag-hover',
+      (event) => {
+        if (disposed) return;
+        const { phase, x, y, itemCount } = event.payload;
+        if (phase === 'leave') {
+          setDragHoverCount(null);
+          return;
+        }
+        if (hitCountFromEvent(x, y)) {
+          setDragHoverCount((prev) => (itemCount > 0 ? itemCount : (prev ?? 1)));
+        } else {
+          setDragHoverCount(null);
+        }
+      },
+    ).then((fn) => {
+      if (disposed) fn();
+      else unlistenHover = fn;
+    }).catch(() => undefined);
+    void listen<{ dropId: string; x: number; y: number; itemCount: number; displayNames: string[] }>(
+      'ubgops://sftp-drag-drop',
+      (event) => {
+        if (disposed) return;
+        setDragHoverCount(null);
+        const { dropId, x, y } = event.payload;
+        const liveSftp = activeSession.current;
+        const targetDir = listingPathRef.current;
+        if (!hitCountFromEvent(x, y) || !liveSftp || !targetDir || !connected || !ownsConnection || stale || editor) {
+          void filesApi.discardDragDrop(dropId).catch(() => undefined);
+          return;
+        }
+        const generation = approvalGeneration.current;
+        setError(null);
+        beginPlanningFileOp();
+        void (async () => {
+          try {
+            const grant = await filesApi.claimDragDropUpload(liveSftp, dropId);
+            if (!isCurrent(liveSftp, generation)) {
+              void filesApi.discardGrant(liveSftp, grant.id).catch(() => undefined);
+              return;
+            }
+            const plan = await filesApi.planUpload(liveSftp, grant.id, targetDir, conflictPolicy, true);
+            await runOrPublishTransferPlan(liveSftp, generation, plan, {
+              kind: 'upload',
+              grantId: grant.id,
+              remoteDirectory: targetDir,
+            });
+          } catch (reason) {
+            if (isCurrent(liveSftp, generation)) {
+              setError(applicationError(reason).message);
+            }
+          } finally {
+            endPlanningFileOp();
+          }
+        })();
+      },
+    ).then((fn) => {
+      if (disposed) fn();
+      else unlistenDrop = fn;
+    }).catch(() => undefined);
+    return () => {
+      disposed = true;
+      setDragHoverCount(null);
+      unlistenHover?.();
+      unlistenDrop?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connected, conflictPolicy, editor, ownsConnection, stale, visible]);
 
   useLayoutEffect(() => {
     if (!actionsMenuOpen) return;
@@ -1962,6 +2268,37 @@ function FilesWorkspaceInner({
           {copyStatus.message}
           <div className="notice-action">
             <Button onClick={() => setCopyStatus(null)}>Dismiss</Button>
+          </div>
+        </Notice>
+      )}
+      {createdFileNotice && (
+        <Notice tone="neutral" data-testid="files-created-notice">
+          Created <code>{createdFileNotice.name}</code>.
+          <div className="notice-action">
+            <Button
+              variant="primary"
+              disabled={!canMutate || !!editor}
+              onClick={() => {
+                const target = createdFileNotice;
+                setCreatedFileNotice(null);
+                const matching =
+                  listing?.entries.find((entry) => entry.path === target.path) ?? {
+                    name: target.name,
+                    displayName: target.name,
+                    path: target.path,
+                    kind: 'file' as const,
+                    sizeBytes: '0',
+                    modifiedAt: null,
+                    permissions: '-rw-r--r--',
+                    uid: null,
+                    gid: null,
+                  };
+                void openInDetachedMonaco(matching);
+              }}
+            >
+              Open in editor
+            </Button>
+            <Button onClick={() => setCreatedFileNotice(null)}>Dismiss</Button>
           </div>
         </Notice>
       )}
@@ -2272,6 +2609,16 @@ function FilesWorkspaceInner({
                   type="button"
                   className="files-icon-btn"
                   disabled={!canMutate}
+                  aria-label="New file"
+                  title="New file"
+                  onClick={() => openEntryDialog({ type: 'createFile', value: '' })}
+                >
+                  <Icon name="filePlus" size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="files-icon-btn"
+                  disabled={!canMutate}
                   aria-label="New folder"
                   title="New folder"
                   onClick={() => openEntryDialog({ type: 'mkdir', value: '' })}
@@ -2504,6 +2851,7 @@ function FilesWorkspaceInner({
             <Button disabled={!canMutate || !!editor || !singleSelectedFile} onClick={() => { if (singleSelectedFile) void viewReadOnly(singleSelectedFile); }}>View (Read-only)</Button>
             <Button disabled={!canMutate || !!editor || !singleSelectedFile} onClick={() => { if (singleSelectedFile) void openInMonaco(singleSelectedFile); }}>Edit in Monaco</Button>
             <Button disabled={!canMutate || !!editor || openingEditor || !singleSelectedFile} onClick={() => { if (singleSelectedFile) void openEditor(singleSelectedFile); }}>Edit</Button>
+            <Button disabled={!canMutate} onClick={() => openEntryDialog({ type: 'createFile', value: '' })}>New file</Button>
             <Button disabled={!canMutate} onClick={() => openEntryDialog({ type: 'mkdir', value: '' })}>New directory</Button>
             <Button disabled={!canMutate || !singleSelectedFile} onClick={() => { if (singleSelectedFile) openEntryDialog({ type: 'rename', entry: singleSelectedFile, value: singleSelectedFile.name }); }}>Rename</Button>
             <Button variant="danger" disabled={!canMutate || selectedEntries.length === 0} onClick={() => void prepareDelete()}>Delete</Button>
@@ -2921,8 +3269,126 @@ function FilesWorkspaceInner({
           </div>
         </div>
       )}
-      {visible && dialog && <Modal title={dialog.type === 'mkdir' ? 'Create remote directory' : 'Rename remote entry'} onClose={closeEntryDialog}><label className="field"><span>Name</span><input autoFocus value={dialog.value} onChange={(event) => setDialog({ ...dialog, value: event.target.value })} /></label><p className="dialog-description">The operation will be prepared as an immutable plan. Rename never overwrites an existing destination.</p>{!connected && <Notice tone="warning">Host disconnected. Reconnect before planning this operation.</Notice>}<div className="modal-actions"><Button onClick={closeEntryDialog}>Cancel</Button><Button disabled={!dialog.value || !canMutate} onClick={() => void prepareEntryDialog()}>Review plan</Button></div></Modal>}
-      {visible && liveApproval && <Modal title="Approve file operation" onClose={() => { void discardPlans(); }}><p className="dialog-description">Host: <strong>{host.displayName}</strong>. This one-time approval expires at {new Date(liveApproval.plans[0]!.expiresAt).toLocaleTimeString()}.</p>{liveApproval.plans.map((plan) => <div className="file-plan" key={plan.id}><strong>{plan.kind} · {plan.risk}{plan.conflictPolicy ? ` · Conflict: ${plan.conflictPolicy}` : ''}</strong>{plan.items.map((item, index) => <div key={index}><code>{item.sourceDisplay}</code> → <code>{item.destinationDisplay}</code>{item.sizeBytes && ` · ${item.sizeBytes} bytes`}</div>)}</div>)}{liveApproval.openDocumentWarnings?.length ? <Notice tone="warning" data-testid="files-open-doc-warning">{liveApproval.openDocumentWarnings.join(' ')}</Notice> : null}{liveApproval.plans.some((plan) => plan.kind === 'delete') && <Notice>Delete is permanent. Directories must be empty; symbolic links are removed without following their target.</Notice>}<div className="modal-actions"><Button onClick={() => { void discardPlans(); }}>Cancel</Button><Button variant={liveApproval.plans.some((plan) => plan.kind === 'delete') ? 'danger' : 'primary'} onClick={() => void executePlans()}>Approve and execute</Button></div></Modal>}
+      {visible && dialog && (
+        <Modal
+          title={
+            dialog.type === 'mkdir'
+              ? 'Create remote directory'
+              : dialog.type === 'createFile'
+                ? 'Create remote file'
+                : 'Rename remote entry'
+          }
+          onClose={closeEntryDialog}
+        >
+          <label className="field">
+            <span>Name</span>
+            <input
+              autoFocus
+              value={dialog.value}
+              onChange={(event) => setDialog({ ...dialog, value: event.target.value })}
+            />
+          </label>
+          <p className="dialog-description">
+            {dialog.type === 'createFile'
+              ? 'Creates an empty UTF-8 file (mode 0644). Fails safely if the file already exists.'
+              : 'The operation will be prepared as an immutable plan. Rename never overwrites an existing destination.'}
+          </p>
+          {!connected && (
+            <Notice tone="warning">Host disconnected. Reconnect before planning this operation.</Notice>
+          )}
+          <div className="modal-actions">
+            <Button onClick={closeEntryDialog}>Cancel</Button>
+            <Button
+              variant="primary"
+              disabled={!dialog.value || !canMutate}
+              onClick={() => void prepareEntryDialog()}
+            >
+              {dialog.type === 'createFile' ? 'Create file' : 'Review plan'}
+            </Button>
+          </div>
+        </Modal>
+      )}
+      {visible && liveApproval && (
+        <Modal title="Approve file operation" onClose={() => { void discardPlans(); }}>
+          <p className="dialog-description">
+            Host: <strong>{host.displayName}</strong>. This one-time approval expires at{' '}
+            {new Date(liveApproval.plans[0]!.expiresAt).toLocaleTimeString()}.
+          </p>
+          {liveApproval.heldGrant && liveApproval.plans.some((plan) => plan.items.some((item) => item.hasConflict)) && (
+            <div className="files-conflict-policy" data-testid="files-conflict-policy">
+              <label className="field">
+                <span>If destination already exists</span>
+                <select
+                  aria-label="Conflict resolution"
+                  value={liveApproval.plans[0]?.conflictPolicy ?? conflictPolicy}
+                  disabled={replanningConflict}
+                  onChange={(event) => {
+                    void replanConflictPolicy(event.target.value as ConflictPolicy);
+                  }}
+                >
+                  <option value="skip">Skip existing</option>
+                  <option value="keepBoth">Keep both</option>
+                  <option value="replace">Replace existing</option>
+                </select>
+              </label>
+            </div>
+          )}
+          {liveApproval.plans.map((plan) => (
+            <div className="file-plan" key={plan.id}>
+              <strong>
+                {plan.kind} · {plan.risk}
+                {plan.conflictPolicy ? ` · Conflict: ${plan.conflictPolicy}` : ''}
+              </strong>
+              {plan.items.map((item, index) => (
+                <div key={index}>
+                  <code>{item.sourceDisplay}</code> → <code>{item.destinationDisplay}</code>
+                  {item.sizeBytes && ` · ${item.sizeBytes} bytes`}
+                  {item.hasConflict && (
+                    <span className="files-conflict-badge">
+                      {item.action === 'replaceExisting'
+                        ? 'Replace'
+                        : item.action === 'keepBoth'
+                          ? 'Keep both'
+                          : item.action === 'skip'
+                            ? 'Skip'
+                            : 'Conflict'}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          ))}
+          {liveApproval.openDocumentWarnings?.length ? (
+            <Notice tone="warning" data-testid="files-open-doc-warning">
+              {liveApproval.openDocumentWarnings.join(' ')}
+            </Notice>
+          ) : null}
+          {liveApproval.plans.some((plan) => plan.kind === 'delete') && (
+            <Notice>
+              Delete is permanent. Directories must be empty; symbolic links are removed without
+              following their target.
+            </Notice>
+          )}
+          <div className="modal-actions">
+            <Button onClick={() => { void discardPlans(); }}>Cancel</Button>
+            <Button
+              variant={
+                liveApproval.plans.some(
+                  (plan) =>
+                    plan.kind === 'delete' ||
+                    plan.items.some((item) => item.action === 'replaceExisting'),
+                )
+                  ? 'danger'
+                  : 'primary'
+              }
+              disabled={replanningConflict}
+              onClick={() => void executePlans()}
+            >
+              Approve and execute
+            </Button>
+          </div>
+        </Modal>
+      )}
       {activeRowContextMenu && (
         <div
           className="files-row-context-menu"
@@ -3106,6 +3572,17 @@ function FilesWorkspaceInner({
             disabled={!canMutate}
             onClick={() => {
               setEmptyContextMenu(null);
+              openEntryDialog({ type: 'createFile', value: '' });
+            }}
+          >
+            <Icon name="filePlus" size={13} /> New file…
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!canMutate}
+            onClick={() => {
+              setEmptyContextMenu(null);
               openEntryDialog({ type: 'mkdir', value: '' });
             }}
           >
@@ -3125,12 +3602,26 @@ function FilesWorkspaceInner({
           </button>
         </div>
       )}
-      {visible && properties && <Modal title="Remote properties" onClose={() => setProperties(null)}><dl className="properties"><dt>Name</dt><dd>{properties.displayName}</dd><dt>Type</dt><dd>{properties.kind}</dd><dt>Size</dt><dd>{properties.sizeBytes ?? 'Unknown'}</dd><dt>Modified</dt><dd>{properties.modifiedAt ?? 'Unknown'}</dd><dt>Permissions</dt><dd>{properties.permissions ?? 'Unknown'}</dd><dt>UID / GID</dt><dd>{properties.uid ?? 'Unknown'} / {properties.gid ?? 'Unknown'}</dd></dl><div className="modal-actions"><Button onClick={() => setProperties(null)}>Close</Button></div></Modal>}
+      {visible && dragHoverCount !== null && (
+        <div className="files-drop-overlay" data-testid="files-drop-overlay" aria-live="polite">
+          <Icon name="upload" size={24} />
+          <strong>
+            Drop {dragHoverCount === 1 ? 'file' : `${dragHoverCount} files`} to upload
+          </strong>
+          {currentPath && <span className="mono">{currentPath}</span>}
+        </div>
+      )}
+      {visible && properties && <Modal title="Remote properties" onClose={() => setProperties(null)}><dl className="properties"><dt>Name</dt><dd>{properties.displayName}</dd><dt>Type</dt><dd>{properties.kind}</dd><dt>Size</dt><dd>{properties.sizeBytes ?? 'Unknown'}</dd><dt>Modified</dt><dd>{properties.modifiedAt ?? 'Unknown'}</dd><dt>Permissions</dt><dd>{formatRemotePermissions(properties.permissions)}</dd><dt>UID / GID</dt><dd>{properties.uid ?? 'Unknown'} / {properties.gid ?? 'Unknown'}</dd></dl><div className="modal-actions"><Button onClick={() => setProperties(null)}>Close</Button></div></Modal>}
     </section>
   );
 }
 
 function compareOptionalBigInt(left: string | null, right: string | null) { if (left === right) return 0; if (left === null) return 1; if (right === null) return -1; const a = BigInt(left); const b = BigInt(right); return a < b ? -1 : a > b ? 1 : 0; }
+function normalizeRemoteDirPath(path: string): string {
+  const trimmed = path.replace(/\/+$/, '');
+  if (!trimmed) return path.startsWith('/') ? '/' : '';
+  return trimmed;
+}
 function formatProgress(job: TransferJob) { if (!job.totalBytes) return `${job.confirmedBytes} bytes`; const confirmed = BigInt(job.confirmedBytes); const total = BigInt(job.totalBytes); const percent = total === 0n ? 100n : (confirmed * 100n) / total; return `${confirmed} / ${total} bytes (${percent}%)`; }
 function isActiveTransferState(state: TransferJob['state']): boolean {
   return (

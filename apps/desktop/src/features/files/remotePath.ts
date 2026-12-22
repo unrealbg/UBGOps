@@ -43,3 +43,47 @@ export function buildRemoteBreadcrumbs(path: string): RemoteBreadcrumb[] {
   }
   return crumbs;
 }
+
+/** Formats POSIX permissions as both symbolic rwx and 4-digit octal, e.g. `rwxr-xr-x (0755)`. */
+export function formatRemotePermissions(raw: string | null | undefined): string {
+  if (!raw) return 'Unknown';
+  const trimmed = raw.trim();
+  if (!trimmed) return 'Unknown';
+
+  if (/^[-dlcbps?]([r-][w-][xsStT-]){3}$/.test(trimmed) || /^([r-][w-][xsStT-]){3}$/.test(trimmed)) {
+    const rwx = trimmed.length === 10 ? trimmed.slice(1) : trimmed;
+    let special = 0;
+    const digit = (offset: number, specialChar: 's' | 't', specialBit: number): number => {
+      const r = rwx[offset] === 'r' ? 4 : 0;
+      const w = rwx[offset + 1] === 'w' ? 2 : 0;
+      const xChar = rwx[offset + 2]!;
+      const x = xChar === 'x' || xChar === 's' || xChar === 't' ? 1 : 0;
+      if (xChar === specialChar || xChar === specialChar.toUpperCase()) {
+        special |= specialBit;
+      }
+      return r + w + x;
+    };
+    const u = digit(0, 's', 4);
+    const g = digit(3, 's', 2);
+    const o = digit(6, 't', 1);
+    return `${rwx} (${special}${u}${g}${o})`;
+  }
+
+  if (/^(?:0o)?[0-7]{3,6}$/.test(trimmed)) {
+    const mode = Number.parseInt(trimmed.replace(/^0o/, ''), 8) & 0o7777;
+    const triplet = (bits: number, specialSet: boolean, specialChar: 's' | 't'): string => {
+      const r = bits & 4 ? 'r' : '-';
+      const w = bits & 2 ? 'w' : '-';
+      const hasX = (bits & 1) !== 0;
+      const x = specialSet ? (hasX ? specialChar : specialChar.toUpperCase()) : hasX ? 'x' : '-';
+      return `${r}${w}${x}`;
+    };
+    const rwx =
+      triplet((mode >> 6) & 7, (mode & 0o4000) !== 0, 's') +
+      triplet((mode >> 3) & 7, (mode & 0o2000) !== 0, 's') +
+      triplet(mode & 7, (mode & 0o1000) !== 0, 't');
+    return `${rwx} (${mode.toString(8).padStart(4, '0')})`;
+  }
+
+  return trimmed;
+}
