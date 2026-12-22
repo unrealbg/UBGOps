@@ -1,10 +1,10 @@
 # Production updater release runbook
 
-Goal 04I established the reviewed production updater tooling. All release mutations on `unrealbg/UBGOps` require explicit owner authorization; no `v0.1.2` GitHub Release or tag has been published on `unrealbg/UBGOps` yet.
+Goal 04I established the reviewed production updater tooling. All release mutations on `unrealbg/UBGOps` require explicit owner authorization; no `v0.2.0` GitHub Release or tag has been published on `unrealbg/UBGOps` yet.
 
 ## Identity and version
 
-The product version must be identical across Cargo workspace metadata, all private npm workspaces, their lockfile entries and Tauri configuration; the current reviewed value is `0.1.2`. `release-identity.mjs` derives `productName`, `productVersion`, `sourceCommit` and `tag` from a clean reviewed checkout through the existing release source and version verifiers. Required workflow inputs `expected_source_sha` and `expected_version` are assertions; they cannot choose the identity. The exact tag is always `v<productVersion>`.
+The product version must be identical across Cargo workspace metadata, all private npm workspaces, their lockfile entries and Tauri configuration; the current reviewed value is `0.2.0`. `release-identity.mjs` derives `productName`, `productVersion`, `sourceCommit` and `tag` from a clean reviewed checkout through the existing release source and version verifiers. Required workflow inputs `expected_source_sha` and `expected_version` are assertions; they cannot choose the identity. The exact tag is always `v<productVersion>`.
 
 The signed-candidate workflow passes only the derived `PRODUCT_VERSION` to `tauri signer sign`. Its permissions remain `contents: read`, `id-token: write` and `attestations: write`. The updater key and password exist only in the three detached platform signer steps.
 
@@ -36,7 +36,7 @@ Candidate metadata, workflow archives, build directories, manifests used only fo
 
 ## Canonical manifest
 
-`latest.json` contains only `version` and `platforms`. Platforms are ordered `darwin-aarch64`, `linux-x86_64`, `windows-x86_64`; each entry contains `url` then `signature`. It uses UTF-8 without BOM, two-space indentation, one final LF and a 32 KiB maximum. `notes` and `pub_date` are omitted. Human notes live in the committed `notes/v<version>.md` file; the current release uses [`notes/v0.1.2.md`](notes/v0.1.2.md).
+`latest.json` contains only `version` and `platforms`. Platforms are ordered `darwin-aarch64`, `linux-x86_64`, `windows-x86_64`; each entry contains `url` then `signature`. It uses UTF-8 without BOM, two-space indentation, one final LF and a 32 KiB maximum. `notes` and `pub_date` are omitted. Human notes live in the committed `notes/v<version>.md` file; the current release uses [`notes/v0.2.0.md`](notes/v0.2.0.md).
 
 Payload URLs are exact tag-specific URLs under `https://github.com/unrealbg/UBGOps/releases/download/v<version>/`. Moving payload URLs, credentials, ports, query strings, fragments, percent ambiguity and path traversal fail closed. Each signature field contains the exact textual `.sig` contents. Structural and cryptographic verification bind that signature to the exact payload basename and version using the committed updater key.
 
@@ -96,6 +96,6 @@ The accepted flow observed `0.1.2` as downloaded and verified against the UBGOps
 
 ## Current state
 
-- Product metadata is `0.1.2`.
-- No GitHub Release or `v0.1.2` tag has been published on `unrealbg/UBGOps` yet; the `latest.json` endpoint will return 404 until an owner-authorized release cycle runs.
+- Product metadata is `0.2.0`.
+- No GitHub Release or `v0.2.0` tag has been published on `unrealbg/UBGOps` yet; the `latest.json` endpoint will return 404 until an owner-authorized release cycle runs.
 - Historical pre-rename Windows `0.1.1 → 0.1.2` acceptance is recorded in the [Goal 04S production release report](../validation/goal-04s-production-release-report.md).
