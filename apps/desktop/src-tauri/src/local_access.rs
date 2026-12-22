@@ -10,7 +10,7 @@ use ubgops_model::{
     LocalSelectionItem, PendingDropId, PrivateKeyImportGrant, SftpSessionId,
 };
 use ubgops_secrets::Zeroizing;
-use ubgops_sftp::{LocalDirectory, LocalItem};
+use ubgops_sftp::{LocalDirectory, LocalItem, LocalUploadRoot};
 
 const GRANT_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const GRANT_CAP: usize = 64;
@@ -23,7 +23,13 @@ const PENDING_DROP_CAP: usize = 8;
 
 enum GrantValue {
     Upload(Vec<LocalItem>),
+    UploadTree(Vec<LocalUploadRoot>),
     DownloadDirectory(LocalDirectory),
+}
+
+pub enum UploadGrant {
+    Files(Vec<LocalItem>),
+    Tree(Vec<LocalUploadRoot>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrantScope {
@@ -104,6 +110,46 @@ impl LocalAccessService {
             LocalGrantKind::UploadFiles,
             views,
             GrantValue::Upload(items),
+            scope,
+        )
+    }
+
+    pub async fn choose_upload_folder(
+        &self,
+        scope: GrantScope,
+    ) -> Result<Option<LocalSelectionGrant>, AppError> {
+        let Some(handle) = rfd::AsyncFileDialog::new()
+            .set_title("Choose folder to upload")
+            .pick_folder()
+            .await
+        else {
+            return Ok(None);
+        };
+        let path = handle.path().to_path_buf();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|_| local_error("The selected folder is unavailable."))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(AppError::new(
+                ErrorCode::FilePolicy,
+                "Select an ordinary non-symlink directory to upload.",
+            ));
+        }
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| {
+                local_error("The selected folder name cannot be represented losslessly.")
+            })?
+            .to_owned();
+        ubgops_sftp::validate_child_name(&name)?;
+        let directory = ubgops_sftp::open_local_directory(path)?;
+        self.insert(
+            LocalGrantKind::UploadTree,
+            vec![LocalSelectionItem {
+                display_name: ubgops_sftp::display_name(&name),
+                size_bytes: None,
+            }],
+            GrantValue::UploadTree(vec![LocalUploadRoot::Directory { name, directory }]),
             scope,
         )
     }
@@ -329,19 +375,69 @@ impl LocalAccessService {
             return Err(local_error("The dropped file selection expired."));
         }
         if staged.paths.is_empty() || staged.paths.len() > FILE_CAP {
-            return Err(local_error("Drop between 1 and 32 regular files."));
+            return Err(local_error("Drop between 1 and 32 files or folders."));
+        }
+        let mut has_directory = false;
+        for path in &staged.paths {
+            let meta = std::fs::symlink_metadata(path)
+                .map_err(|_| local_error("A dropped item is unavailable."))?;
+            if meta.file_type().is_symlink() {
+                return Err(AppError::new(
+                    ErrorCode::FilePolicy,
+                    "Symbolic links cannot be uploaded via drag-and-drop.",
+                ));
+            }
+            if meta.file_type().is_dir() {
+                has_directory = true;
+            } else if !meta.file_type().is_file() {
+                return Err(AppError::new(
+                    ErrorCode::FilePolicy,
+                    "Only regular files and directories can be dropped to upload.",
+                ));
+            }
+        }
+        if has_directory {
+            let mut roots = Vec::with_capacity(staged.paths.len());
+            let mut views = Vec::with_capacity(staged.paths.len());
+            for path in staged.paths {
+                let meta = std::fs::symlink_metadata(&path)
+                    .map_err(|_| local_error("A dropped item is unavailable."))?;
+                let name = path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| {
+                        local_error("A dropped item name cannot be represented losslessly.")
+                    })?
+                    .to_owned();
+                ubgops_sftp::validate_child_name(&name)?;
+                if meta.file_type().is_dir() {
+                    let directory = ubgops_sftp::open_local_directory(path)?;
+                    views.push(LocalSelectionItem {
+                        display_name: ubgops_sftp::display_name(&name),
+                        size_bytes: None,
+                    });
+                    roots.push(LocalUploadRoot::Directory { name, directory });
+                } else {
+                    let item = ubgops_sftp::open_local_source(path, name.clone())?;
+                    views.push(LocalSelectionItem {
+                        display_name: ubgops_sftp::display_name(&name),
+                        size_bytes: Some(item.size.to_string()),
+                    });
+                    roots.push(LocalUploadRoot::File(item));
+                }
+            }
+            return self
+                .insert(
+                    LocalGrantKind::UploadTree,
+                    views,
+                    GrantValue::UploadTree(roots),
+                    scope,
+                )?
+                .ok_or_else(|| local_error("Could not create upload grant from dropped items."));
         }
         let mut items = Vec::with_capacity(staged.paths.len());
         let mut views = Vec::with_capacity(staged.paths.len());
         for path in staged.paths {
-            let meta = std::fs::symlink_metadata(&path)
-                .map_err(|_| local_error("A dropped file is unavailable."))?;
-            if meta.file_type().is_dir() {
-                return Err(AppError::new(
-                    ErrorCode::FilePolicy,
-                    "Folder drag-and-drop is not supported yet; drop regular files to upload.",
-                ));
-            }
             let name = path
                 .file_name()
                 .and_then(|value| value.to_str())
@@ -373,6 +469,35 @@ impl LocalAccessService {
         Ok(())
     }
 
+    pub fn peek_upload_any(
+        &self,
+        id: LocalGrantId,
+        scope: GrantScope,
+    ) -> Result<UploadGrant, AppError> {
+        match self.peek(id, scope)? {
+            GrantValue::Upload(items) => Ok(UploadGrant::Files(items)),
+            GrantValue::UploadTree(roots) => Ok(UploadGrant::Tree(roots)),
+            GrantValue::DownloadDirectory(_) => {
+                Err(local_error("The local grant has the wrong scope."))
+            }
+        }
+    }
+
+    pub fn consume_upload_any(
+        &self,
+        id: LocalGrantId,
+        scope: GrantScope,
+    ) -> Result<UploadGrant, AppError> {
+        match self.consume(id, scope)? {
+            GrantValue::Upload(items) => Ok(UploadGrant::Files(items)),
+            GrantValue::UploadTree(roots) => Ok(UploadGrant::Tree(roots)),
+            GrantValue::DownloadDirectory(_) => {
+                Err(local_error("The local grant has the wrong scope."))
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn peek_upload(
         &self,
         id: LocalGrantId,
@@ -395,6 +520,7 @@ impl LocalAccessService {
         }
     }
 
+    #[cfg(test)]
     pub fn consume_upload(
         &self,
         id: LocalGrantId,
@@ -518,6 +644,7 @@ impl LocalAccessService {
         }
         Ok(match &grant.value {
             GrantValue::Upload(items) => GrantValue::Upload(items.clone()),
+            GrantValue::UploadTree(roots) => GrantValue::UploadTree(roots.clone()),
             GrantValue::DownloadDirectory(directory) => {
                 GrantValue::DownloadDirectory(directory.clone())
             }
@@ -929,12 +1056,14 @@ mod tests {
     }
 
     #[test]
-    fn drag_drop_stage_claim_rejects_directories_and_enforces_one_shot_and_peek() {
+    fn drag_drop_stage_claim_supports_folders_mixed_items_and_enforces_one_shot_and_peek() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("release.txt");
         std::fs::write(&file, b"payload").unwrap();
         let subdir = dir.path().join("folder");
         std::fs::create_dir(&subdir).unwrap();
+        let subdir2 = dir.path().join("folder-b");
+        std::fs::create_dir(&subdir2).unwrap();
         let scope = GrantScope {
             host_id: HostId::new(),
             host_session_id: HostSessionId::new(),
@@ -942,17 +1071,38 @@ mod tests {
         };
         let service = LocalAccessService::default();
 
-        // Directory drop yields friendly non-destructive FilePolicy error.
-        let (dir_drop, names) = service.stage_drag_drop(vec![subdir]).unwrap();
+        // Single directory drop yields UploadTree grant.
+        let (dir_drop, names) = service.stage_drag_drop(vec![subdir.clone()]).unwrap();
         assert_eq!(names, vec!["folder"]);
-        let err = service.claim_drag_drop_upload(dir_drop, scope).unwrap_err();
-        assert_eq!(err.code, ErrorCode::FilePolicy);
-        assert!(err.message.contains("Folder drag-and-drop"));
+        let dir_grant = service.claim_drag_drop_upload(dir_drop, scope).unwrap();
+        assert_eq!(dir_grant.kind, LocalGrantKind::UploadTree);
+        assert!(matches!(
+            service.peek_upload_any(dir_grant.id, scope).unwrap(),
+            UploadGrant::Tree(roots) if roots.len() == 1
+        ));
+        assert!(matches!(
+            service.consume_upload_any(dir_grant.id, scope).unwrap(),
+            UploadGrant::Tree(roots) if roots.len() == 1
+        ));
 
-        // Regular file drop succeeds, is one-shot on drop_id, and supports peek + consume.
+        // Multiple folders + file (mixed drop) yields UploadTree grant.
+        let (mixed_drop, names) = service
+            .stage_drag_drop(vec![subdir, subdir2, file.clone()])
+            .unwrap();
+        assert_eq!(names, vec!["folder", "folder-b", "release.txt"]);
+        let mixed_grant = service.claim_drag_drop_upload(mixed_drop, scope).unwrap();
+        assert_eq!(mixed_grant.kind, LocalGrantKind::UploadTree);
+        assert_eq!(mixed_grant.items.len(), 3);
+        assert!(matches!(
+            service.consume_upload_any(mixed_grant.id, scope).unwrap(),
+            UploadGrant::Tree(roots) if roots.len() == 3
+        ));
+
+        // Regular file drop succeeds as UploadFiles, is one-shot on drop_id, and supports peek + consume.
         let (file_drop, names) = service.stage_drag_drop(vec![file]).unwrap();
         assert_eq!(names, vec!["release.txt"]);
         let grant = service.claim_drag_drop_upload(file_drop, scope).unwrap();
+        assert_eq!(grant.kind, LocalGrantKind::UploadFiles);
         assert_eq!(grant.items.len(), 1);
         assert_eq!(grant.items[0].display_name, "release.txt");
         assert_eq!(
@@ -978,6 +1128,37 @@ mod tests {
         assert_eq!(
             service.pending_drops.lock().unwrap().len(),
             PENDING_DROP_CAP
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drag_drop_rejects_windows_reparse_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "mklink /J failed");
+        let scope = GrantScope {
+            host_id: HostId::new(),
+            host_session_id: HostSessionId::new(),
+            sftp_session_id: SftpSessionId::new(),
+        };
+        let service = LocalAccessService::default();
+        let (drop_id, _) = service.stage_drag_drop(vec![link]).unwrap();
+        assert_eq!(
+            service
+                .claim_drag_drop_upload(drop_id, scope)
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
         );
     }
 }

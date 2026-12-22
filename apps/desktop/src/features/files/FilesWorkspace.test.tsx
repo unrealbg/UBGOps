@@ -24,6 +24,7 @@ vi.mock('../../api/client', async (original) => ({
   hostApi: { session: vi.fn() },
   filesApi: {
     open: vi.fn(), list: vi.fn(), properties: vi.fn(), chooseUploadFiles: vi.fn(),
+    chooseUploadFolder: vi.fn(),
     openText: vi.fn(), openReadOnly: vi.fn(), cancelReadOnlyOpen: vi.fn(),
     planTextSave: vi.fn(), discardTextDocument: vi.fn(),
     chooseDownloadDirectory: vi.fn(),
@@ -1098,12 +1099,12 @@ describe('Files workspace boundaries', () => {
     expect(screen.getByRole('checkbox', { name: 'Select a.txt' })).toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'Select b.txt' })).toBeChecked();
 
-    // Right-clicking directory replaces selection and shows directory-only items (no Download folder in PR 1).
+    // Right-clicking directory replaces selection and exposes Download folder… as of PR 2b.
     fireEvent.contextMenu(screen.getByRole('button', { name: 'logs' }).closest('tr')!, { clientX: 60, clientY: 60 });
     const dirMenu = await screen.findByRole('menu', { name: 'Entry actions' });
     expect(within(dirMenu).getByRole('menuitem', { name: 'Open' })).toBeVisible();
     expect(within(dirMenu).getByRole('menuitem', { name: 'Delete' })).toBeVisible();
-    expect(within(dirMenu).queryByRole('menuitem', { name: /Download/i })).toBeNull();
+    expect(within(dirMenu).getByRole('menuitem', { name: 'Download folder…' })).toBeVisible();
     expect(screen.getByRole('checkbox', { name: 'Select logs' })).toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'Select a.txt' })).not.toBeChecked();
   });
@@ -1719,5 +1720,283 @@ describe('Files workspace boundaries', () => {
     await userEvent.click(await screen.findByRole('menuitem', { name: 'Properties' }));
     const fileDialog = await screen.findByRole('dialog', { name: 'Remote properties' });
     expect(fileDialog).toHaveTextContent('rw-r--r-- (0644)');
+  });
+
+  it('auto-executes small zero-conflict folder upload and requires summary approval above threshold', async () => {
+    const folderGrant = {
+      id: 'grant-folder',
+      kind: 'uploadTree' as const,
+      items: [{ displayName: 'bundle', sizeBytes: null }],
+      expiresAt: '2026-10-01T20:00:00Z',
+    };
+    const smallPlan: FileOperationPlan = {
+      id: 'plan-tree-small',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      kind: 'uploadTree',
+      risk: 'moderate',
+      conflictPolicy: 'skip',
+      items: [
+        {
+          sourceDisplay: 'bundle',
+          destinationDisplay: '/srv/test/bundle',
+          sizeBytes: '1024',
+          action: 'createNew',
+          hasConflict: false,
+        },
+      ],
+      treeSummary: {
+        rootDisplay: 'bundle',
+        destinationDisplay: '/srv/test/bundle',
+        totalDirectories: 2,
+        totalFiles: 5,
+        totalBytes: '1024',
+        conflictCount: 0,
+        skippedCount: 0,
+      },
+      expiresAt: '2026-10-01T20:00:00Z',
+    };
+    const largeByFilesPlan: FileOperationPlan = {
+      ...smallPlan,
+      id: 'plan-tree-large-files',
+      treeSummary: {
+        ...smallPlan.treeSummary!,
+        totalFiles: 26,
+        totalBytes: '2048',
+      },
+    };
+    const largeByBytesPlan: FileOperationPlan = {
+      ...smallPlan,
+      id: 'plan-tree-large-bytes',
+      treeSummary: {
+        ...smallPlan.treeSummary!,
+        totalFiles: 2,
+        totalBytes: String(51 * 1024 * 1024),
+      },
+    };
+
+    vi.mocked(filesApi.chooseUploadFolder).mockResolvedValue(folderGrant);
+    vi.mocked(filesApi.planUpload).mockResolvedValueOnce(smallPlan);
+    vi.mocked(filesApi.execute).mockResolvedValue([]);
+
+    renderFiles();
+    await screen.findByDisplayValue('/home/test');
+    await userEvent.click(screen.getByRole('button', { name: 'Upload folder…' }));
+    await waitFor(() =>
+      expect(filesApi.execute).toHaveBeenCalledExactlyOnceWith(session, 'plan-tree-small'),
+    );
+    expect(screen.queryByRole('dialog', { name: 'Approve file operation' })).not.toBeInTheDocument();
+
+    // Above 25 files -> summary approval modal
+    vi.mocked(filesApi.planUpload).mockResolvedValueOnce(largeByFilesPlan);
+    await userEvent.click(screen.getByRole('button', { name: 'Upload folder…' }));
+    const filesDialog = await screen.findByRole('dialog', { name: 'Approve file operation' });
+    const filesSummary = within(filesDialog).getByTestId('files-tree-summary');
+    expect(filesSummary).toHaveTextContent('bundle');
+    expect(filesSummary).toHaveTextContent('26');
+    expect(filesSummary).toHaveTextContent('/srv/test/bundle');
+    await userEvent.click(within(filesDialog).getByRole('button', { name: 'Approve and execute' }));
+    await waitFor(() =>
+      expect(filesApi.execute).toHaveBeenCalledWith(session, 'plan-tree-large-files'),
+    );
+
+    // Above 50 MiB -> summary approval modal
+    vi.mocked(filesApi.planUpload).mockResolvedValueOnce(largeByBytesPlan);
+    await userEvent.click(screen.getByRole('button', { name: 'Upload folder…' }));
+    const bytesDialog = await screen.findByRole('dialog', { name: 'Approve file operation' });
+    expect(within(bytesDialog).getByTestId('files-tree-summary')).toHaveTextContent('51.0 MiB');
+    await userEvent.click(within(bytesDialog).getByRole('button', { name: 'Approve and execute' }));
+    await waitFor(() =>
+      expect(filesApi.execute).toHaveBeenCalledWith(session, 'plan-tree-large-bytes'),
+    );
+  });
+
+  it('supports inline Replace re-planning for folder conflicts without re-opening picker', async () => {
+    const folderGrant = {
+      id: 'grant-folder-conflict',
+      kind: 'uploadTree' as const,
+      items: [{ displayName: 'site', sizeBytes: null }],
+      expiresAt: '2026-10-01T20:00:00Z',
+    };
+    const skipPlan: FileOperationPlan = {
+      id: 'plan-tree-skip',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      kind: 'uploadTree',
+      risk: 'moderate',
+      conflictPolicy: 'skip',
+      items: [
+        {
+          sourceDisplay: 'site/index.html',
+          destinationDisplay: '/srv/test/site/index.html',
+          sizeBytes: '42',
+          action: 'skip',
+          hasConflict: true,
+        },
+      ],
+      treeSummary: {
+        rootDisplay: 'site',
+        destinationDisplay: '/srv/test/site',
+        totalDirectories: 1,
+        totalFiles: 1,
+        totalBytes: '42',
+        conflictCount: 1,
+        skippedCount: 1,
+      },
+      expiresAt: '2026-10-01T20:00:00Z',
+    };
+    const replacePlan: FileOperationPlan = {
+      ...skipPlan,
+      id: 'plan-tree-replace',
+      conflictPolicy: 'replace',
+      items: [{ ...skipPlan.items[0]!, action: 'replaceExisting' }],
+      treeSummary: { ...skipPlan.treeSummary!, skippedCount: 0 },
+    };
+
+    vi.mocked(filesApi.chooseUploadFolder).mockResolvedValue(folderGrant);
+    vi.mocked(filesApi.planUpload)
+      .mockResolvedValueOnce(skipPlan)
+      .mockResolvedValueOnce(replacePlan);
+    vi.mocked(filesApi.discardPlan).mockResolvedValue();
+    vi.mocked(filesApi.discardGrant).mockResolvedValue();
+    vi.mocked(filesApi.execute).mockResolvedValue([]);
+
+    renderFiles();
+    await screen.findByDisplayValue('/home/test');
+    await userEvent.click(screen.getByRole('button', { name: 'Upload folder…' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Approve file operation' });
+    const select = within(dialog).getByLabelText('Conflict resolution');
+    await userEvent.selectOptions(select, 'replace');
+    await waitFor(() =>
+      expect(filesApi.planUpload).toHaveBeenLastCalledWith(
+        session,
+        'grant-folder-conflict',
+        '/home/test',
+        'replace',
+        true,
+      ),
+    );
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Approve and execute' })).toBeEnabled());
+    expect(filesApi.chooseUploadFolder).toHaveBeenCalledTimes(1);
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Approve and execute' }));
+    await waitFor(() =>
+      expect(filesApi.execute).toHaveBeenCalledWith(session, 'plan-tree-replace'),
+    );
+  });
+
+  it('exposes Download folder… on directory rows and enables Download selected… for directories', async () => {
+    vi.mocked(filesApi.list).mockResolvedValue({
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      path: '/srv/test',
+      partial: false,
+      entryCap: 5000,
+      entries: [
+        {
+          name: 'releases',
+          displayName: 'releases',
+          path: '/srv/test/releases',
+          kind: 'directory',
+          sizeBytes: null,
+          modifiedAt: null,
+          permissions: 'drwxr-xr-x',
+          uid: 0,
+          gid: 0,
+        },
+      ],
+    });
+    vi.mocked(filesApi.chooseDownloadDirectory).mockResolvedValue({
+      id: 'grant-dl',
+      kind: 'downloadDirectory',
+      items: [{ displayName: 'D:\\tmp', sizeBytes: null }],
+      expiresAt: '2026-10-01T20:00:00Z',
+    });
+    vi.mocked(filesApi.planDownload).mockResolvedValue({
+      id: 'plan-dl-tree',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      kind: 'downloadTree',
+      risk: 'moderate',
+      conflictPolicy: 'skip',
+      items: [
+        {
+          sourceDisplay: 'releases',
+          destinationDisplay: 'D:\\tmp\\releases',
+          sizeBytes: '128',
+          action: 'createNew',
+          hasConflict: false,
+        },
+      ],
+      treeSummary: {
+        rootDisplay: 'releases',
+        destinationDisplay: 'D:\\tmp',
+        totalDirectories: 1,
+        totalFiles: 1,
+        totalBytes: '128',
+        conflictCount: 0,
+        skippedCount: 0,
+      },
+      expiresAt: '2026-10-01T20:00:00Z',
+    });
+    vi.mocked(filesApi.execute).mockResolvedValue([]);
+
+    renderFiles();
+    await screen.findByText('releases');
+    const downloadButton = screen.getByRole('button', { name: 'Download selected…' });
+    expect(downloadButton).toBeDisabled();
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Select releases' }));
+    expect(downloadButton).toBeEnabled();
+
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'releases' }).closest('tr')!);
+    await userEvent.click(await screen.findByRole('menuitem', { name: 'Download folder…' }));
+    await waitFor(() =>
+      expect(filesApi.planDownload).toHaveBeenCalledWith(
+        session,
+        'grant-dl',
+        ['/srv/test/releases'],
+        'skip',
+        true,
+      ),
+    );
+    await waitFor(() => expect(filesApi.execute).toHaveBeenCalledWith(session, 'plan-dl-tree'));
+  });
+
+  it('renders aggregate folder progress and supports Cancel in the compact transfer strip', async () => {
+    vi.mocked(filesApi.transfers).mockResolvedValue([
+      {
+        id: 'tree-job-1',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload',
+        sourceDisplay: 'assets',
+        destinationDisplay: '/srv/test/assets',
+        state: 'transferring',
+        confirmedBytes: '512',
+        totalBytes: '1024',
+        completedFiles: 3,
+        totalFiles: 14,
+        currentItemDisplay: 'sub/file.txt',
+        error: null,
+        retryable: false,
+      },
+    ]);
+    vi.mocked(filesApi.cancel).mockResolvedValue();
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace host={host} visible presentation="compact" onShowOverview={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    const strip = await screen.findByTestId('files-transfer-strip');
+    expect(strip).toHaveTextContent('assets (3 / 14 files · sub/file.txt)');
+    expect(strip).toHaveTextContent('50%');
+    await userEvent.click(within(strip).getByRole('button', { name: 'Cancel assets' }));
+    await waitFor(() => expect(filesApi.cancel).toHaveBeenCalledExactlyOnceWith(session, 'tree-job-1'));
   });
 });

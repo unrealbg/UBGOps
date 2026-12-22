@@ -128,6 +128,7 @@ impl RemoteSession for TestSession {
             ReadOnlyCommand::RootFilesystem=>"Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 8192 4096 4096 50% /\n",
             ReadOnlyCommand::MountedFilesystems=>"Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 8192 4096 4096 50% /\n",
             ReadOnlyCommand::LoggedInUsers=>"",
+            ReadOnlyCommand::LoggedInUsersLoginctl=>"",
             ReadOnlyCommand::EstablishedConnections=>"",
             ReadOnlyCommand::CpuStat => {
                 let sample = self.monitor_counter.fetch_add(1, Ordering::SeqCst) as u64;
@@ -5303,4 +5304,321 @@ async fn plan_and_execute_create_file_records_low_risk_audit_event() {
     assert_eq!(create_event.host, host.id);
     assert_eq!(create_event.operation.risk, OperationRisk::Low);
     assert_eq!(create_event.outcome, AuditOutcome::Success);
+}
+
+#[tokio::test]
+async fn plan_and_execute_tree_transfers_record_moderate_risk_audit_events() {
+    struct TreeAuditClient {
+        info: SftpSessionInfo,
+        dirs: std::sync::Mutex<std::collections::HashSet<String>>,
+        files: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        staging: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl ubgops_sftp::SftpClient for TreeAuditClient {
+        fn info(&self) -> SftpSessionInfo {
+            self.info.clone()
+        }
+        async fn list(
+            &self,
+            path: &str,
+            _: CancellationToken,
+        ) -> Result<DirectoryListing, AppError> {
+            let prefix = format!("{}/", path.trim_end_matches('/'));
+            let mut entries = Vec::new();
+            for d in self.dirs.lock().unwrap().iter() {
+                if let Some(rest) = d.strip_prefix(&prefix)
+                    && !rest.is_empty()
+                    && !rest.contains('/')
+                {
+                    entries.push(RemoteEntry {
+                        name: rest.into(),
+                        display_name: rest.into(),
+                        path: d.clone(),
+                        kind: RemoteEntryKind::Directory,
+                        size_bytes: None,
+                        modified_at: None,
+                        permissions: Some("0755".into()),
+                        uid: None,
+                        gid: None,
+                    });
+                }
+            }
+            for (f, data) in self.files.lock().unwrap().iter() {
+                if let Some(rest) = f.strip_prefix(&prefix)
+                    && !rest.is_empty()
+                    && !rest.contains('/')
+                {
+                    entries.push(RemoteEntry {
+                        name: rest.into(),
+                        display_name: rest.into(),
+                        path: f.clone(),
+                        kind: RemoteEntryKind::File,
+                        size_bytes: Some(data.len().to_string()),
+                        modified_at: Some("2023-11-14T22:13:20+00:00".into()),
+                        permissions: Some("0644".into()),
+                        uid: None,
+                        gid: None,
+                    });
+                }
+            }
+            Ok(DirectoryListing {
+                host_id: self.info.host_id,
+                host_session_id: self.info.host_session_id,
+                sftp_session_id: self.info.id,
+                path: path.into(),
+                entries,
+                partial: false,
+                entry_cap: 5_000,
+            })
+        }
+        async fn stat(&self, path: &str) -> Result<RemoteEntry, AppError> {
+            let name = path.rsplit_once('/').map_or(path, |(_, n)| n);
+            if self.dirs.lock().unwrap().contains(path) {
+                return Ok(RemoteEntry {
+                    name: name.into(),
+                    display_name: name.into(),
+                    path: path.into(),
+                    kind: RemoteEntryKind::Directory,
+                    size_bytes: None,
+                    modified_at: None,
+                    permissions: Some("0755".into()),
+                    uid: None,
+                    gid: None,
+                });
+            }
+            if let Some(data) = self.files.lock().unwrap().get(path) {
+                return Ok(RemoteEntry {
+                    name: name.into(),
+                    display_name: name.into(),
+                    path: path.into(),
+                    kind: RemoteEntryKind::File,
+                    size_bytes: Some(data.len().to_string()),
+                    modified_at: Some("2023-11-14T22:13:20+00:00".into()),
+                    permissions: Some("0644".into()),
+                    uid: None,
+                    gid: None,
+                });
+            }
+            Err(AppError::new(ErrorCode::NotFound, "Not found"))
+        }
+        async fn identity(
+            &self,
+            path: &str,
+        ) -> Result<Option<ubgops_sftp::EntryIdentity>, AppError> {
+            if self.dirs.lock().unwrap().contains(path) {
+                return Ok(Some(ubgops_sftp::EntryIdentity {
+                    kind: RemoteEntryKind::Directory,
+                    size: None,
+                    modified: None,
+                }));
+            }
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .get(path)
+                .map(|d| ubgops_sftp::EntryIdentity {
+                    kind: RemoteEntryKind::File,
+                    size: Some(d.len() as u64),
+                    modified: Some(1_700_000_000),
+                }))
+        }
+        async fn create_dir(&self, path: &str) -> Result<(), AppError> {
+            self.dirs.lock().unwrap().insert(path.into());
+            Ok(())
+        }
+        async fn prepare_upload_permissions(
+            &self,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn remove_file(&self, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn remove_dir(&self, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn rename_noclobber(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn upload_staged(
+            &self,
+            reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+            staging: &str,
+            ownership: ubgops_sftp::StagingOwnership,
+            _: CancellationToken,
+            progress: ubgops_sftp::Progress,
+        ) -> ubgops_sftp::StagedUploadResult {
+            ownership.mark_owned();
+            let mut bytes = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(reader, &mut bytes)
+                .await
+                .unwrap();
+            let len = bytes.len() as u64;
+            progress(len);
+            self.staging.lock().unwrap().insert(staging.into(), bytes);
+            Ok(len)
+        }
+        async fn download(
+            &self,
+            remote: &str,
+            writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+            _: CancellationToken,
+            progress: ubgops_sftp::Progress,
+        ) -> Result<u64, AppError> {
+            let bytes = self.files.lock().unwrap().get(remote).cloned().unwrap();
+            tokio::io::AsyncWriteExt::write_all(writer, &bytes)
+                .await
+                .unwrap();
+            let len = bytes.len() as u64;
+            progress(len);
+            Ok(len)
+        }
+        async fn commit_new(&self, staging: &str, destination: &str) -> Result<(), AppError> {
+            let bytes = self.staging.lock().unwrap().remove(staging).unwrap();
+            self.files.lock().unwrap().insert(destination.into(), bytes);
+            Ok(())
+        }
+        async fn commit_replace(&self, staging: &str, destination: &str) -> Result<(), AppError> {
+            let bytes = self.staging.lock().unwrap().remove(staging).unwrap();
+            self.files.lock().unwrap().insert(destination.into(), bytes);
+            Ok(())
+        }
+        async fn remove_owned_staging(
+            &self,
+            staging: &str,
+        ) -> Result<ubgops_sftp::StagingCleanup, AppError> {
+            self.staging.lock().unwrap().remove(staging);
+            Ok(ubgops_sftp::StagingCleanup::Removed)
+        }
+        async fn close(&self) {}
+    }
+
+    let (profile, app, _) = setup(false);
+    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    app.connect_host(host.id).await.unwrap();
+    let slot = app.slot(host.id).await;
+    let host_session_id = slot.data.lock().await.connection_id.unwrap();
+    let sftp_session_id = SftpSessionId::new();
+    let client = Arc::new(TreeAuditClient {
+        info: SftpSessionInfo {
+            id: sftp_session_id,
+            host_id: host.id,
+            host_session_id,
+            protocol_version: 3,
+            extensions: vec![
+                SftpExtension {
+                    name: "hardlink@openssh.com".into(),
+                    version: "1".into(),
+                },
+                SftpExtension {
+                    name: "posix-rename@openssh.com".into(),
+                    version: "1".into(),
+                },
+            ],
+            limits: SftpLimits {
+                max_packet_bytes: None,
+                max_read_bytes: None,
+                max_write_bytes: None,
+                max_open_handles: None,
+                client_chunk_bytes: "65536".into(),
+                listing_entry_cap: 5_000,
+            },
+            root_path: "/srv/test".into(),
+            observation_revision: 0,
+        },
+        dirs: std::sync::Mutex::new(std::collections::HashSet::from(["/srv/test".into()])),
+        files: std::sync::Mutex::new(std::collections::HashMap::new()),
+        staging: std::sync::Mutex::new(std::collections::HashMap::new()),
+    });
+    app.sftp_sessions
+        .lock()
+        .await
+        .insert(host.id, client.clone());
+
+    let local_src = tempfile::tempdir().unwrap();
+    let folder = local_src.path().join("audit-pkg");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("hello.txt"), b"audit").unwrap();
+    let up_plan = app
+        .plan_upload_tree(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            vec![ubgops_sftp::LocalUploadRoot::Directory {
+                name: "audit-pkg".into(),
+                directory: ubgops_sftp::open_local_directory(folder).unwrap(),
+            }],
+            "/srv/test".into(),
+            ConflictPolicy::Skip,
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_plan.kind, ubgops_model::FileOperationKind::UploadTree);
+    let up_jobs = app
+        .execute_file_plan(host.id, host_session_id, sftp_session_id, up_plan.id)
+        .await
+        .expect("UploadTree must not fail audit risk classification");
+    assert_eq!(up_jobs.len(), 1);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while app
+            .list_transfers(Some(host.id))
+            .iter()
+            .any(|j| j.id == up_jobs[0].id && j.state != TransferState::Completed)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let local_dst = tempfile::tempdir().unwrap();
+    let dl_plan = app
+        .plan_download(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            vec!["/srv/test/audit-pkg".into()],
+            ubgops_sftp::open_local_directory(local_dst.path().to_path_buf()).unwrap(),
+            ConflictPolicy::Skip,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dl_plan.kind, ubgops_model::FileOperationKind::DownloadTree);
+    let dl_jobs = app
+        .execute_file_plan(host.id, host_session_id, sftp_session_id, dl_plan.id)
+        .await
+        .expect("DownloadTree must not fail audit risk classification");
+    assert_eq!(dl_jobs.len(), 1);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while app
+            .list_transfers(Some(host.id))
+            .iter()
+            .any(|j| j.id == dl_jobs[0].id && j.state != TransferState::Completed)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let contents = std::fs::read_to_string(profile.path().join("audit.jsonl")).unwrap();
+    let events: Vec<ubgops_audit::AuditEvent> = contents
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for kind in ["file.upload_tree", "file.download_tree"] {
+        let ev = events
+            .iter()
+            .find(|event| event.operation.kind == kind)
+            .unwrap_or_else(|| panic!("missing audit event {kind}"));
+        assert_eq!(ev.host, host.id);
+        assert_eq!(ev.operation.risk, OperationRisk::Moderate);
+        assert_eq!(ev.outcome, AuditOutcome::Success);
+    }
 }

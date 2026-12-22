@@ -5997,3 +5997,26 @@ dialog.modal:has(.save-review-diff-shell) {
   font-size: 10.5px;
   font-weight: 600;
 }
+
+.files-tree-summary {
+  margin: 8px 0 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  font-size: 12px;
+}
+
+.files-tree-summary dt {
+  color: var(--muted);
+}
+
+.files-tree-summary dd {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

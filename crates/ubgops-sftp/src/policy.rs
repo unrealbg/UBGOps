@@ -1,25 +1,52 @@
 use crate::{
     EditorRevision, EntryIdentity, SftpClient, display_name, encode_text, join_remote,
-    validate_child_name, validate_remote_path, validate_windows_file_name,
+    parent_remote, validate_child_name, validate_remote_path, validate_windows_file_name,
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Write as _,
     fs::File,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
 use ubgops_model::{
     AppError, ConflictPolicy, EditorDocumentId, ErrorCode, FileOperationKind, FileOperationPlan,
     FilePlanId, FilePlanItem, HostId, HostSessionId, OperationRisk, PlannedDestinationAction,
-    RemoteEntryKind, SftpSessionId, TextNewline,
+    RemoteEntryKind, SftpSessionId, TextNewline, TreePlanSummary,
 };
 
 const PLAN_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const PLAN_CAP: usize = 100;
 const DOCUMENT_LIFETIME: Duration = Duration::from_secs(60 * 60);
+
+pub const MAX_TREE_DEPTH: usize = 16;
+pub const MAX_TREE_ENTRIES: usize = 2_000;
+pub const MAX_TREE_FILES: usize = 1_000;
+pub const MAX_TREE_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_TREE_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_TREE_PLAN_PREVIEW_ITEMS: usize = 50;
+
+#[derive(Clone, Copy, Debug)]
+struct TreeBounds {
+    max_depth: usize,
+    max_entries: usize,
+    max_files: usize,
+    max_total_bytes: u64,
+}
+
+impl Default for TreeBounds {
+    fn default() -> Self {
+        Self {
+            max_depth: MAX_TREE_DEPTH,
+            max_entries: MAX_TREE_ENTRIES,
+            max_files: MAX_TREE_FILES,
+            max_total_bytes: MAX_TREE_TOTAL_BYTES,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ExpiredDocumentTombstone {
@@ -133,6 +160,68 @@ pub enum MutationSpec {
     },
 }
 
+#[derive(Clone, Debug)]
+pub enum LocalUploadRoot {
+    File(LocalItem),
+    Directory {
+        name: String,
+        directory: LocalDirectory,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum LocalUploadTreeSource {
+    SingleFile(LocalItem),
+    UnderDirectory {
+        root_dir: LocalDirectory,
+        relative_segments: Vec<String>,
+        expected_identity: LocalIdentity,
+        expected_size: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct PlannedTreeUploadFile {
+    pub source: LocalUploadTreeSource,
+    pub relative_display: String,
+    pub remote_path: String,
+    pub action: DestinationAction<EntryIdentity>,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlannedUploadTree {
+    pub root_display: String,
+    pub remote_root: String,
+    pub directories: Vec<String>,
+    pub files: Vec<PlannedTreeUploadFile>,
+    pub total_bytes: u64,
+    pub transfer_bytes: u64,
+    pub transfer_files: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlannedTreeDownloadFile {
+    pub remote: RemoteSource,
+    pub relative_dir_segments: Vec<String>,
+    pub file_name: String,
+    pub relative_display: String,
+    pub action: DestinationAction<LocalIdentity>,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlannedDownloadTree {
+    pub root_display: String,
+    pub remote_root: String,
+    pub local_root: LocalDirectory,
+    pub directories: Vec<Vec<String>>,
+    pub files: Vec<PlannedTreeDownloadFile>,
+    pub total_bytes: u64,
+    pub transfer_bytes: u64,
+    pub transfer_files: u32,
+}
+
 #[derive(Clone)]
 pub enum PlanPayload {
     EditorSave {
@@ -147,10 +236,20 @@ pub enum PlanPayload {
         policy: ConflictPolicy,
         items: Vec<PlannedUpload>,
     },
+    UploadTree {
+        client: std::sync::Arc<dyn SftpClient>,
+        policy: ConflictPolicy,
+        tree: PlannedUploadTree,
+    },
     Download {
         client: std::sync::Arc<dyn SftpClient>,
         policy: ConflictPolicy,
         items: Vec<PlannedDownload>,
+    },
+    DownloadTree {
+        client: std::sync::Arc<dyn SftpClient>,
+        policy: ConflictPolicy,
+        tree: PlannedDownloadTree,
     },
     Mutation {
         client: std::sync::Arc<dyn SftpClient>,
@@ -176,6 +275,7 @@ struct PlanInsert {
     risk: OperationRisk,
     conflict_policy: Option<ConflictPolicy>,
     items: Vec<FilePlanItem>,
+    tree_summary: Option<TreePlanSummary>,
     payload: PlanPayload,
     editor_document: Option<EditorDocumentId>,
 }
@@ -709,6 +809,7 @@ impl FilePlanStore {
                 action: None,
                 has_conflict: None,
             }],
+            tree_summary: None,
             payload: PlanPayload::EditorSave {
                 client,
                 path: document.path,
@@ -783,6 +884,571 @@ impl FilePlanStore {
             ));
         }
         Ok(true)
+    }
+
+    pub async fn plan_upload_tree(
+        &self,
+        client: std::sync::Arc<dyn SftpClient>,
+        roots: Vec<LocalUploadRoot>,
+        remote_directory: String,
+        policy: ConflictPolicy,
+        cancel: CancellationToken,
+    ) -> Result<FileOperationPlan, AppError> {
+        self.plan_upload_tree_with_bounds(
+            client,
+            roots,
+            remote_directory,
+            policy,
+            cancel,
+            TreeBounds::default(),
+            MAX_TREE_SCAN_TIMEOUT,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_upload_tree_with_bounds(
+        &self,
+        client: std::sync::Arc<dyn SftpClient>,
+        roots: Vec<LocalUploadRoot>,
+        remote_directory: String,
+        policy: ConflictPolicy,
+        cancel: CancellationToken,
+        bounds: TreeBounds,
+        timeout: Duration,
+    ) -> Result<FileOperationPlan, AppError> {
+        validate_remote_path(&remote_directory)?;
+        if roots.is_empty() {
+            return Err(policy_error("Select at least one file or folder."));
+        }
+        let remote_root_stat = client.stat(&remote_directory).await?;
+        if remote_root_stat.kind != RemoteEntryKind::Directory {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "The remote destination is not a directory.",
+            ));
+        }
+
+        let scan_cancel = cancel.child_token();
+        let remote_dir_for_scan = remote_directory.clone();
+        let result = tokio::time::timeout(timeout, async {
+            let cancel_for_blocking = scan_cancel.clone();
+            let scanned = tokio::task::spawn_blocking(move || {
+                walk_local_upload_roots(roots, &remote_dir_for_scan, bounds, &cancel_for_blocking)
+            })
+            .await
+            .map_err(|_| policy_error("The local folder scan task failed."))??;
+
+            let info = client.info();
+            let mut existing_remote_dirs: HashSet<String> = HashSet::new();
+            existing_remote_dirs.insert(normalize_remote_dir(&remote_directory));
+            for dir_path in &scanned.directories {
+                if scan_cancel.is_cancelled() {
+                    return Err(AppError::new(
+                        ErrorCode::Cancelled,
+                        "The folder scan was cancelled.",
+                    ));
+                }
+                let parent = normalize_remote_dir(&parent_remote(dir_path)?);
+                if existing_remote_dirs.contains(&parent)
+                    && let Some(existing) = client.identity(dir_path).await?
+                {
+                    if existing.kind != RemoteEntryKind::Directory {
+                        return Err(AppError::new(
+                            ErrorCode::Conflict,
+                            "A remote file or symlink already exists where a directory is planned.",
+                        ));
+                    }
+                    existing_remote_dirs.insert(normalize_remote_dir(dir_path));
+                }
+            }
+
+            let mut planned_remote_paths: HashSet<String> = HashSet::new();
+            let mut files = Vec::with_capacity(scanned.files.len());
+            let mut conflict_count: u32 = 0;
+            let mut skipped_count: u32 = 0;
+            let mut transfer_bytes: u64 = 0;
+            let mut transfer_files: u32 = 0;
+            let mut preview_conflicts: Vec<FilePlanItem> = Vec::new();
+
+            for entry in scanned.files {
+                if scan_cancel.is_cancelled() {
+                    return Err(AppError::new(
+                        ErrorCode::Cancelled,
+                        "The folder scan was cancelled.",
+                    ));
+                }
+                let parent = parent_remote(&entry.remote_path)?;
+                let parent_norm = normalize_remote_dir(&parent);
+                let existing = if existing_remote_dirs.contains(&parent_norm) {
+                    client.identity(&entry.remote_path).await?
+                } else {
+                    None
+                };
+                if let Some(ref ex) = existing
+                    && ex.kind != RemoteEntryKind::File
+                {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "A remote directory or special entry already exists at a planned file destination.",
+                    ));
+                }
+                let (final_remote, action, planned_action, has_conflict) = match (existing, policy)
+                {
+                    (None, _) if supports(&info, "hardlink@openssh.com", "1") => (
+                        entry.remote_path.clone(),
+                        DestinationAction::CreateNew,
+                        PlannedDestinationAction::CreateNew,
+                        false,
+                    ),
+                    (None, _) => {
+                        return Err(policy_error(
+                            "Safe new-file finalization requires hardlink@openssh.com v1.",
+                        ));
+                    }
+                    (Some(_), ConflictPolicy::Skip) => (
+                        entry.remote_path.clone(),
+                        DestinationAction::Skip,
+                        PlannedDestinationAction::Skip,
+                        true,
+                    ),
+                    (Some(_), ConflictPolicy::KeepBoth)
+                        if supports(&info, "hardlink@openssh.com", "1") =>
+                    {
+                        let base_name = entry
+                            .remote_path
+                            .rsplit_once('/')
+                            .map_or(entry.remote_path.as_str(), |(_, n)| n);
+                        let candidate = keep_both_remote_avoiding(
+                            client.as_ref(),
+                            &parent,
+                            base_name,
+                            &planned_remote_paths,
+                        )
+                        .await?;
+                        (
+                            candidate,
+                            DestinationAction::CreateNew,
+                            PlannedDestinationAction::KeepBoth,
+                            true,
+                        )
+                    }
+                    (Some(_), ConflictPolicy::KeepBoth) => {
+                        return Err(policy_error(
+                            "Keep both requires hardlink@openssh.com v1 on the server.",
+                        ));
+                    }
+                    (Some(expected), ConflictPolicy::Replace)
+                        if supports(&info, "posix-rename@openssh.com", "1") =>
+                    {
+                        (
+                            entry.remote_path.clone(),
+                            DestinationAction::ReplaceExisting(expected),
+                            PlannedDestinationAction::ReplaceExisting,
+                            true,
+                        )
+                    }
+                    (Some(_), ConflictPolicy::Replace) => {
+                        return Err(policy_error(
+                            "Replace requires posix-rename@openssh.com v1 on the server.",
+                        ));
+                    }
+                };
+                planned_remote_paths.insert(final_remote.clone());
+                if has_conflict {
+                    conflict_count = conflict_count.saturating_add(1);
+                    if matches!(action, DestinationAction::Skip) {
+                        skipped_count = skipped_count.saturating_add(1);
+                    }
+                    if preview_conflicts.len() < MAX_TREE_PLAN_PREVIEW_ITEMS {
+                        preview_conflicts.push(FilePlanItem {
+                            source_display: entry.relative_display.clone(),
+                            destination_display: display_name(&final_remote),
+                            size_bytes: Some(entry.size.to_string()),
+                            action: Some(planned_action),
+                            has_conflict: Some(true),
+                        });
+                    }
+                }
+                if !matches!(action, DestinationAction::Skip) {
+                    transfer_bytes = transfer_bytes
+                        .checked_add(entry.size)
+                        .ok_or_else(|| policy_error("The folder transfer byte total overflowed."))?;
+                    transfer_files = transfer_files.saturating_add(1);
+                }
+                files.push(PlannedTreeUploadFile {
+                    source: entry.source,
+                    relative_display: entry.relative_display,
+                    remote_path: final_remote,
+                    action,
+                    size: entry.size,
+                });
+            }
+
+            let items = if conflict_count > 0 {
+                preview_conflicts
+            } else {
+                vec![FilePlanItem {
+                    source_display: scanned.root_display.clone(),
+                    destination_display: display_name(&scanned.remote_root),
+                    size_bytes: Some(scanned.total_bytes.to_string()),
+                    action: Some(PlannedDestinationAction::CreateNew),
+                    has_conflict: Some(false),
+                }]
+            };
+            let total_directories = u32::try_from(scanned.directories.len()).unwrap_or(u32::MAX);
+            let total_files = u32::try_from(files.len()).unwrap_or(u32::MAX);
+            let summary = TreePlanSummary {
+                root_display: scanned.root_display.clone(),
+                destination_display: display_name(&scanned.remote_root),
+                total_directories,
+                total_files,
+                total_bytes: scanned.total_bytes.to_string(),
+                conflict_count,
+                skipped_count,
+            };
+            let tree = PlannedUploadTree {
+                root_display: scanned.root_display,
+                remote_root: scanned.remote_root,
+                directories: scanned.directories,
+                files,
+                total_bytes: scanned.total_bytes,
+                transfer_bytes,
+                transfer_files,
+            };
+            self.insert_with_summary(
+                info,
+                FileOperationKind::UploadTree,
+                OperationRisk::Moderate,
+                Some(policy),
+                items,
+                Some(summary),
+                PlanPayload::UploadTree {
+                    client,
+                    policy,
+                    tree,
+                },
+            )
+        })
+        .await;
+        match result {
+            Ok(inner) => inner,
+            Err(_) => {
+                scan_cancel.cancel();
+                Err(policy_error(
+                    "Scanning the selected folder timed out after 30 seconds.",
+                ))
+            }
+        }
+    }
+
+    pub async fn plan_download_tree(
+        &self,
+        client: std::sync::Arc<dyn SftpClient>,
+        remote_paths: Vec<String>,
+        local_directory: LocalDirectory,
+        policy: ConflictPolicy,
+        cancel: CancellationToken,
+    ) -> Result<FileOperationPlan, AppError> {
+        self.plan_download_tree_with_bounds(
+            client,
+            remote_paths,
+            local_directory,
+            policy,
+            cancel,
+            TreeBounds::default(),
+            MAX_TREE_SCAN_TIMEOUT,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_download_tree_with_bounds(
+        &self,
+        client: std::sync::Arc<dyn SftpClient>,
+        remote_paths: Vec<String>,
+        local_directory: LocalDirectory,
+        policy: ConflictPolicy,
+        cancel: CancellationToken,
+        bounds: TreeBounds,
+        timeout: Duration,
+    ) -> Result<FileOperationPlan, AppError> {
+        if remote_paths.is_empty() {
+            return Err(policy_error("Select at least one remote file or folder."));
+        }
+        validate_local_directory_handle(&local_directory)?;
+        let scan_cancel = cancel.child_token();
+
+        let result = tokio::time::timeout(timeout, async {
+            let mut top_level_lower: HashSet<String> = HashSet::new();
+            let mut directories: Vec<Vec<String>> = Vec::new();
+            let mut raw_files: Vec<(RemoteSource, Vec<String>, String, String, u64)> = Vec::new();
+            let mut entry_count: usize = 0;
+            let mut file_count: usize = 0;
+            let mut total_bytes: u64 = 0;
+            let mut top_names: Vec<String> = Vec::new();
+            let mut single_remote_root: Option<String> = None;
+
+            for remote_path in &remote_paths {
+                if scan_cancel.is_cancelled() {
+                    return Err(AppError::new(
+                        ErrorCode::Cancelled,
+                        "The remote folder scan was cancelled.",
+                    ));
+                }
+                validate_remote_path(remote_path)?;
+                let stat = client.stat(remote_path).await?;
+                validate_child_name(&stat.name)?;
+                validate_windows_file_name(&stat.name)?;
+                if !top_level_lower.insert(stat.name.to_ascii_lowercase()) {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "Selected entries collide case-insensitively on Windows.",
+                    ));
+                }
+                top_names.push(stat.name.clone());
+                if remote_paths.len() == 1 {
+                    single_remote_root = Some(remote_path.clone());
+                }
+                match stat.kind {
+                    RemoteEntryKind::File => {
+                        entry_count = entry_count.saturating_add(1);
+                        if entry_count > bounds.max_entries {
+                            return Err(policy_error(
+                                "The folder exceeds the 2,000-entry safety limit.",
+                            ));
+                        }
+                        file_count = file_count.saturating_add(1);
+                        if file_count > bounds.max_files {
+                            return Err(policy_error(
+                                "The folder exceeds the 1,000-file safety limit.",
+                            ));
+                        }
+                        let identity = client.identity(remote_path).await?.ok_or_else(|| {
+                            AppError::new(ErrorCode::NotFound, "The remote file no longer exists.")
+                        })?;
+                        let size = identity.size.unwrap_or(0);
+                        total_bytes = total_bytes
+                            .checked_add(size)
+                            .ok_or_else(|| policy_error("The folder total size overflowed."))?;
+                        if total_bytes > bounds.max_total_bytes {
+                            return Err(policy_error(
+                                "The folder exceeds the 2 GiB total transfer limit.",
+                            ));
+                        }
+                        let rel_display = display_name(&stat.name);
+                        raw_files.push((
+                            RemoteSource {
+                                path: remote_path.clone(),
+                                name: stat.name.clone(),
+                                size: identity.size,
+                                identity,
+                            },
+                            Vec::new(),
+                            stat.name,
+                            rel_display,
+                            size,
+                        ));
+                    }
+                    RemoteEntryKind::Directory => {
+                        entry_count = entry_count.saturating_add(1);
+                        if entry_count > bounds.max_entries {
+                            return Err(policy_error(
+                                "The folder exceeds the 2,000-entry safety limit.",
+                            ));
+                        }
+                        let root_segs = vec![stat.name.clone()];
+                        directories.push(root_segs.clone());
+                        let mut stack: Vec<(String, Vec<String>, usize)> =
+                            vec![(remote_path.clone(), root_segs, 0)];
+                        while let Some((cur_remote, cur_segs, depth)) = stack.pop() {
+                            if scan_cancel.is_cancelled() {
+                                return Err(AppError::new(
+                                    ErrorCode::Cancelled,
+                                    "The remote folder scan was cancelled.",
+                                ));
+                            }
+                            let listing = client.list(&cur_remote, scan_cancel.clone()).await?;
+                            if listing.partial {
+                                return Err(policy_error(
+                                    "A remote directory listing was partial and cannot be downloaded recursively.",
+                                ));
+                            }
+                            let mut children = listing.entries;
+                            children.sort_by(|a, b| a.name.cmp(&b.name));
+                            let mut seen_lower: HashSet<String> = HashSet::new();
+                            for child in children {
+                                if matches!(
+                                    child.kind,
+                                    RemoteEntryKind::Symlink
+                                        | RemoteEntryKind::Other
+                                        | RemoteEntryKind::Unknown
+                                ) {
+                                    return Err(policy_error(
+                                        "Symbolic links and special entries cannot be downloaded recursively.",
+                                    ));
+                                }
+                                validate_child_name(&child.name)?;
+                                validate_windows_file_name(&child.name)?;
+                                validate_remote_path(&child.path)?;
+                                if !seen_lower.insert(child.name.to_ascii_lowercase()) {
+                                    return Err(AppError::new(
+                                        ErrorCode::Conflict,
+                                        "Remote directory contains names that collide case-insensitively on Windows.",
+                                    ));
+                                }
+                                match child.kind {
+                                    RemoteEntryKind::Directory => {
+                                        if depth + 1 > bounds.max_depth {
+                                            return Err(policy_error(
+                                                "The folder exceeds the maximum depth of 16 subdirectories.",
+                                            ));
+                                        }
+                                        entry_count = entry_count.saturating_add(1);
+                                        if entry_count > bounds.max_entries {
+                                            return Err(policy_error(
+                                                "The folder exceeds the 2,000-entry safety limit.",
+                                            ));
+                                        }
+                                        let mut next_segs = cur_segs.clone();
+                                        next_segs.push(child.name);
+                                        directories.push(next_segs.clone());
+                                        stack.push((child.path, next_segs, depth + 1));
+                                    }
+                                    RemoteEntryKind::File => {
+                                        entry_count = entry_count.saturating_add(1);
+                                        if entry_count > bounds.max_entries {
+                                            return Err(policy_error(
+                                                "The folder exceeds the 2,000-entry safety limit.",
+                                            ));
+                                        }
+                                        file_count = file_count.saturating_add(1);
+                                        if file_count > bounds.max_files {
+                                            return Err(policy_error(
+                                                "The folder exceeds the 1,000-file safety limit.",
+                                            ));
+                                        }
+                                        let identity =
+                                            remote_entry_identity(client.as_ref(), &child).await?;
+                                        let size = identity.size.unwrap_or(0);
+                                        total_bytes = total_bytes.checked_add(size).ok_or_else(
+                                            || policy_error("The folder total size overflowed."),
+                                        )?;
+                                        if total_bytes > bounds.max_total_bytes {
+                                            return Err(policy_error(
+                                                "The folder exceeds the 2 GiB total transfer limit.",
+                                            ));
+                                        }
+                                        let mut display_segs = cur_segs.clone();
+                                        display_segs.push(child.name.clone());
+                                        let rel_display = display_name(&display_segs.join("/"));
+                                        raw_files.push((
+                                            RemoteSource {
+                                                path: child.path,
+                                                name: child.name.clone(),
+                                                size: identity.size,
+                                                identity,
+                                            },
+                                            cur_segs.clone(),
+                                            child.name,
+                                            rel_display,
+                                            size,
+                                        ));
+                                    }
+                                    _ => {
+                                        return Err(policy_error(
+                                            "Symbolic links and special entries cannot be downloaded recursively.",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(policy_error(
+                            "Symbolic links and special entries cannot be downloaded recursively.",
+                        ));
+                    }
+                }
+            }
+
+            let local_root_for_check = local_directory.clone();
+            let dirs_for_check = directories.clone();
+            let (files, conflict_count, skipped_count, transfer_bytes, transfer_files, preview_conflicts) =
+                tokio::task::spawn_blocking(move || {
+                    check_local_download_conflicts(
+                        &local_root_for_check,
+                        &dirs_for_check,
+                        raw_files,
+                        policy,
+                    )
+                })
+                .await
+                .map_err(|_| policy_error("The local conflict check task failed."))??;
+
+            let root_display = if top_names.len() == 1 {
+                display_name(&top_names[0])
+            } else {
+                format!("{} items", top_names.len())
+            };
+            let remote_root = single_remote_root.unwrap_or_else(|| root_display.clone());
+            let destination_display = display_name(&local_directory.display_name);
+            let items = if conflict_count > 0 {
+                preview_conflicts
+            } else {
+                vec![FilePlanItem {
+                    source_display: root_display.clone(),
+                    destination_display: destination_display.clone(),
+                    size_bytes: Some(total_bytes.to_string()),
+                    action: Some(PlannedDestinationAction::CreateNew),
+                    has_conflict: Some(false),
+                }]
+            };
+            let total_directories = u32::try_from(directories.len()).unwrap_or(u32::MAX);
+            let total_files = u32::try_from(files.len()).unwrap_or(u32::MAX);
+            let summary = TreePlanSummary {
+                root_display: root_display.clone(),
+                destination_display,
+                total_directories,
+                total_files,
+                total_bytes: total_bytes.to_string(),
+                conflict_count,
+                skipped_count,
+            };
+            let tree = PlannedDownloadTree {
+                root_display,
+                remote_root,
+                local_root: local_directory,
+                directories,
+                files,
+                total_bytes,
+                transfer_bytes,
+                transfer_files,
+            };
+            self.insert_with_summary(
+                client.info(),
+                FileOperationKind::DownloadTree,
+                OperationRisk::Moderate,
+                Some(policy),
+                items,
+                Some(summary),
+                PlanPayload::DownloadTree {
+                    client,
+                    policy,
+                    tree,
+                },
+            )
+        })
+        .await;
+        match result {
+            Ok(inner) => inner,
+            Err(_) => {
+                scan_cancel.cancel();
+                Err(policy_error(
+                    "Scanning the selected remote folder timed out after 30 seconds.",
+                ))
+            }
+        }
     }
 
     pub async fn plan_upload(
@@ -1110,6 +1776,20 @@ impl FilePlanStore {
         items: Vec<FilePlanItem>,
         payload: PlanPayload,
     ) -> Result<FileOperationPlan, AppError> {
+        self.insert_with_summary(info, kind, risk, conflict_policy, items, None, payload)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_with_summary(
+        &self,
+        info: ubgops_model::SftpSessionInfo,
+        kind: FileOperationKind,
+        risk: OperationRisk,
+        conflict_policy: Option<ConflictPolicy>,
+        items: Vec<FilePlanItem>,
+        tree_summary: Option<TreePlanSummary>,
+        payload: PlanPayload,
+    ) -> Result<FileOperationPlan, AppError> {
         self.insert_with_id(PlanInsert {
             id: FilePlanId::new(),
             info,
@@ -1117,6 +1797,7 @@ impl FilePlanStore {
             risk,
             conflict_policy,
             items,
+            tree_summary,
             payload,
             editor_document: None,
         })
@@ -1130,6 +1811,7 @@ impl FilePlanStore {
             risk,
             conflict_policy,
             items,
+            tree_summary,
             payload,
             editor_document,
         } = request;
@@ -1143,6 +1825,7 @@ impl FilePlanStore {
             risk,
             conflict_policy,
             items,
+            tree_summary,
             expires_at: (chrono::Utc::now()
                 + chrono::Duration::from_std(self.lifetime)
                     .map_err(|_| policy_error("The file plan lifetime is invalid."))?)
@@ -1280,6 +1963,508 @@ fn supports(info: &ubgops_model::SftpSessionInfo, name: &str, version: &str) -> 
     info.extensions
         .iter()
         .any(|extension| extension.name == name && extension.version == version)
+}
+
+fn normalize_remote_dir(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".into()
+    } else {
+        trimmed.into()
+    }
+}
+
+struct ScannedLocalUpload {
+    root_display: String,
+    remote_root: String,
+    directories: Vec<String>,
+    files: Vec<ScannedLocalFile>,
+    total_bytes: u64,
+}
+
+struct ScannedLocalFile {
+    source: LocalUploadTreeSource,
+    relative_display: String,
+    remote_path: String,
+    size: u64,
+}
+
+fn walk_local_upload_roots(
+    roots: Vec<LocalUploadRoot>,
+    remote_directory: &str,
+    bounds: TreeBounds,
+    cancel: &CancellationToken,
+) -> Result<ScannedLocalUpload, AppError> {
+    let mut top_names: HashSet<String> = HashSet::new();
+    let mut top_display_names: Vec<String> = Vec::new();
+    let mut directories: Vec<String> = Vec::new();
+    let mut files: Vec<ScannedLocalFile> = Vec::new();
+    let mut entry_count: usize = 0;
+    let mut file_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let single_root = roots.len() == 1;
+    let mut single_remote_root: Option<String> = None;
+
+    for root in roots {
+        if cancel.is_cancelled() {
+            return Err(AppError::new(
+                ErrorCode::Cancelled,
+                "The local folder scan was cancelled.",
+            ));
+        }
+        match root {
+            LocalUploadRoot::File(item) => {
+                validate_local_source(&item)?;
+                validate_child_name(&item.display_name)?;
+                if !top_names.insert(item.display_name.clone()) {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "Duplicate top-level item name in selection.",
+                    ));
+                }
+                let remote_path = join_remote(remote_directory, &item.display_name)?;
+                if single_root {
+                    single_remote_root = Some(remote_path.clone());
+                }
+                top_display_names.push(display_name(&item.display_name));
+                entry_count = entry_count.saturating_add(1);
+                if entry_count > bounds.max_entries {
+                    return Err(policy_error(
+                        "The folder exceeds the 2,000-entry safety limit.",
+                    ));
+                }
+                file_count = file_count.saturating_add(1);
+                if file_count > bounds.max_files {
+                    return Err(policy_error(
+                        "The folder exceeds the 1,000-file safety limit.",
+                    ));
+                }
+                total_bytes = total_bytes
+                    .checked_add(item.size)
+                    .ok_or_else(|| policy_error("The folder total size overflowed."))?;
+                if total_bytes > bounds.max_total_bytes {
+                    return Err(policy_error(
+                        "The folder exceeds the 2 GiB total transfer limit.",
+                    ));
+                }
+                let rel_display = display_name(&item.display_name);
+                let size = item.size;
+                files.push(ScannedLocalFile {
+                    source: LocalUploadTreeSource::SingleFile(item),
+                    relative_display: rel_display,
+                    remote_path,
+                    size,
+                });
+            }
+            LocalUploadRoot::Directory { name, directory } => {
+                validate_local_directory_handle(&directory)?;
+                validate_child_name(&name)?;
+                if !top_names.insert(name.clone()) {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "Duplicate top-level folder name in selection.",
+                    ));
+                }
+                let remote_root_dir = join_remote(remote_directory, &name)?;
+                if single_root {
+                    single_remote_root = Some(remote_root_dir.clone());
+                }
+                top_display_names.push(display_name(&name));
+                entry_count = entry_count.saturating_add(1);
+                if entry_count > bounds.max_entries {
+                    return Err(policy_error(
+                        "The folder exceeds the 2,000-entry safety limit.",
+                    ));
+                }
+                directories.push(remote_root_dir.clone());
+                let mut stack: Vec<(PathBuf, Vec<String>, String, usize)> =
+                    vec![(directory.path.clone(), Vec::new(), remote_root_dir, 0)];
+                while let Some((cur_local, rel_segs, cur_remote, depth)) = stack.pop() {
+                    if cancel.is_cancelled() {
+                        return Err(AppError::new(
+                            ErrorCode::Cancelled,
+                            "The local folder scan was cancelled.",
+                        ));
+                    }
+                    let dir_iter = std::fs::read_dir(&cur_local).map_err(|_| {
+                        local_access_error("A selected local directory could not be read.")
+                    })?;
+                    let mut children = Vec::new();
+                    for item in dir_iter {
+                        let entry = item.map_err(|_| {
+                            local_access_error(
+                                "A selected local directory entry could not be read.",
+                            )
+                        })?;
+                        children.push(entry);
+                    }
+                    children.sort_by_key(|entry| entry.file_name());
+                    for entry in children {
+                        if cancel.is_cancelled() {
+                            return Err(AppError::new(
+                                ErrorCode::Cancelled,
+                                "The local folder scan was cancelled.",
+                            ));
+                        }
+                        let entry_path = entry.path();
+                        let meta = std::fs::symlink_metadata(&entry_path).map_err(|_| {
+                            local_access_error("A local entry metadata could not be inspected.")
+                        })?;
+                        if meta.file_type().is_symlink() || is_reparse(&meta) {
+                            return Err(policy_error(
+                                "Symbolic links and reparse points cannot be uploaded recursively.",
+                            ));
+                        }
+                        let child_name = entry
+                            .file_name()
+                            .into_string()
+                            .map_err(|_| policy_error("A local entry name is not valid UTF-8."))?;
+                        validate_child_name(&child_name)?;
+                        let child_remote = join_remote(&cur_remote, &child_name)?;
+                        if meta.file_type().is_dir() {
+                            if depth + 1 > bounds.max_depth {
+                                return Err(policy_error(
+                                    "The folder exceeds the maximum depth of 16 subdirectories.",
+                                ));
+                            }
+                            entry_count = entry_count.saturating_add(1);
+                            if entry_count > bounds.max_entries {
+                                return Err(policy_error(
+                                    "The folder exceeds the 2,000-entry safety limit.",
+                                ));
+                            }
+                            let mut next_segs = rel_segs.clone();
+                            next_segs.push(child_name);
+                            directories.push(child_remote.clone());
+                            stack.push((entry_path, next_segs, child_remote, depth + 1));
+                        } else if meta.file_type().is_file() {
+                            entry_count = entry_count.saturating_add(1);
+                            if entry_count > bounds.max_entries {
+                                return Err(policy_error(
+                                    "The folder exceeds the 2,000-entry safety limit.",
+                                ));
+                            }
+                            file_count = file_count.saturating_add(1);
+                            if file_count > bounds.max_files {
+                                return Err(policy_error(
+                                    "The folder exceeds the 1,000-file safety limit.",
+                                ));
+                            }
+                            let size = meta.len();
+                            total_bytes = total_bytes
+                                .checked_add(size)
+                                .ok_or_else(|| policy_error("The folder total size overflowed."))?;
+                            if total_bytes > bounds.max_total_bytes {
+                                return Err(policy_error(
+                                    "The folder exceeds the 2 GiB total transfer limit.",
+                                ));
+                            }
+                            let handle = open_file_identity_handle(&entry_path)?;
+                            let handle_meta = handle.metadata().map_err(|_| {
+                                local_access_error("A local file identity could not be read.")
+                            })?;
+                            if !handle_meta.file_type().is_file() || is_reparse(&handle_meta) {
+                                return Err(policy_error(
+                                    "A selected local file is not a regular non-reparse file.",
+                                ));
+                            }
+                            let expected_identity = handle_identity(&handle, &handle_meta)?;
+                            let expected_size = expected_identity.size;
+                            drop(handle);
+                            let mut next_segs = rel_segs.clone();
+                            next_segs.push(child_name);
+                            let rel_display = display_name(&next_segs.join("/"));
+                            files.push(ScannedLocalFile {
+                                source: LocalUploadTreeSource::UnderDirectory {
+                                    root_dir: directory.clone(),
+                                    relative_segments: next_segs,
+                                    expected_identity,
+                                    expected_size,
+                                },
+                                relative_display: rel_display,
+                                remote_path: child_remote,
+                                size: expected_size,
+                            });
+                        } else {
+                            return Err(policy_error(
+                                "Special or non-regular local files cannot be uploaded recursively.",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let root_display = if top_display_names.len() == 1 {
+        top_display_names[0].clone()
+    } else {
+        format!("{} items", top_display_names.len())
+    };
+    let remote_root = single_remote_root.unwrap_or_else(|| remote_directory.to_owned());
+    Ok(ScannedLocalUpload {
+        root_display,
+        remote_root,
+        directories,
+        files,
+        total_bytes,
+    })
+}
+
+async fn remote_entry_identity(
+    client: &dyn SftpClient,
+    entry: &ubgops_model::RemoteEntry,
+) -> Result<EntryIdentity, AppError> {
+    let size = entry
+        .size_bytes
+        .as_deref()
+        .and_then(|value| value.parse::<u64>().ok());
+    let modified = entry
+        .modified_at
+        .as_deref()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .and_then(|dt| u32::try_from(dt.timestamp()).ok());
+    if size.is_some() && modified.is_some() {
+        return Ok(EntryIdentity {
+            kind: entry.kind,
+            size,
+            modified,
+        });
+    }
+    client
+        .identity(&entry.path)
+        .await?
+        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "The remote file no longer exists."))
+}
+
+#[allow(clippy::type_complexity)]
+fn check_local_download_conflicts(
+    local_root: &LocalDirectory,
+    directories: &[Vec<String>],
+    raw_files: Vec<(RemoteSource, Vec<String>, String, String, u64)>,
+    policy: ConflictPolicy,
+) -> Result<
+    (
+        Vec<PlannedTreeDownloadFile>,
+        u32,
+        u32,
+        u64,
+        u32,
+        Vec<FilePlanItem>,
+    ),
+    AppError,
+> {
+    validate_local_directory_handle(local_root)?;
+    let mut existing_local_dirs: HashSet<Vec<String>> = HashSet::new();
+    for dir_segs in directories {
+        let parent_exists =
+            dir_segs.len() == 1 || existing_local_dirs.contains(&dir_segs[..dir_segs.len() - 1]);
+        if !parent_exists {
+            continue;
+        }
+        let target = join_local_segments(&local_root.path, dir_segs);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if is_reparse(&meta) || meta.file_type().is_symlink() {
+                    return Err(policy_error(
+                        "A local destination directory is a symlink or reparse point.",
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "A local file already exists where a directory is planned.",
+                    ));
+                }
+                existing_local_dirs.insert(dir_segs.clone());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(local_access_error(
+                    "A local destination directory could not be inspected.",
+                ));
+            }
+        }
+    }
+
+    let mut planned_local_names: HashMap<Vec<String>, HashSet<String>> = HashMap::new();
+    let mut files = Vec::with_capacity(raw_files.len());
+    let mut conflict_count: u32 = 0;
+    let mut skipped_count: u32 = 0;
+    let mut transfer_bytes: u64 = 0;
+    let mut transfer_files: u32 = 0;
+    let mut preview_conflicts: Vec<FilePlanItem> = Vec::new();
+
+    for (remote, rel_dir_segs, file_name, rel_display, size) in raw_files {
+        let parent_exists = rel_dir_segs.is_empty() || existing_local_dirs.contains(&rel_dir_segs);
+        let local_parent = join_local_segments(&local_root.path, &rel_dir_segs);
+        let local_target = local_parent.join(&file_name);
+        let existing = if parent_exists {
+            match std::fs::symlink_metadata(&local_target) {
+                Ok(meta) => {
+                    if is_reparse(&meta) || meta.file_type().is_symlink() {
+                        return Err(policy_error(
+                            "A local destination is a symlink or reparse point.",
+                        ));
+                    }
+                    if meta.file_type().is_dir() {
+                        return Err(AppError::new(
+                            ErrorCode::Conflict,
+                            "A local directory already exists at a planned file destination.",
+                        ));
+                    }
+                    local_identity(&local_target)?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => {
+                    return Err(local_access_error(
+                        "A local destination could not be inspected.",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let used_lower = planned_local_names.entry(rel_dir_segs.clone()).or_default();
+        let (final_name, action, planned_action, has_conflict) = match (existing, policy) {
+            (None, _) => (
+                file_name,
+                DestinationAction::CreateNew,
+                PlannedDestinationAction::CreateNew,
+                false,
+            ),
+            (Some(_), ConflictPolicy::Skip) => (
+                file_name,
+                DestinationAction::Skip,
+                PlannedDestinationAction::Skip,
+                true,
+            ),
+            (Some(_), ConflictPolicy::KeepBoth) => {
+                let candidate = keep_both_local_avoiding(&local_parent, &file_name, used_lower)?;
+                let name = candidate
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| policy_error("The Keep both file name is invalid."))?
+                    .to_owned();
+                (
+                    name,
+                    DestinationAction::CreateNew,
+                    PlannedDestinationAction::KeepBoth,
+                    true,
+                )
+            }
+            (Some(expected), ConflictPolicy::Replace) => (
+                file_name,
+                DestinationAction::ReplaceExisting(expected),
+                PlannedDestinationAction::ReplaceExisting,
+                true,
+            ),
+        };
+        used_lower.insert(final_name.to_ascii_lowercase());
+        if has_conflict {
+            conflict_count = conflict_count.saturating_add(1);
+            if matches!(action, DestinationAction::Skip) {
+                skipped_count = skipped_count.saturating_add(1);
+            }
+            if preview_conflicts.len() < MAX_TREE_PLAN_PREVIEW_ITEMS {
+                preview_conflicts.push(FilePlanItem {
+                    source_display: rel_display.clone(),
+                    destination_display: display_name(
+                        &local_parent.join(&final_name).to_string_lossy(),
+                    ),
+                    size_bytes: Some(size.to_string()),
+                    action: Some(planned_action),
+                    has_conflict: Some(true),
+                });
+            }
+        }
+        if !matches!(action, DestinationAction::Skip) {
+            transfer_bytes = transfer_bytes
+                .checked_add(size)
+                .ok_or_else(|| policy_error("The folder transfer byte total overflowed."))?;
+            transfer_files = transfer_files.saturating_add(1);
+        }
+        files.push(PlannedTreeDownloadFile {
+            remote,
+            relative_dir_segments: rel_dir_segs,
+            file_name: final_name,
+            relative_display: rel_display,
+            action,
+            size,
+        });
+    }
+    Ok((
+        files,
+        conflict_count,
+        skipped_count,
+        transfer_bytes,
+        transfer_files,
+        preview_conflicts,
+    ))
+}
+
+fn join_local_segments(base: &Path, segments: &[String]) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for segment in segments {
+        path.push(segment);
+    }
+    path
+}
+
+pub(crate) fn ensure_non_reparse_local_path(
+    root: &LocalDirectory,
+    relative_segments: &[String],
+) -> Result<PathBuf, AppError> {
+    validate_local_directory_handle(root)?;
+    let mut current = root.path.clone();
+    for segment in relative_segments {
+        validate_child_name(segment)?;
+        current.push(segment);
+        let meta = std::fs::symlink_metadata(&current)
+            .map_err(|_| local_access_error("A local directory segment is unavailable."))?;
+        if meta.file_type().is_symlink() || is_reparse(&meta) {
+            return Err(policy_error(
+                "A local path segment is a symlink or reparse point.",
+            ));
+        }
+    }
+    Ok(current)
+}
+
+pub(crate) fn is_reparse_pub(metadata: &std::fs::Metadata) -> bool {
+    is_reparse(metadata)
+}
+
+async fn keep_both_remote_avoiding(
+    client: &dyn SftpClient,
+    directory: &str,
+    name: &str,
+    taken: &HashSet<String>,
+) -> Result<String, AppError> {
+    let (stem, extension) = split_name(name);
+    for number in 1..=1_000 {
+        let candidate = join_remote(directory, &format!("{stem} ({number}){extension}"))?;
+        if !taken.contains(&candidate) && client.identity(&candidate).await?.is_none() {
+            return Ok(candidate);
+        }
+    }
+    Err(policy_error("No available Keep both name was found."))
+}
+
+fn keep_both_local_avoiding(
+    directory: &Path,
+    name: &str,
+    taken_lower: &HashSet<String>,
+) -> Result<PathBuf, AppError> {
+    let (stem, extension) = split_name(name);
+    for number in 1..=1_000 {
+        let cand_name = format!("{stem} ({number}){extension}");
+        let candidate = directory.join(&cand_name);
+        if !taken_lower.contains(&cand_name.to_ascii_lowercase()) && !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(policy_error("No available Keep both name was found."))
 }
 
 async fn keep_both_remote(
@@ -3174,6 +4359,580 @@ mod tests {
                 .unwrap_err()
                 .code
                 == ErrorCode::FilePolicy
+        );
+    }
+
+    struct TreeMockClient {
+        info: SftpSessionInfo,
+        dirs: Mutex<HashMap<String, Vec<ubgops_model::RemoteEntry>>>,
+        files: Mutex<HashMap<String, Vec<u8>>>,
+        file_identities: Mutex<HashMap<String, EntryIdentity>>,
+        partial_dirs: Mutex<HashSet<String>>,
+    }
+
+    impl TreeMockClient {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                info: SftpSessionInfo {
+                    id: SftpSessionId::new(),
+                    host_id: HostId::new(),
+                    host_session_id: HostSessionId::new(),
+                    protocol_version: 3,
+                    extensions: vec![
+                        ubgops_model::SftpExtension {
+                            name: "hardlink@openssh.com".into(),
+                            version: "1".into(),
+                        },
+                        ubgops_model::SftpExtension {
+                            name: "posix-rename@openssh.com".into(),
+                            version: "1".into(),
+                        },
+                    ],
+                    limits: SftpLimits {
+                        max_packet_bytes: None,
+                        max_read_bytes: None,
+                        max_write_bytes: None,
+                        max_open_handles: None,
+                        client_chunk_bytes: "65536".into(),
+                        listing_entry_cap: 5_000,
+                    },
+                    root_path: "/srv/test".into(),
+                    observation_revision: 0,
+                },
+                dirs: Mutex::new(HashMap::new()),
+                files: Mutex::new(HashMap::new()),
+                file_identities: Mutex::new(HashMap::new()),
+                partial_dirs: Mutex::new(HashSet::new()),
+            })
+        }
+
+        fn add_dir(&self, path: &str, entries: Vec<ubgops_model::RemoteEntry>) {
+            self.dirs.lock().unwrap().insert(path.into(), entries);
+        }
+
+        fn add_file(&self, path: &str, data: Vec<u8>) {
+            let size = data.len() as u64;
+            self.files.lock().unwrap().insert(path.into(), data);
+            self.file_identities.lock().unwrap().insert(
+                path.into(),
+                EntryIdentity {
+                    kind: RemoteEntryKind::File,
+                    size: Some(size),
+                    modified: Some(1_700_000_000),
+                },
+            );
+        }
+    }
+
+    fn remote_entry(
+        parent: &str,
+        name: &str,
+        kind: RemoteEntryKind,
+        size: Option<u64>,
+    ) -> ubgops_model::RemoteEntry {
+        ubgops_model::RemoteEntry {
+            name: name.into(),
+            display_name: name.into(),
+            path: join_remote(parent, name).unwrap(),
+            kind,
+            size_bytes: size.map(|s| s.to_string()),
+            modified_at: chrono::DateTime::from_timestamp(1_700_000_000, 0)
+                .map(|dt| dt.to_rfc3339()),
+            permissions: None,
+            uid: None,
+            gid: None,
+        }
+    }
+
+    #[async_trait]
+    impl SftpClient for TreeMockClient {
+        fn info(&self) -> SftpSessionInfo {
+            self.info.clone()
+        }
+        async fn list(
+            &self,
+            path: &str,
+            _: CancellationToken,
+        ) -> Result<DirectoryListing, AppError> {
+            let entries = self
+                .dirs
+                .lock()
+                .unwrap()
+                .get(path)
+                .cloned()
+                .unwrap_or_default();
+            let partial = self.partial_dirs.lock().unwrap().contains(path);
+            Ok(DirectoryListing {
+                host_id: self.info.host_id,
+                host_session_id: self.info.host_session_id,
+                sftp_session_id: self.info.id,
+                path: path.into(),
+                entries,
+                partial,
+                entry_cap: 5_000,
+            })
+        }
+        async fn stat(&self, path: &str) -> Result<RemoteEntry, AppError> {
+            if self.dirs.lock().unwrap().contains_key(path) {
+                let name = path.rsplit_once('/').map_or(path, |(_, n)| n);
+                return Ok(RemoteEntry {
+                    name: name.into(),
+                    display_name: name.into(),
+                    path: path.into(),
+                    kind: RemoteEntryKind::Directory,
+                    size_bytes: None,
+                    modified_at: None,
+                    permissions: None,
+                    uid: None,
+                    gid: None,
+                });
+            }
+            if let Some(id) = self.file_identities.lock().unwrap().get(path).cloned() {
+                let name = path.rsplit_once('/').map_or(path, |(_, n)| n);
+                return Ok(RemoteEntry {
+                    name: name.into(),
+                    display_name: name.into(),
+                    path: path.into(),
+                    kind: id.kind,
+                    size_bytes: id.size.map(|s| s.to_string()),
+                    modified_at: id
+                        .modified
+                        .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
+                        .map(|dt| dt.to_rfc3339()),
+                    permissions: None,
+                    uid: None,
+                    gid: None,
+                });
+            }
+            Err(AppError::new(ErrorCode::NotFound, "Not found"))
+        }
+        async fn identity(&self, path: &str) -> Result<Option<EntryIdentity>, AppError> {
+            if self.dirs.lock().unwrap().contains_key(path) {
+                return Ok(Some(EntryIdentity {
+                    kind: RemoteEntryKind::Directory,
+                    size: None,
+                    modified: None,
+                }));
+            }
+            Ok(self.file_identities.lock().unwrap().get(path).cloned())
+        }
+        async fn create_dir(&self, _: &str) -> Result<(), AppError> {
+            Err(unused())
+        }
+        async fn remove_file(&self, _: &str) -> Result<(), AppError> {
+            Err(unused())
+        }
+        async fn remove_dir(&self, _: &str) -> Result<(), AppError> {
+            Err(unused())
+        }
+        async fn rename_noclobber(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Err(unused())
+        }
+        async fn upload_staged(
+            &self,
+            _: &mut (dyn AsyncRead + Unpin + Send),
+            _: &str,
+            _: crate::StagingOwnership,
+            _: CancellationToken,
+            _: crate::Progress,
+        ) -> crate::StagedUploadResult {
+            Err(crate::StagedUploadFailure::NotCreated(unused()))
+        }
+        async fn download(
+            &self,
+            _: &str,
+            _: &mut (dyn AsyncWrite + Unpin + Send),
+            _: CancellationToken,
+            _: crate::Progress,
+        ) -> Result<u64, AppError> {
+            Err(unused())
+        }
+        async fn commit_new(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Err(unused())
+        }
+        async fn commit_replace(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Err(unused())
+        }
+        async fn remove_owned_staging(&self, _: &str) -> Result<crate::StagingCleanup, AppError> {
+            Ok(crate::StagingCleanup::Removed)
+        }
+        async fn close(&self) {}
+    }
+
+    #[test]
+    fn tree_policy_constants_match_contract() {
+        assert_eq!(MAX_TREE_DEPTH, 16);
+        assert_eq!(MAX_TREE_ENTRIES, 2_000);
+        assert_eq!(MAX_TREE_FILES, 1_000);
+        assert_eq!(MAX_TREE_TOTAL_BYTES, 2 * 1024 * 1024 * 1024);
+        assert_eq!(MAX_TREE_SCAN_TIMEOUT, Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn plan_upload_tree_enforces_depth_entry_file_and_byte_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("pkg");
+        std::fs::create_dir_all(root_path.join("a/b")).unwrap();
+        std::fs::write(root_path.join("a/b/one.txt"), b"12345").unwrap();
+        std::fs::write(root_path.join("a/two.txt"), b"67890").unwrap();
+        let local_dir = open_local_directory(root_path).unwrap();
+        let client = TreeMockClient::new();
+        client.add_dir("/srv/test", vec![]);
+        let store = FilePlanStore::default();
+
+        // Depth bound
+        let err = store
+            .plan_upload_tree_with_bounds(
+                client.clone(),
+                vec![LocalUploadRoot::Directory {
+                    name: "pkg".into(),
+                    directory: local_dir.clone(),
+                }],
+                "/srv/test".into(),
+                ConflictPolicy::Skip,
+                CancellationToken::new(),
+                TreeBounds {
+                    max_depth: 1,
+                    max_entries: 100,
+                    max_files: 100,
+                    max_total_bytes: 1024,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FilePolicy);
+
+        // Entries bound
+        let err = store
+            .plan_upload_tree_with_bounds(
+                client.clone(),
+                vec![LocalUploadRoot::Directory {
+                    name: "pkg".into(),
+                    directory: local_dir.clone(),
+                }],
+                "/srv/test".into(),
+                ConflictPolicy::Skip,
+                CancellationToken::new(),
+                TreeBounds {
+                    max_depth: 16,
+                    max_entries: 3,
+                    max_files: 100,
+                    max_total_bytes: 1024,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FilePolicy);
+
+        // Files bound
+        let err = store
+            .plan_upload_tree_with_bounds(
+                client.clone(),
+                vec![LocalUploadRoot::Directory {
+                    name: "pkg".into(),
+                    directory: local_dir.clone(),
+                }],
+                "/srv/test".into(),
+                ConflictPolicy::Skip,
+                CancellationToken::new(),
+                TreeBounds {
+                    max_depth: 16,
+                    max_entries: 100,
+                    max_files: 1,
+                    max_total_bytes: 1024,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FilePolicy);
+
+        // Total bytes bound
+        let err = store
+            .plan_upload_tree_with_bounds(
+                client.clone(),
+                vec![LocalUploadRoot::Directory {
+                    name: "pkg".into(),
+                    directory: local_dir,
+                }],
+                "/srv/test".into(),
+                ConflictPolicy::Skip,
+                CancellationToken::new(),
+                TreeBounds {
+                    max_depth: 16,
+                    max_entries: 100,
+                    max_files: 100,
+                    max_total_bytes: 9,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FilePolicy);
+    }
+
+    #[tokio::test]
+    async fn plan_upload_tree_detects_type_mismatch_and_conflict_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("pkg");
+        std::fs::create_dir_all(root_path.join("empty")).unwrap();
+        std::fs::write(root_path.join("app.txt"), b"hello").unwrap();
+        let local_dir = open_local_directory(root_path).unwrap();
+        let store = FilePlanStore::default();
+
+        // File-vs-directory type mismatch fails closed
+        let mismatch = TreeMockClient::new();
+        mismatch.add_dir("/srv/test", vec![]);
+        mismatch.add_file("/srv/test/pkg", b"not-a-dir".to_vec());
+        let err = store
+            .plan_upload_tree(
+                mismatch,
+                vec![LocalUploadRoot::Directory {
+                    name: "pkg".into(),
+                    directory: local_dir.clone(),
+                }],
+                "/srv/test".into(),
+                ConflictPolicy::Skip,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+
+        // Conflict policies: Skip, KeepBoth, Replace
+        let client = TreeMockClient::new();
+        client.add_dir("/srv/test", vec![]);
+        client.add_dir("/srv/test/pkg", vec![]);
+        client.add_file("/srv/test/pkg/app.txt", b"old".to_vec());
+
+        let skip_plan = store
+            .plan_upload_tree(
+                client.clone(),
+                vec![LocalUploadRoot::Directory {
+                    name: "pkg".into(),
+                    directory: local_dir.clone(),
+                }],
+                "/srv/test".into(),
+                ConflictPolicy::Skip,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let skip_summary = skip_plan.tree_summary.unwrap();
+        assert_eq!(skip_summary.conflict_count, 1);
+        assert_eq!(skip_summary.skipped_count, 1);
+        assert_eq!(skip_summary.total_directories, 2);
+        assert_eq!(skip_summary.total_files, 1);
+
+        let keep_plan = store
+            .plan_upload_tree(
+                client.clone(),
+                vec![LocalUploadRoot::Directory {
+                    name: "pkg".into(),
+                    directory: local_dir.clone(),
+                }],
+                "/srv/test".into(),
+                ConflictPolicy::KeepBoth,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            keep_plan.items[0].action,
+            Some(PlannedDestinationAction::KeepBoth)
+        );
+        assert!(
+            keep_plan.items[0]
+                .destination_display
+                .contains("app (1).txt")
+        );
+
+        let replace_plan = store
+            .plan_upload_tree(
+                client,
+                vec![LocalUploadRoot::Directory {
+                    name: "pkg".into(),
+                    directory: local_dir,
+                }],
+                "/srv/test".into(),
+                ConflictPolicy::Replace,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            replace_plan.items[0].action,
+            Some(PlannedDestinationAction::ReplaceExisting)
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_download_tree_rejects_symlink_reserved_windows_name_and_case_collision() {
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = open_local_directory(local.path().to_path_buf()).unwrap();
+        let store = FilePlanStore::default();
+
+        // Symlink rejected
+        let symlink_client = TreeMockClient::new();
+        symlink_client.add_dir(
+            "/srv/test/bundle",
+            vec![remote_entry(
+                "/srv/test/bundle",
+                "link",
+                RemoteEntryKind::Symlink,
+                None,
+            )],
+        );
+        assert_eq!(
+            store
+                .plan_download_tree(
+                    symlink_client,
+                    vec!["/srv/test/bundle".into()],
+                    local_dir.clone(),
+                    ConflictPolicy::Skip,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
+        );
+
+        // Windows reserved name rejected
+        let reserved_client = TreeMockClient::new();
+        reserved_client.add_dir(
+            "/srv/test/bundle",
+            vec![remote_entry(
+                "/srv/test/bundle",
+                "CON",
+                RemoteEntryKind::File,
+                Some(1),
+            )],
+        );
+        reserved_client.add_file("/srv/test/bundle/CON", b"x".to_vec());
+        assert_eq!(
+            store
+                .plan_download_tree(
+                    reserved_client,
+                    vec!["/srv/test/bundle".into()],
+                    local_dir.clone(),
+                    ConflictPolicy::Skip,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
+        );
+
+        // Case-insensitive collision rejected
+        let collision_client = TreeMockClient::new();
+        collision_client.add_dir(
+            "/srv/test/bundle",
+            vec![
+                remote_entry(
+                    "/srv/test/bundle",
+                    "foo.txt",
+                    RemoteEntryKind::File,
+                    Some(1),
+                ),
+                remote_entry(
+                    "/srv/test/bundle",
+                    "FOO.TXT",
+                    RemoteEntryKind::File,
+                    Some(1),
+                ),
+            ],
+        );
+        collision_client.add_file("/srv/test/bundle/foo.txt", b"a".to_vec());
+        collision_client.add_file("/srv/test/bundle/FOO.TXT", b"b".to_vec());
+        assert_eq!(
+            store
+                .plan_download_tree(
+                    collision_client,
+                    vec!["/srv/test/bundle".into()],
+                    local_dir,
+                    ConflictPolicy::Skip,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plan_upload_tree_rejects_local_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("pkg");
+        std::fs::create_dir_all(&root_path).unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root_path.join("escape.txt")).unwrap();
+        let local_dir = open_local_directory(root_path).unwrap();
+        let client = TreeMockClient::new();
+        client.add_dir("/srv/test", vec![]);
+        let store = FilePlanStore::default();
+        assert_eq!(
+            store
+                .plan_upload_tree(
+                    client,
+                    vec![LocalUploadRoot::Directory {
+                        name: "pkg".into(),
+                        directory: local_dir,
+                    }],
+                    "/srv/test".into(),
+                    ConflictPolicy::Skip,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn plan_upload_tree_rejects_windows_reparse_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("pkg");
+        let target_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&root_path).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let link = root_path.join("junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target_dir)
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "mklink /J failed");
+        let local_dir = open_local_directory(root_path).unwrap();
+        let client = TreeMockClient::new();
+        client.add_dir("/srv/test", vec![]);
+        let store = FilePlanStore::default();
+        assert_eq!(
+            store
+                .plan_upload_tree(
+                    client,
+                    vec![LocalUploadRoot::Directory {
+                        name: "pkg".into(),
+                        directory: local_dir,
+                    }],
+                    "/srv/test".into(),
+                    ConflictPolicy::Skip,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
         );
     }
 }

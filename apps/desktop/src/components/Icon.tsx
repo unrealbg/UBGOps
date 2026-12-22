@@ -31,6 +31,7 @@ const paths = {
   disk: 'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z M7 15h.01 M10 15h7 M12 9a2 2 0 1 0 0 .01',
   activity: 'M3 12h4l3-7 4 14 3-7h4',
   upload: 'M12 16V4 M7 9l5-5 5 5 M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
+  folderUp: 'M3 6V4h7l2 3h9v13H3z M12 17v-6 M9 14l3-3 3 3',
   download: 'M12 4v12 M7 11l5 5 5-5 M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
   folderPlus: 'M3 6V4h7l2 3h9v13H3z M12 10v6 M9 13h6',
   filePlus: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M12 11v6 M9 14h6',

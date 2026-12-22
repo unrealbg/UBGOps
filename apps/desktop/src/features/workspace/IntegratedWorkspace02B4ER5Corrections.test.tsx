@@ -545,7 +545,7 @@ describe('02B.4E-R5 defect regressions (DEF-02B4E-01, DEF-02B4E-02, DEF-02B4E-03
 
     const menu = await screen.findByRole('menu', { name: 'More file actions' });
     const menuItems = within(menu).getAllByRole('menuitem');
-    expect(menuItems).toHaveLength(6);
+    expect(menuItems).toHaveLength(7);
     for (const item of menuItems) {
       expect(item).toBeDisabled();
     }

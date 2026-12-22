@@ -199,9 +199,11 @@ impl Application {
             "host.save" | "host.delete" | "file.create_directory" | "file.create_file" => {
                 OperationRisk::Low
             }
-            "file.rename" | "file.transfer.accepted" | "file.editor_save.accepted" => {
-                OperationRisk::Moderate
-            }
+            "file.rename"
+            | "file.transfer.accepted"
+            | "file.upload_tree"
+            | "file.download_tree"
+            | "file.editor_save.accepted" => OperationRisk::Moderate,
             "file.delete" => OperationRisk::Destructive,
             _ => {
                 return Err(AppError::new(

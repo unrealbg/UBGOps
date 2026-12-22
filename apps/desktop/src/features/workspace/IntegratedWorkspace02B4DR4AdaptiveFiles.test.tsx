@@ -524,17 +524,19 @@ describe('DEF-02B4D-01 R4 adaptive Files workspace regressions', () => {
     const propsItem = within(menu).getByRole('menuitem', { name: 'Properties' });
     const mkdirItem = within(menu).getByRole('menuitem', { name: 'New directory' });
     const uploadItem = within(menu).getByRole('menuitem', { name: 'Upload files…' });
+    const uploadFolderItem = within(menu).getByRole('menuitem', { name: 'Upload folder…' });
     expect(editLegacyItem).toBeDisabled();
     expect(renameItem).toBeDisabled();
     expect(downloadItem).toBeDisabled();
     expect(propsItem).toBeDisabled();
     expect(mkdirItem).toBeEnabled();
     expect(uploadItem).toBeEnabled();
+    expect(uploadFolderItem).toBeEnabled();
 
     await waitFor(() => expect(document.activeElement).toBe(mkdirItem));
     fireEvent.keyDown(mkdirItem, { key: 'End' });
-    expect(document.activeElement).toBe(uploadItem);
-    fireEvent.keyDown(uploadItem, { key: 'Home' });
+    expect(document.activeElement).toBe(uploadFolderItem);
+    fireEvent.keyDown(uploadFolderItem, { key: 'Home' });
     expect(document.activeElement).toBe(mkdirItem);
 
     // Changing Conflict select via keyboard/change inside menu must stay operable

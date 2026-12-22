@@ -193,66 +193,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .app_handle()
                     .state::<editor_window::EditorWindowCoordinator>()
                     .authorize_and_close_for_main_exit(window.app_handle());
-            } else if let tauri::WindowEvent::DragDrop(drag_event) = event
-                && window.label() == editor_window::MAIN_WINDOW_LABEL
-            {
-                match drag_event {
-                    DragDropEvent::Enter { paths, position } => {
-                        let _ = window.emit_to(
-                            editor_window::MAIN_WINDOW_LABEL,
-                            "ubgops://sftp-drag-hover",
-                            SftpDragHoverPayload {
-                                phase: "enter",
-                                x: position.x,
-                                y: position.y,
-                                item_count: paths.len(),
-                            },
-                        );
-                    }
-                    DragDropEvent::Over { position } => {
-                        let _ = window.emit_to(
-                            editor_window::MAIN_WINDOW_LABEL,
-                            "ubgops://sftp-drag-hover",
-                            SftpDragHoverPayload {
-                                phase: "over",
-                                x: position.x,
-                                y: position.y,
-                                item_count: 0,
-                            },
-                        );
-                    }
-                    DragDropEvent::Leave => {
-                        let _ = window.emit_to(
-                            editor_window::MAIN_WINDOW_LABEL,
-                            "ubgops://sftp-drag-hover",
-                            SftpDragHoverPayload {
-                                phase: "leave",
-                                x: 0.0,
-                                y: 0.0,
-                                item_count: 0,
-                            },
-                        );
-                    }
-                    DragDropEvent::Drop { paths, position } => {
-                        let local = window.app_handle().state::<local_access::LocalAccessService>();
-                        if let Some((drop_id, display_names)) = local.stage_drag_drop(paths.clone())
-                        {
-                            let item_count = display_names.len();
-                            let _ = window.emit_to(
-                                editor_window::MAIN_WINDOW_LABEL,
-                                "ubgops://sftp-drag-drop",
-                                SftpDragDropPayload {
-                                    drop_id,
-                                    x: position.x,
-                                    y: position.y,
-                                    item_count,
-                                    display_names,
-                                },
-                            );
-                        }
-                    }
-                    _ => {}
-                }
             } else if let tauri::WindowEvent::Destroyed = event
                 && window.label() == editor_window::EDITOR_WINDOW_LABEL
             {
@@ -277,7 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![commands::list_hosts,commands::save_host,commands::choose_private_key_file,commands::discard_private_key_import,commands::delete_host,commands::connect_host,commands::disconnect_host,commands::reconnect_host,commands::get_session,commands::get_host_ssh_trust,commands::trust_host_key,commands::plan_host_key_rotation,commands::execute_host_key_rotation,commands::refresh_host,commands::sample_host_monitor,commands::list_host_services,commands::plan_service_reset_failed,commands::discard_service_reset_failed,commands::execute_service_reset_failed,commands::plan_service_try_restart,commands::discard_service_try_restart,commands::execute_service_try_restart,commands::plan_service_reload,commands::discard_service_reload,commands::execute_service_reload,commands::plan_service_start,commands::discard_service_start,commands::execute_service_start,commands::list_host_network,commands::list_host_routes,commands::list_host_listening_ports,commands::list_host_dns_configuration,commands::list_host_logs,commands::list_host_containers,commands::list_terminals,commands::open_terminal,commands::poll_terminal,commands::write_terminal,commands::resize_terminal,commands::rename_terminal,commands::close_terminal,commands::open_sftp,commands::list_remote_directory,commands::remote_properties,commands::open_remote_text_file,commands::open_remote_readonly_document,commands::cancel_remote_readonly_open,commands::plan_remote_text_save,commands::discard_remote_text_document,commands::choose_upload_files,commands::choose_download_directory,commands::claim_drag_drop_upload,commands::discard_drag_drop,commands::plan_upload,commands::plan_download,commands::plan_create_directory,commands::plan_create_file,commands::plan_rename,commands::plan_delete,commands::execute_file_plan,commands::discard_file_plan,commands::discard_local_grant,commands::list_transfers,commands::cancel_transfer,commands::plan_retry_transfer,commands::set_window_close_guard,commands::resolve_window_close,commands::open_detached_editor_window,commands::sync_detached_editor_state,commands::close_detached_editor_window,commands::detached_editor_ready,commands::dispatch_detached_editor_intent,commands::get_update_state,commands::check_for_update,commands::download_announced_update,commands::install_verified_update])
+        .invoke_handler(tauri::generate_handler![commands::list_hosts,commands::save_host,commands::choose_private_key_file,commands::discard_private_key_import,commands::delete_host,commands::connect_host,commands::disconnect_host,commands::reconnect_host,commands::get_session,commands::get_host_ssh_trust,commands::trust_host_key,commands::plan_host_key_rotation,commands::execute_host_key_rotation,commands::refresh_host,commands::sample_host_monitor,commands::list_host_services,commands::plan_service_reset_failed,commands::discard_service_reset_failed,commands::execute_service_reset_failed,commands::plan_service_try_restart,commands::discard_service_try_restart,commands::execute_service_try_restart,commands::plan_service_reload,commands::discard_service_reload,commands::execute_service_reload,commands::plan_service_start,commands::discard_service_start,commands::execute_service_start,commands::list_host_network,commands::list_host_routes,commands::list_host_listening_ports,commands::list_host_dns_configuration,commands::list_host_logs,commands::list_host_containers,commands::list_terminals,commands::open_terminal,commands::poll_terminal,commands::write_terminal,commands::resize_terminal,commands::rename_terminal,commands::close_terminal,commands::open_sftp,commands::list_remote_directory,commands::remote_properties,commands::open_remote_text_file,commands::open_remote_readonly_document,commands::cancel_remote_readonly_open,commands::plan_remote_text_save,commands::discard_remote_text_document,commands::choose_upload_files,commands::choose_upload_folder,commands::choose_download_directory,commands::claim_drag_drop_upload,commands::discard_drag_drop,commands::plan_upload,commands::plan_download,commands::plan_create_directory,commands::plan_create_file,commands::plan_rename,commands::plan_delete,commands::execute_file_plan,commands::discard_file_plan,commands::discard_local_grant,commands::list_transfers,commands::cancel_transfer,commands::plan_retry_transfer,commands::set_window_close_guard,commands::resolve_window_close,commands::open_detached_editor_window,commands::sync_detached_editor_state,commands::close_detached_editor_window,commands::detached_editor_ready,commands::dispatch_detached_editor_intent,commands::get_update_state,commands::check_for_update,commands::download_announced_update,commands::install_verified_update])
         .build(tauri::generate_context!())?;
     application.run(|app, event| {
         if let tauri::RunEvent::ExitRequested { api, .. } = event {

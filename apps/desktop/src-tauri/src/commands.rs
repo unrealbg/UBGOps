@@ -663,6 +663,33 @@ pub async fn choose_upload_files(
     Ok(grant)
 }
 #[tauri::command]
+pub async fn choose_upload_folder(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    app: State<'_, Application>,
+    local: State<'_, LocalAccessService>,
+    host_id: HostId,
+    host_session_id: HostSessionId,
+    sftp_session_id: SftpSessionId,
+) -> Result<Option<LocalSelectionGrant>, AppError> {
+    let _permit = lifecycle.admit()?;
+    let scope = crate::local_access::GrantScope {
+        host_id,
+        host_session_id,
+        sftp_session_id,
+    };
+    app.validate_sftp_session(host_id, host_session_id, sftp_session_id)
+        .await?;
+    let grant = local.choose_upload_folder(scope).await?;
+    if let Err(error) = app
+        .validate_sftp_session(host_id, host_session_id, sftp_session_id)
+        .await
+    {
+        local.revoke_session(host_id, host_session_id);
+        return Err(error);
+    }
+    Ok(grant)
+}
+#[tauri::command]
 pub async fn choose_download_directory(
     lifecycle: State<'_, LifecycleCoordinator>,
     app: State<'_, Application>,
@@ -731,29 +758,47 @@ pub async fn plan_upload(
         host_session_id: request.host_session_id,
         sftp_session_id: request.sftp_session_id,
     };
-    let sources = if request.retain_grant_on_conflict {
-        local.peek_upload(request.grant_id, scope)?
+    let upload_grant = if request.retain_grant_on_conflict {
+        local.peek_upload_any(request.grant_id, scope)?
     } else {
-        local.consume_upload(request.grant_id, scope)?
+        local.consume_upload_any(request.grant_id, scope)?
     };
-    let result = app
-        .plan_upload(
-            request.host_id,
-            request.host_session_id,
-            request.sftp_session_id,
-            sources,
-            request.remote_directory,
-            request.conflict_policy,
-        )
-        .await;
+    let result = match upload_grant {
+        crate::local_access::UploadGrant::Files(sources) => {
+            app.plan_upload(
+                request.host_id,
+                request.host_session_id,
+                request.sftp_session_id,
+                sources,
+                request.remote_directory,
+                request.conflict_policy,
+            )
+            .await
+        }
+        crate::local_access::UploadGrant::Tree(roots) => {
+            app.plan_upload_tree(
+                request.host_id,
+                request.host_session_id,
+                request.sftp_session_id,
+                roots,
+                request.remote_directory,
+                request.conflict_policy,
+            )
+            .await
+        }
+    };
     if request.retain_grant_on_conflict {
         let keep = result.as_ref().is_ok_and(|plan| {
             plan.items
                 .iter()
                 .any(|item| item.has_conflict == Some(true))
+                || plan
+                    .tree_summary
+                    .as_ref()
+                    .is_some_and(|summary| summary.conflict_count > 0)
         });
         if !keep {
-            let _ = local.consume_upload(request.grant_id, scope);
+            let _ = local.consume_upload_any(request.grant_id, scope);
         }
     }
     result
@@ -791,6 +836,10 @@ pub async fn plan_download(
             plan.items
                 .iter()
                 .any(|item| item.has_conflict == Some(true))
+                || plan
+                    .tree_summary
+                    .as_ref()
+                    .is_some_and(|summary| summary.conflict_count > 0)
         });
         if !keep {
             let _ = local.consume_download_directory(request.grant_id, scope);

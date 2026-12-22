@@ -60,7 +60,20 @@ type Approval = {
   heldGrant?: HeldTransferGrant;
 };
 
+const AUTO_TREE_MAX_FILES = 25;
+const AUTO_TREE_MAX_BYTES = 50n * 1024n * 1024n;
+
 function canAutoExecuteTransferPlan(plan: FileOperationPlan): boolean {
+  if (plan.kind === 'uploadTree' || plan.kind === 'downloadTree') {
+    const summary = plan.treeSummary;
+    return (
+      summary != null &&
+      summary.conflictCount === 0 &&
+      summary.totalFiles <= AUTO_TREE_MAX_FILES &&
+      safeParseBigInt(summary.totalBytes) <= AUTO_TREE_MAX_BYTES &&
+      !plan.items.some((item) => item.hasConflict === true)
+    );
+  }
   return (
     (plan.kind === 'upload' || plan.kind === 'download') &&
     plan.items.length > 0 &&
@@ -599,12 +612,14 @@ function FilesWorkspaceInner({
             } else if (!autoRefreshedUploadJobIdsRef.current.has(job.id)) {
               autoRefreshedUploadJobIdsRef.current.add(job.id);
               const parentDir = parentRemotePath(job.destinationDisplay);
+              const activeDir = listingPathRef.current;
               if (
-                parentDir &&
-                listingPathRef.current &&
-                normalizeRemoteDirPath(parentDir) === normalizeRemoteDirPath(listingPathRef.current)
+                activeDir &&
+                ((parentDir &&
+                  normalizeRemoteDirPath(parentDir) === normalizeRemoteDirPath(activeDir)) ||
+                  normalizeRemoteDirPath(job.destinationDisplay) === normalizeRemoteDirPath(activeDir))
               ) {
-                scheduleUploadDirectoryRefresh(parentDir);
+                scheduleUploadDirectoryRefresh(activeDir);
               }
             }
           }
@@ -662,7 +677,9 @@ function FilesWorkspaceInner({
       }
       return;
     }
-    const hasConflict = plan.items.some((item) => item.hasConflict === true);
+    const hasConflict =
+      plan.items.some((item) => item.hasConflict === true) ||
+      (plan.treeSummary?.conflictCount ?? 0) > 0;
     publishPlans(session, generation, [plan], {
       heldGrant: hasConflict ? heldGrant : undefined,
     });
@@ -1113,6 +1130,24 @@ function FilesWorkspaceInner({
     } catch (reason) { if (session && isCurrent(session, generation)) setError(applicationError(reason).message); }
     finally { endPlanningFileOp(); }
   }
+  async function uploadFolder() {
+    let session: SftpSessionInfo | null = null;
+    let generation = approvalGeneration.current;
+    setError(null);
+    beginPlanningFileOp();
+    try {
+      session = owner(); generation = approvalGeneration.current; const target = listing?.path; if (!target) return;
+      const grant = await filesApi.chooseUploadFolder(session); if (!grant) return;
+      if (!isCurrent(session, generation)) { void filesApi.discardGrant(session, grant.id).catch(() => undefined); return; }
+      const plan = await filesApi.planUpload(session, grant.id, target, conflictPolicy, true);
+      await runOrPublishTransferPlan(session, generation, plan, {
+        kind: 'upload',
+        grantId: grant.id,
+        remoteDirectory: target,
+      });
+    } catch (reason) { if (session && isCurrent(session, generation)) setError(applicationError(reason).message); }
+    finally { endPlanningFileOp(); }
+  }
   async function download(explicitPaths?: string[]) {
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
@@ -1120,7 +1155,11 @@ function FilesWorkspaceInner({
     beginPlanningFileOp();
     try {
       session = owner(); generation = approvalGeneration.current;
-      const paths = explicitPaths ?? selectedEntries.filter((entry) => entry.kind === 'file').map((entry) => entry.path);
+      const paths =
+        explicitPaths ??
+        selectedEntries
+          .filter((entry) => entry.kind === 'file' || entry.kind === 'directory')
+          .map((entry) => entry.path);
       if (!paths.length) return;
       const grant = await filesApi.chooseDownloadDirectory(session); if (!grant) return;
       if (!isCurrent(session, generation)) { void filesApi.discardGrant(session, grant.id).catch(() => undefined); return; }
@@ -2598,9 +2637,22 @@ function FilesWorkspaceInner({
                 <button
                   type="button"
                   className="files-icon-btn"
-                  disabled={!canMutate || !selectedEntries.some((entry) => entry.kind === 'file')}
-                  aria-label="Download files"
-                  title="Download selected files…"
+                  disabled={!canMutate}
+                  aria-label="Upload folder"
+                  title="Upload folder…"
+                  onClick={() => void uploadFolder()}
+                >
+                  <Icon name="folderUp" size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="files-icon-btn"
+                  disabled={
+                    !canMutate ||
+                    !selectedEntries.some((entry) => entry.kind === 'file' || entry.kind === 'directory')
+                  }
+                  aria-label="Download selected"
+                  title="Download selected…"
                   onClick={() => void download()}
                 >
                   <Icon name="download" size={13} />
@@ -2807,7 +2859,21 @@ function FilesWorkspaceInner({
                   <button
                     type="button"
                     role="menuitem"
-                    disabled={!canMutate || !selectedEntries.some((entry) => entry.kind === 'file')}
+                    disabled={!canMutate}
+                    onClick={() => {
+                      setActionsMenuHostId(null);
+                      void uploadFolder();
+                    }}
+                  >
+                    Upload folder…
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={
+                      !canMutate ||
+                      !selectedEntries.some((entry) => entry.kind === 'file' || entry.kind === 'directory')
+                    }
                     onClick={() => {
                       setActionsMenuHostId(null);
                       void download();
@@ -2847,7 +2913,8 @@ function FilesWorkspaceInner({
         ) : (
           <>
             <Button disabled={!canMutate} onClick={() => void upload()}>Upload files…</Button>
-            <Button disabled={!canMutate || !selectedEntries.some((entry) => entry.kind === 'file')} onClick={() => void download()}>Download selected…</Button>
+            <Button disabled={!canMutate} onClick={() => void uploadFolder()}>Upload folder…</Button>
+            <Button disabled={!canMutate || !selectedEntries.some((entry) => entry.kind === 'file' || entry.kind === 'directory')} onClick={() => void download()}>Download selected…</Button>
             <Button disabled={!canMutate || !!editor || !singleSelectedFile} onClick={() => { if (singleSelectedFile) void viewReadOnly(singleSelectedFile); }}>View (Read-only)</Button>
             <Button disabled={!canMutate || !!editor || !singleSelectedFile} onClick={() => { if (singleSelectedFile) void openInMonaco(singleSelectedFile); }}>Edit in Monaco</Button>
             <Button disabled={!canMutate || !!editor || openingEditor || !singleSelectedFile} onClick={() => { if (singleSelectedFile) void openEditor(singleSelectedFile); }}>Edit</Button>
@@ -3159,6 +3226,10 @@ function FilesWorkspaceInner({
               ? 100
               : null;
         const fileName = transferDisplayName(primaryJob);
+        const stripLabel =
+          primaryJob.totalFiles != null
+            ? `${fileName} (${primaryJob.completedFiles ?? 0} / ${primaryJob.totalFiles} files${primaryJob.currentItemDisplay ? ` · ${primaryJob.currentItemDisplay}` : ''})`
+            : fileName;
         const speed = transferSpeeds[primaryJob.id];
         const verb = transferStatusVerb(primaryJob);
         const canCancelJob =
@@ -3183,9 +3254,13 @@ function FilesWorkspaceInner({
               <span className="files-transfer-strip-verb">{verb}</span>
               <span
                 className="files-transfer-strip-name"
-                title={`${primaryJob.sourceDisplay} → ${primaryJob.destinationDisplay}`}
+                title={
+                  primaryJob.totalFiles != null
+                    ? `${primaryJob.sourceDisplay} → ${primaryJob.destinationDisplay} (${primaryJob.completedFiles ?? 0} / ${primaryJob.totalFiles} files${primaryJob.currentItemDisplay ? ` · ${primaryJob.currentItemDisplay}` : ''})`
+                    : `${primaryJob.sourceDisplay} → ${primaryJob.destinationDisplay}`
+                }
               >
-                {fileName}
+                {stripLabel}
               </span>
               {queuedCount > 0 && (
                 <span className="files-transfer-strip-queued">+{queuedCount} queued</span>
@@ -3314,7 +3389,12 @@ function FilesWorkspaceInner({
             Host: <strong>{host.displayName}</strong>. This one-time approval expires at{' '}
             {new Date(liveApproval.plans[0]!.expiresAt).toLocaleTimeString()}.
           </p>
-          {liveApproval.heldGrant && liveApproval.plans.some((plan) => plan.items.some((item) => item.hasConflict)) && (
+          {liveApproval.heldGrant &&
+            liveApproval.plans.some(
+              (plan) =>
+                plan.items.some((item) => item.hasConflict) ||
+                (plan.treeSummary?.conflictCount ?? 0) > 0,
+            ) && (
             <div className="files-conflict-policy" data-testid="files-conflict-policy">
               <label className="field">
                 <span>If destination already exists</span>
@@ -3339,6 +3419,26 @@ function FilesWorkspaceInner({
                 {plan.kind} · {plan.risk}
                 {plan.conflictPolicy ? ` · Conflict: ${plan.conflictPolicy}` : ''}
               </strong>
+              {plan.treeSummary && (
+                <dl className="files-tree-summary" data-testid="files-tree-summary">
+                  <dt>Folder</dt>
+                  <dd>{plan.treeSummary.rootDisplay}</dd>
+                  <dt>Directories</dt>
+                  <dd>{plan.treeSummary.totalDirectories}</dd>
+                  <dt>Files</dt>
+                  <dd>{plan.treeSummary.totalFiles}</dd>
+                  <dt>Total size</dt>
+                  <dd>{formatTransferBytes(plan.treeSummary.totalBytes)}</dd>
+                  <dt>Destination</dt>
+                  <dd className="mono">{plan.treeSummary.destinationDisplay}</dd>
+                  {plan.treeSummary.conflictCount > 0 && (
+                    <>
+                      <dt>Conflicts</dt>
+                      <dd>{plan.treeSummary.conflictCount}</dd>
+                    </>
+                  )}
+                </dl>
+              )}
               {plan.items.map((item, index) => (
                 <div key={index}>
                   <code>{item.sourceDisplay}</code> → <code>{item.destinationDisplay}</code>
@@ -3483,18 +3583,37 @@ function FilesWorkspaceInner({
             </>
           )}
           {activeRowContextMenu.entry.kind === 'directory' && (
-            <button
-              type="button"
-              role="menuitem"
-              disabled={!sftp}
-              onClick={() => {
-                const target = activeRowContextMenu.entry;
-                setRowContextMenu(null);
-                if (sftp) void loadDirectory(sftp, target.path);
-              }}
-            >
-              <Icon name="folderOpen" size={13} /> Open
-            </button>
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!sftp}
+                onClick={() => {
+                  const target = activeRowContextMenu.entry;
+                  setRowContextMenu(null);
+                  if (sftp) void loadDirectory(sftp, target.path);
+                }}
+              >
+                <Icon name="folderOpen" size={13} /> Open
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!canMutate}
+                onClick={() => {
+                  const target = activeRowContextMenu.entry;
+                  const targetPaths = selected.has(target.path)
+                    ? selectedEntries
+                        .filter((e) => e.kind === 'file' || e.kind === 'directory')
+                        .map((e) => e.path)
+                    : [target.path];
+                  setRowContextMenu(null);
+                  void download(targetPaths.length > 0 ? targetPaths : [target.path]);
+                }}
+              >
+                <Icon name="download" size={13} /> Download folder…
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -3572,6 +3691,17 @@ function FilesWorkspaceInner({
             disabled={!canMutate}
             onClick={() => {
               setEmptyContextMenu(null);
+              void uploadFolder();
+            }}
+          >
+            <Icon name="folderUp" size={13} /> Upload folder…
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!canMutate}
+            onClick={() => {
+              setEmptyContextMenu(null);
               openEntryDialog({ type: 'createFile', value: '' });
             }}
           >
@@ -3606,7 +3736,7 @@ function FilesWorkspaceInner({
         <div className="files-drop-overlay" data-testid="files-drop-overlay" aria-live="polite">
           <Icon name="upload" size={24} />
           <strong>
-            Drop {dragHoverCount === 1 ? 'file' : `${dragHoverCount} files`} to upload
+            Drop {dragHoverCount === 1 ? 'item' : `${dragHoverCount} items`} to upload
           </strong>
           {currentPath && <span className="mono">{currentPath}</span>}
         </div>
@@ -3622,7 +3752,15 @@ function normalizeRemoteDirPath(path: string): string {
   if (!trimmed) return path.startsWith('/') ? '/' : '';
   return trimmed;
 }
-function formatProgress(job: TransferJob) { if (!job.totalBytes) return `${job.confirmedBytes} bytes`; const confirmed = BigInt(job.confirmedBytes); const total = BigInt(job.totalBytes); const percent = total === 0n ? 100n : (confirmed * 100n) / total; return `${confirmed} / ${total} bytes (${percent}%)`; }
+function formatProgress(job: TransferJob) {
+  const filePrefix =
+    job.totalFiles != null ? `${job.completedFiles ?? 0} / ${job.totalFiles} files · ` : '';
+  if (!job.totalBytes) return `${filePrefix}${job.confirmedBytes} bytes`;
+  const confirmed = BigInt(job.confirmedBytes);
+  const total = BigInt(job.totalBytes);
+  const percent = total === 0n ? 100n : (confirmed * 100n) / total;
+  return `${filePrefix}${confirmed} / ${total} bytes (${percent}%)`;
+}
 function isActiveTransferState(state: TransferJob['state']): boolean {
   return (
     state === 'queued' ||

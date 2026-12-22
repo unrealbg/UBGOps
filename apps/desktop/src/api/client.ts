@@ -277,6 +277,7 @@ export const filesApi = {
   planTextSave: (session: SftpOwnership, documentId: string, text: string) => request<FileOperationPlan>('plan_remote_text_save', { ...sftpArgs(session), documentId, text }),
   discardTextDocument: (session: SftpOwnership, documentId: string) => request<void>('discard_remote_text_document', { ...sftpArgs(session), documentId }),
   chooseUploadFiles: (session: SftpOwnership) => request<LocalSelectionGrant | null>('choose_upload_files', sftpArgs(session)),
+  chooseUploadFolder: (session: SftpOwnership) => request<LocalSelectionGrant | null>('choose_upload_folder', sftpArgs(session)),
   chooseDownloadDirectory: (session: SftpOwnership) => request<LocalSelectionGrant | null>('choose_download_directory', sftpArgs(session)),
   claimDragDropUpload: (session: SftpOwnership, dropId: string) =>
     request<LocalSelectionGrant>('claim_drag_drop_upload', { ...sftpArgs(session), dropId }),

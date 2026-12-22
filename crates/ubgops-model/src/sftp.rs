@@ -156,6 +156,7 @@ pub enum ConflictPolicy {
 #[serde(rename_all = "camelCase")]
 pub enum LocalGrantKind {
     UploadFiles,
+    UploadTree,
     DownloadDirectory,
 }
 
@@ -196,7 +197,9 @@ pub struct PrivateKeyImportGrant {
 #[serde(rename_all = "camelCase")]
 pub enum FileOperationKind {
     Upload,
+    UploadTree,
     Download,
+    DownloadTree,
     CreateDirectory,
     CreateFile,
     Rename,
@@ -229,6 +232,18 @@ pub struct FilePlanItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct TreePlanSummary {
+    pub root_display: String,
+    pub destination_display: String,
+    pub total_directories: u32,
+    pub total_files: u32,
+    pub total_bytes: String,
+    pub conflict_count: u32,
+    pub skipped_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct FileOperationPlan {
     pub id: FilePlanId,
     pub host_id: HostId,
@@ -238,6 +253,9 @@ pub struct FileOperationPlan {
     pub risk: OperationRisk,
     pub conflict_policy: Option<ConflictPolicy>,
     pub items: Vec<FilePlanItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tree_summary: Option<TreePlanSummary>,
     pub expires_at: String,
 }
 
@@ -276,6 +294,15 @@ pub struct TransferJob {
     pub state: TransferState,
     pub confirmed_bytes: String,
     pub total_bytes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub completed_files: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub total_files: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub current_item_display: Option<String>,
     pub error: Option<AppError>,
     pub retryable: bool,
 }
@@ -304,6 +331,9 @@ mod tests {
             state: TransferState::Transferring,
             confirmed_bytes: above_javascript_integer_limit.into(),
             total_bytes: Some("18446744073709551615".into()),
+            completed_files: None,
+            total_files: None,
+            current_item_display: None,
             error: None,
             retryable: false,
         };
