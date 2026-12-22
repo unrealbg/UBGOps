@@ -61,6 +61,7 @@ fn main() {
             "plan_create_file",
             "plan_rename",
             "plan_delete",
+            "plan_set_permissions",
             "execute_file_plan",
             "discard_file_plan",
             "discard_local_grant",

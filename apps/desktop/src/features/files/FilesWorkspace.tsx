@@ -21,9 +21,12 @@ import { FileTypeIcon, hasBinaryExtension } from '../../components/FileTypeIcon'
 import { bytesPerSecond } from '../overview/format';
 import {
   buildRemoteBreadcrumbs,
+  formatOctalMode,
   formatRemotePermissions,
   normalizeRemotePath,
   parentRemotePath,
+  parseRemotePermissionsMode,
+  parseUserOctalModeInput,
   resolveTildeRemotePath,
 } from './remotePath';
 import type { TerminalCwdSignal } from '../terminal/terminalCwd';
@@ -273,6 +276,11 @@ function FilesWorkspaceInner({
   const [approval, setApproval] = useState<Approval | null>(null);
   const [dialog, setDialog] = useState<EntryDialog>(null);
   const [properties, setProperties] = useState<RemoteEntry | null>(null);
+  const [permDraftMode, setPermDraftMode] = useState<number | null>(null);
+  const [permOctalInput, setPermOctalInput] = useState('');
+  const [permValidationError, setPermValidationError] = useState<string | null>(null);
+  const [permApplyError, setPermApplyError] = useState<string | null>(null);
+  const [applyingPermissions, setApplyingPermissions] = useState(false);
   const [transfers, setTransfers] = useState<TransferJob[]>([]);
   const [transferSpeeds, setTransferSpeeds] = useState<Record<string, number>>({});
   const [recentTerminalStrip, setRecentTerminalStrip] = useState<{
@@ -415,7 +423,7 @@ function FilesWorkspaceInner({
   const canMutate = connected && ownsConnection && !stale && !loading;
   const liveApproval = connected && ownsConnection && approval && sftp && sameSftpSession(approval.session, sftp) ? approval : null;
   const filesGuardActive = Boolean(
-    liveApproval || dialog || planningFileOpCount > 0 || legacyEditorGuardActive,
+    liveApproval || dialog || planningFileOpCount > 0 || legacyEditorGuardActive || applyingPermissions,
   );
 
   const hasLiveApprovalInRef = useCallback(() => {
@@ -1549,8 +1557,134 @@ function FilesWorkspaceInner({
     const failure = results.find((result) => result.status === 'rejected');
     if (failure?.status === 'rejected' && isCurrent(pending.session, pending.generation)) setError(applicationError(failure.reason).message);
   }
+  const syncPermissionsEditor = useCallback((entry: RemoteEntry | null) => {
+    setPermApplyError(null);
+    setPermValidationError(null);
+    if (
+      !entry ||
+      (entry.kind !== 'file' && entry.kind !== 'directory')
+    ) {
+      setPermDraftMode(null);
+      setPermOctalInput('');
+      return;
+    }
+    const parsed = parseRemotePermissionsMode(entry.permissions);
+    if (!parsed || parsed.hasSpecialBits) {
+      setPermDraftMode(null);
+      setPermOctalInput('');
+      return;
+    }
+    setPermDraftMode(parsed.mode);
+    setPermOctalInput(parsed.mode.toString(8).padStart(4, '0'));
+  }, []);
+
   async function showProperties(entry: RemoteEntry) {
-    try { setProperties(await filesApi.properties(owner(), entry.path)); } catch (reason) { setError(applicationError(reason).message); }
+    try {
+      const next = await filesApi.properties(owner(), entry.path);
+      setProperties(next);
+      syncPermissionsEditor(next);
+    } catch (reason) {
+      setError(applicationError(reason).message);
+    }
+  }
+
+  function closePropertiesModal() {
+    if (applyingPermissions) return;
+    setProperties(null);
+    syncPermissionsEditor(null);
+  }
+
+  const propertiesPermParsed = properties
+    ? parseRemotePermissionsMode(properties.permissions)
+    : null;
+  const propertiesPermReadOnlyReason = !properties
+    ? null
+    : properties.kind === 'symlink'
+      ? 'Permissions cannot be changed on symbolic links.'
+      : properties.kind !== 'file' && properties.kind !== 'directory'
+        ? 'Permissions can only be changed on regular files and directories.'
+        : !propertiesPermParsed
+          ? 'POSIX permission metadata is unavailable for this entry.'
+          : propertiesPermParsed.hasSpecialBits
+            ? 'Entries with setuid, setgid, or sticky bits are read-only here.'
+            : null;
+  const propertiesPermEditable = Boolean(
+    properties && propertiesPermParsed && !propertiesPermReadOnlyReason,
+  );
+  const propertiesCurrentMode = propertiesPermEditable && propertiesPermParsed
+    ? propertiesPermParsed.mode
+    : null;
+
+  function togglePermissionBit(bit: number) {
+    if (!propertiesPermEditable || applyingPermissions) return;
+    const base = permDraftMode ?? propertiesCurrentMode ?? 0;
+    const next = (base ^ bit) & 0o0777;
+    setPermDraftMode(next);
+    setPermOctalInput(next.toString(8).padStart(4, '0'));
+    setPermValidationError(null);
+    setPermApplyError(null);
+  }
+
+  function handlePermissionOctalChange(raw: string) {
+    setPermOctalInput(raw);
+    setPermApplyError(null);
+    const parsed = parseUserOctalModeInput(raw);
+    if (parsed.ok) {
+      setPermDraftMode(parsed.mode);
+      setPermValidationError(null);
+    } else {
+      setPermValidationError(parsed.error);
+    }
+  }
+
+  async function applyPermissions() {
+    if (
+      !properties ||
+      !sftp ||
+      !canMutate ||
+      !propertiesPermEditable ||
+      propertiesCurrentMode === null ||
+      permDraftMode === null ||
+      permValidationError ||
+      permDraftMode === propertiesCurrentMode ||
+      applyingPermissions
+    ) {
+      return;
+    }
+    const targetSession = sftp;
+    const targetPath = properties.path;
+    const targetMode = permDraftMode;
+    const generation = approvalGeneration.current;
+    const dirPath = listingPathRef.current ?? listing?.path ?? null;
+    setApplyingPermissions(true);
+    setPermApplyError(null);
+    reportFilesGuardNow(true);
+    try {
+      const plan = await filesApi.planSetPermissions(targetSession, targetPath, targetMode);
+      if (!isCurrent(targetSession, generation) || !ownsPlan(targetSession, plan)) {
+        discardStale(targetSession, [plan]);
+        return;
+      }
+      await filesApi.execute(targetSession, plan.id);
+      if (!isCurrent(targetSession, generation)) return;
+      const refreshed = await filesApi.properties(targetSession, targetPath);
+      if (isCurrent(targetSession, generation)) {
+        setProperties(refreshed);
+        syncPermissionsEditor(refreshed);
+      }
+      if (dirPath && isCurrent(targetSession, generation)) {
+        await loadDirectory(targetSession, dirPath, { type: 'refresh-preserve' });
+      }
+    } catch (reason) {
+      if (isCurrent(targetSession, generation)) {
+        setPermApplyError(applicationError(reason).message);
+      }
+    } finally {
+      if (mounted.current) {
+        setApplyingPermissions(false);
+      }
+      reportFilesGuardNow();
+    }
   }
   const {
     registerExternalEdit,
@@ -3952,7 +4086,105 @@ function FilesWorkspaceInner({
           {currentPath && <span className="mono">{currentPath}</span>}
         </div>
       )}
-      {visible && properties && <Modal title="Remote properties" onClose={() => setProperties(null)}><dl className="properties"><dt>Name</dt><dd>{properties.displayName}</dd><dt>Type</dt><dd>{properties.kind}</dd><dt>Size</dt><dd>{properties.sizeBytes ?? 'Unknown'}</dd><dt>Modified</dt><dd>{properties.modifiedAt ?? 'Unknown'}</dd><dt>Permissions</dt><dd>{formatRemotePermissions(properties.permissions)}</dd><dt>UID / GID</dt><dd>{properties.uid ?? 'Unknown'} / {properties.gid ?? 'Unknown'}</dd></dl><div className="modal-actions"><Button onClick={() => setProperties(null)}>Close</Button></div></Modal>}
+      {visible && properties && (
+        <Modal title="Remote properties" onClose={closePropertiesModal}>
+          <dl className="properties">
+            <dt>Name</dt><dd>{properties.displayName}</dd>
+            <dt>Type</dt><dd>{properties.kind}</dd>
+            <dt>Size</dt><dd>{properties.sizeBytes ?? 'Unknown'}</dd>
+            <dt>Modified</dt><dd>{properties.modifiedAt ?? 'Unknown'}</dd>
+            <dt>Permissions</dt><dd>{formatRemotePermissions(properties.permissions)}</dd>
+            <dt>UID / GID</dt><dd>{properties.uid ?? 'Unknown'} / {properties.gid ?? 'Unknown'}</dd>
+          </dl>
+          {propertiesPermReadOnlyReason ? (
+            <p className="properties-perm-readonly" role="note">{propertiesPermReadOnlyReason}</p>
+          ) : propertiesPermEditable && propertiesCurrentMode !== null && permDraftMode !== null ? (
+            <div className="properties-perm-editor">
+              <div className="properties-perm-header">
+                <strong>Edit permissions (POSIX)</strong>
+                <code className="mono">{properties.path}</code>
+              </div>
+              {properties.kind === 'directory' && (
+                <p className="properties-perm-note">Applies to this directory only (non-recursive).</p>
+              )}
+              <div className="properties-perm-grid" role="group" aria-label="POSIX permission bits">
+                <span className="properties-perm-grid-head" aria-hidden="true" />
+                <span className="properties-perm-grid-head">Read</span>
+                <span className="properties-perm-grid-head">Write</span>
+                <span className="properties-perm-grid-head">Execute</span>
+                {([
+                  { label: 'Owner', shift: 6 },
+                  { label: 'Group', shift: 3 },
+                  { label: 'Other', shift: 0 },
+                ] as const).map(({ label, shift }) => (
+                  <Fragment key={label}>
+                    <span className="properties-perm-role">{label}</span>
+                    {([
+                      { perm: 'Read', weight: 4 },
+                      { perm: 'Write', weight: 2 },
+                      { perm: 'Execute', weight: 1 },
+                    ] as const).map(({ perm, weight }) => {
+                      const bit = weight << shift;
+                      return (
+                        <label key={perm} className="properties-perm-cell">
+                          <input
+                            type="checkbox"
+                            aria-label={`${label} ${perm}`}
+                            checked={(permDraftMode & bit) !== 0}
+                            disabled={applyingPermissions || !canMutate}
+                            onChange={() => togglePermissionBit(bit)}
+                          />
+                          <span>{weight}</span>
+                        </label>
+                      );
+                    })}
+                  </Fragment>
+                ))}
+              </div>
+              <div className="properties-perm-controls">
+                <label className="properties-perm-octal">
+                  <span>Octal</span>
+                  <input
+                    type="text"
+                    aria-label="Octal permissions"
+                    inputMode="numeric"
+                    maxLength={4}
+                    value={permOctalInput}
+                    disabled={applyingPermissions || !canMutate}
+                    onChange={(event) => handlePermissionOctalChange(event.target.value)}
+                  />
+                </label>
+                <span className="properties-perm-preview mono">
+                  {formatOctalMode(propertiesCurrentMode)} → {formatOctalMode(permDraftMode)}
+                </span>
+              </div>
+              {(permValidationError || permApplyError) && (
+                <p className="properties-perm-error" role="alert">
+                  {permValidationError ?? permApplyError}
+                </p>
+              )}
+            </div>
+          ) : null}
+          <div className="modal-actions">
+            <Button disabled={applyingPermissions} onClick={closePropertiesModal}>Close</Button>
+            {propertiesPermEditable && propertiesCurrentMode !== null && (
+              <Button
+                variant="primary"
+                disabled={
+                  !canMutate ||
+                  applyingPermissions ||
+                  Boolean(permValidationError) ||
+                  permDraftMode === null ||
+                  permDraftMode === propertiesCurrentMode
+                }
+                onClick={() => void applyPermissions()}
+              >
+                {applyingPermissions ? 'Applying…' : 'Apply permissions'}
+              </Button>
+            )}
+          </div>
+        </Modal>
+      )}
     </section>
   );
 }

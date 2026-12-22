@@ -154,6 +154,18 @@ pub trait SftpClient: Send + Sync {
     ) -> Result<(), AppError> {
         Ok(())
     }
+    async fn posix_mode(&self, _path: &str) -> Result<(EntryIdentity, u32), AppError> {
+        Err(AppError::new(
+            ErrorCode::SftpUnavailable,
+            "Reading remote POSIX permissions is unavailable.",
+        ))
+    }
+    async fn set_permissions(&self, _path: &str, _mode: u32) -> Result<(), AppError> {
+        Err(AppError::new(
+            ErrorCode::SftpUnavailable,
+            "Changing remote POSIX permissions is unavailable.",
+        ))
+    }
     async fn remove_file(&self, path: &str) -> Result<(), AppError>;
     async fn remove_dir(&self, path: &str) -> Result<(), AppError>;
     async fn rename_noclobber(&self, source: &str, destination: &str) -> Result<(), AppError>;
@@ -772,7 +784,7 @@ impl SftpClient for RawSftpClient {
             .mtime
             .and_then(|value| DateTime::<Utc>::from_timestamp(value as i64, 0))
             .map(|value| value.to_rfc3339());
-        let permissions = before.permissions.map(|_| before.permissions().to_string());
+        let permissions = before.permissions.map(format_posix_permissions);
         Ok(ReadOnlyFileBytes {
             bytes,
             modified_at,
@@ -832,6 +844,61 @@ impl SftpClient for RawSftpClient {
             ));
         }
         Ok(())
+    }
+
+    async fn posix_mode(&self, path: &str) -> Result<(EntryIdentity, u32), AppError> {
+        validate_remote_path(path)?;
+        let attrs = self.raw.lstat(path).await.map_err(map_error)?.attrs;
+        match attrs.file_type() {
+            FileType::Symlink => Err(AppError::new(
+                ErrorCode::FilePolicy,
+                "Permissions cannot be changed on symbolic links.",
+            )),
+            FileType::File | FileType::Dir => {
+                let Some(raw_mode) = attrs.permissions else {
+                    return Err(AppError::new(
+                        ErrorCode::FilePolicy,
+                        "Permissions can only be changed on regular files and directories with POSIX mode metadata.",
+                    ));
+                };
+                Ok((identity(&attrs), raw_mode & 0o7777))
+            }
+            FileType::Other => Err(AppError::new(
+                ErrorCode::FilePolicy,
+                "Permissions can only be changed on regular files and directories with POSIX mode metadata.",
+            )),
+        }
+    }
+
+    async fn set_permissions(&self, path: &str, mode: u32) -> Result<(), AppError> {
+        validate_remote_path(path)?;
+        if mode > 0o0777 {
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "Permissions must be a standard POSIX mode between 0000 and 0777.",
+            ));
+        }
+        // Re-check via non-following lstat right before SSH_FXP_SETSTAT (which follows symlinks).
+        let (_current_identity, current_mode) = self.posix_mode(path).await?;
+        if (current_mode & 0o7000) != 0 {
+            return Err(AppError::new(
+                ErrorCode::FilePolicy,
+                "Entries with setuid, setgid, or sticky bits cannot be edited here.",
+            ));
+        }
+        Self::mutation_status(
+            self.raw
+                .setstat(
+                    path,
+                    FileAttributes {
+                        permissions: Some(mode),
+                        ..FileAttributes::default()
+                    },
+                )
+                .await,
+            "The set-permissions reply was lost; refresh before taking another action.",
+        )
+        .await
     }
 
     async fn create_dir(&self, path: &str) -> Result<(), AppError> {
@@ -1203,10 +1270,33 @@ fn remote_entry(
         kind,
         size_bytes: attrs.size.map(|v| v.to_string()),
         modified_at,
-        permissions: attrs.permissions.map(|_| attrs.permissions().to_string()),
+        permissions: attrs.permissions.map(format_posix_permissions),
         uid: attrs.uid,
         gid: attrs.gid,
     })
+}
+
+/// Formats all 12 POSIX permission bits (`0o7777`) into a 9-character symbolic string
+/// preserving setuid (`s`/`S`), setgid (`s`/`S`), and sticky (`t`/`T`) bits.
+fn format_posix_permissions(raw_mode: u32) -> String {
+    let mode = raw_mode & 0o7777;
+    let exec_char = |exec: bool, special: bool, lower: char, upper: char| match (exec, special) {
+        (true, true) => lower,
+        (false, true) => upper,
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    let mut out = String::with_capacity(9);
+    out.push(if mode & 0o0400 != 0 { 'r' } else { '-' });
+    out.push(if mode & 0o0200 != 0 { 'w' } else { '-' });
+    out.push(exec_char(mode & 0o0100 != 0, mode & 0o4000 != 0, 's', 'S'));
+    out.push(if mode & 0o0040 != 0 { 'r' } else { '-' });
+    out.push(if mode & 0o0020 != 0 { 'w' } else { '-' });
+    out.push(exec_char(mode & 0o0010 != 0, mode & 0o2000 != 0, 's', 'S'));
+    out.push(if mode & 0o0004 != 0 { 'r' } else { '-' });
+    out.push(if mode & 0o0002 != 0 { 'w' } else { '-' });
+    out.push(exec_char(mode & 0o0001 != 0, mode & 0o1000 != 0, 't', 'T'));
+    out
 }
 
 fn identity(attrs: &FileAttributes) -> EntryIdentity {
@@ -2965,5 +3055,298 @@ mod fault_tests {
                 ("/var/www/.part2".to_owned(), 0o755),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn posix_mode_and_set_permissions_enforce_safety_and_outcome_unknown() {
+        use russh_sftp::protocol::{Attrs, Name, Status, Version};
+        use std::sync::Mutex;
+
+        struct ChmodState {
+            entries: HashMap<String, Option<u32>>,
+            setstat_calls: Vec<(String, u32)>,
+        }
+
+        struct ChmodHandler {
+            state: Arc<Mutex<ChmodState>>,
+        }
+
+        impl server::Handler for ChmodHandler {
+            type Error = StatusCode;
+
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+
+            async fn init(
+                &mut self,
+                _version: u32,
+                _extensions: HashMap<String, String>,
+            ) -> Result<Version, Self::Error> {
+                Ok(Version {
+                    version: 3,
+                    extensions: HashMap::new(),
+                })
+            }
+
+            async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                let state = self.state.lock().unwrap();
+                let Some(permissions) = state.entries.get(&path).copied() else {
+                    return Err(StatusCode::NoSuchFile);
+                };
+                Ok(Attrs {
+                    id,
+                    attrs: FileAttributes {
+                        size: Some(42),
+                        mtime: Some(1_700_000_000),
+                        permissions,
+                        ..FileAttributes::default()
+                    },
+                })
+            }
+
+            async fn setstat(
+                &mut self,
+                id: u32,
+                path: String,
+                attrs: FileAttributes,
+            ) -> Result<Status, Self::Error> {
+                let mut state = self.state.lock().unwrap();
+                if let Some(mode) = attrs.permissions {
+                    state.setstat_calls.push((path.clone(), mode));
+                    if let Some(Some(existing)) = state.entries.get_mut(&path) {
+                        *existing = (*existing & !0o7777) | (mode & 0o7777);
+                    }
+                }
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+
+            async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+                Ok(Name {
+                    id,
+                    files: vec![russh_sftp::protocol::File::new(
+                        path,
+                        FileAttributes::default(),
+                    )],
+                })
+            }
+        }
+
+        let state = Arc::new(Mutex::new(ChmodState {
+            entries: HashMap::from([
+                ("/srv/test/app.sh".into(), Some(0o100644)),
+                ("/srv/test/public".into(), Some(0o040750)),
+                ("/srv/test/link".into(), Some(0o120777)),
+                ("/srv/test/fifo".into(), Some(0o010644)),
+                ("/srv/test/nomode".into(), None),
+                ("/srv/test/suid".into(), Some(0o104755)),
+                ("/srv/test/sgid".into(), Some(0o042755)),
+                ("/srv/test/sticky".into(), Some(0o041777)),
+            ]),
+            setstat_calls: Vec::new(),
+        }));
+
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        server::run(
+            server_stream,
+            ChmodHandler {
+                state: Arc::clone(&state),
+            },
+        )
+        .await;
+        let client = RawSftpClient::connect(client_stream, HostId::new(), HostSessionId::new())
+            .await
+            .unwrap();
+
+        // Symlink and non-POSIX rejections.
+        assert_eq!(
+            client.posix_mode("/srv/test/link").await.unwrap_err().code,
+            ErrorCode::FilePolicy
+        );
+        assert_eq!(
+            client
+                .set_permissions("/srv/test/link", 0o644)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
+        );
+        assert_eq!(
+            client.posix_mode("/srv/test/fifo").await.unwrap_err().code,
+            ErrorCode::FilePolicy
+        );
+        assert_eq!(
+            client
+                .posix_mode("/srv/test/nomode")
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
+        );
+
+        // Requested modes > 0o0777 fail validation.
+        for bad_mode in [0o4755, 0o1777, 0o10000] {
+            assert_eq!(
+                client
+                    .set_permissions("/srv/test/app.sh", bad_mode)
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Validation
+            );
+        }
+
+        // Existing special-bit entries fail closed with FilePolicy and preserve 12-bit formatting in stat().
+        assert_eq!(
+            client
+                .stat("/srv/test/suid")
+                .await
+                .unwrap()
+                .permissions
+                .as_deref(),
+            Some("rwsr-xr-x")
+        );
+        assert_eq!(
+            client
+                .stat("/srv/test/sgid")
+                .await
+                .unwrap()
+                .permissions
+                .as_deref(),
+            Some("rwxr-sr-x")
+        );
+        assert_eq!(
+            client
+                .stat("/srv/test/sticky")
+                .await
+                .unwrap()
+                .permissions
+                .as_deref(),
+            Some("rwxrwxrwt")
+        );
+        for special_path in ["/srv/test/suid", "/srv/test/sgid", "/srv/test/sticky"] {
+            assert_eq!(
+                client
+                    .set_permissions(special_path, 0o755)
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::FilePolicy
+            );
+        }
+
+        // Valid regular file and directory updates succeed.
+        let (file_id, file_mode) = client.posix_mode("/srv/test/app.sh").await.unwrap();
+        assert_eq!(file_id.kind, RemoteEntryKind::File);
+        assert_eq!(file_mode, 0o0644);
+        client
+            .set_permissions("/srv/test/app.sh", 0o0755)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.posix_mode("/srv/test/app.sh").await.unwrap().1,
+            0o0755
+        );
+
+        let (dir_id, dir_mode) = client.posix_mode("/srv/test/public").await.unwrap();
+        assert_eq!(dir_id.kind, RemoteEntryKind::Directory);
+        assert_eq!(dir_mode, 0o0750);
+        client
+            .set_permissions("/srv/test/public", 0o0755)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.posix_mode("/srv/test/public").await.unwrap().1,
+            0o0755
+        );
+
+        // Lost reply surfaces OutcomeUnknown via abrupt connection close after lstat.
+        let (lost_client_io, lost_server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut io = lost_server_io;
+            let mut buf = [0u8; 4096];
+            // 1. INIT -> VERSION (v3)
+            let n = io.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            let version_pkt = [0u8, 0, 0, 5, 2, 0, 0, 0, 3];
+            io.write_all(&version_pkt).await.unwrap();
+            // 2. REALPATH -> NAME("/")
+            let n = io.read(&mut buf).await.unwrap();
+            assert!(n > 5);
+            let req_id = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]);
+            let mut name = Vec::new();
+            name.push(104u8); // SSH_FXP_NAME
+            name.extend_from_slice(&req_id.to_be_bytes());
+            name.extend_from_slice(&1u32.to_be_bytes());
+            name.extend_from_slice(&1u32.to_be_bytes());
+            name.push(b'/');
+            name.extend_from_slice(&1u32.to_be_bytes());
+            name.push(b'/');
+            name.extend_from_slice(&0u32.to_be_bytes());
+            let mut framed = (name.len() as u32).to_be_bytes().to_vec();
+            framed.extend_from_slice(&name);
+            io.write_all(&framed).await.unwrap();
+            // 3. LSTAT -> ATTRS (regular file 0o100644)
+            let n = io.read(&mut buf).await.unwrap();
+            assert!(n > 5);
+            let req_id = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]);
+            let mut attrs = Vec::new();
+            attrs.push(105u8); // SSH_FXP_ATTRS
+            attrs.extend_from_slice(&req_id.to_be_bytes());
+            attrs.extend_from_slice(&0x0000_0004u32.to_be_bytes()); // PERMISSIONS flag
+            attrs.extend_from_slice(&0o100644u32.to_be_bytes());
+            let mut framed = (attrs.len() as u32).to_be_bytes().to_vec();
+            framed.extend_from_slice(&attrs);
+            io.write_all(&framed).await.unwrap();
+            // 4. SETSTAT -> drop connection without sending status reply.
+            let _ = io.read(&mut buf).await;
+            drop(io);
+        });
+        let lost_client =
+            RawSftpClient::connect(lost_client_io, HostId::new(), HostSessionId::new())
+                .await
+                .unwrap();
+        let err = lost_client
+            .set_permissions("/srv/test/app.sh", 0o0755)
+            .await
+            .unwrap_err();
+        server_task.await.unwrap();
+        assert_eq!(err.code, ErrorCode::OutcomeUnknown);
+
+        let captured = state.lock().unwrap();
+        assert_eq!(
+            captured.setstat_calls,
+            vec![
+                ("/srv/test/app.sh".to_owned(), 0o0755),
+                ("/srv/test/public".to_owned(), 0o0755),
+            ]
+        );
+    }
+
+    #[test]
+    fn format_posix_permissions_preserves_all_12_bits() {
+        for (mode, expected) in [
+            (0o4755, "rwsr-xr-x"),
+            (0o4644, "rwSr--r--"),
+            (0o2755, "rwxr-sr-x"),
+            (0o2644, "rw-r-Sr--"),
+            (0o1755, "rwxr-xr-t"),
+            (0o1644, "rw-r--r-T"),
+            (0o7777, "rwsrwsrwt"),
+            (0o0755, "rwxr-xr-x"),
+            (0o104755, "rwsr-xr-x"),
+        ] {
+            assert_eq!(
+                format_posix_permissions(mode),
+                expected,
+                "mode {mode:#o} should format as {expected}"
+            );
+        }
     }
 }

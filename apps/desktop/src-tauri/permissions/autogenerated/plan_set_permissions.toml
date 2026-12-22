@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-plan-set-permissions"
+description = "Enables the plan_set_permissions command without any pre-configured scope."
+commands.allow = ["plan_set_permissions"]
+
+[[permission]]
+identifier = "deny-plan-set-permissions"
+description = "Denies the plan_set_permissions command without any pre-configured scope."
+commands.deny = ["plan_set_permissions"]

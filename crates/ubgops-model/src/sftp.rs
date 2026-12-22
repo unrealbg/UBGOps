@@ -205,6 +205,7 @@ pub enum FileOperationKind {
     Rename,
     Delete,
     EditText,
+    SetPermissions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

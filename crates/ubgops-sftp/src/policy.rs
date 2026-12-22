@@ -158,6 +158,12 @@ pub enum MutationSpec {
         kind: RemoteEntryKind,
         expected: EntryIdentity,
     },
+    SetPermissions {
+        path: String,
+        expected: EntryIdentity,
+        expected_mode: u32,
+        target_mode: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1687,6 +1693,40 @@ impl FilePlanStore {
                     FilePlanItem {
                         source_display: display_name(path),
                         destination_display: "Permanent deletion".into(),
+                        size_bytes: None,
+                        action: None,
+                        has_conflict: None,
+                    },
+                )
+            }
+            MutationSpec::SetPermissions {
+                path,
+                expected_mode,
+                target_mode,
+                ..
+            } => {
+                validate_remote_path(path)?;
+                if *target_mode > 0o0777 {
+                    return Err(AppError::new(
+                        ErrorCode::Validation,
+                        "Permissions must be a standard POSIX mode between 0000 and 0777.",
+                    ));
+                }
+                if (*expected_mode & 0o7000) != 0 {
+                    return Err(AppError::new(
+                        ErrorCode::FilePolicy,
+                        "Entries with setuid, setgid, or sticky bits cannot be edited here.",
+                    ));
+                }
+                (
+                    FileOperationKind::SetPermissions,
+                    OperationRisk::Moderate,
+                    FilePlanItem {
+                        source_display: display_name(path),
+                        destination_display: format!(
+                            "{:04o} -> {:04o}",
+                            expected_mode, target_mode
+                        ),
                         size_bytes: None,
                         action: None,
                         has_conflict: None,
@@ -4934,5 +4974,69 @@ mod tests {
                 .code,
             ErrorCode::FilePolicy
         );
+    }
+
+    #[test]
+    fn plan_mutation_set_permissions_validates_bounds_and_special_bits() {
+        let client = TreeMockClient::new();
+        let store = FilePlanStore::default();
+        let expected = EntryIdentity {
+            kind: RemoteEntryKind::File,
+            size: Some(12),
+            modified: Some(1_700_000_000),
+        };
+
+        let plan = store
+            .plan_mutation(
+                client.clone(),
+                MutationSpec::SetPermissions {
+                    path: "/srv/test/app.sh".into(),
+                    expected: expected.clone(),
+                    expected_mode: 0o0644,
+                    target_mode: 0o0755,
+                },
+            )
+            .unwrap();
+        assert_eq!(plan.kind, FileOperationKind::SetPermissions);
+        assert_eq!(plan.risk, OperationRisk::Moderate);
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].source_display, "/srv/test/app.sh");
+        assert_eq!(plan.items[0].destination_display, "0644 -> 0755");
+
+        for bad_target in [0o4755, 0o1777, 0o10000] {
+            assert_eq!(
+                store
+                    .plan_mutation(
+                        client.clone(),
+                        MutationSpec::SetPermissions {
+                            path: "/srv/test/app.sh".into(),
+                            expected: expected.clone(),
+                            expected_mode: 0o0644,
+                            target_mode: bad_target,
+                        },
+                    )
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Validation
+            );
+        }
+
+        for special_expected in [0o4755, 0o2755, 0o1777] {
+            assert_eq!(
+                store
+                    .plan_mutation(
+                        client.clone(),
+                        MutationSpec::SetPermissions {
+                            path: "/srv/test/app.sh".into(),
+                            expected: expected.clone(),
+                            expected_mode: special_expected,
+                            target_mode: 0o0755,
+                        },
+                    )
+                    .unwrap_err()
+                    .code,
+                ErrorCode::FilePolicy
+            );
+        }
     }
 }

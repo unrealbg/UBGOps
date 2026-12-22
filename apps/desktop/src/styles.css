@@ -3295,6 +3295,106 @@ input[type='checkbox'] {
   overflow-wrap: anywhere;
 }
 
+.properties-perm-editor {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.properties-perm-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.properties-perm-header strong {
+  font-size: 0.85rem;
+}
+
+.properties-perm-header code {
+  font-size: 0.78rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.properties-perm-note,
+.properties-perm-readonly {
+  margin: 12px 0 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.properties-perm-editor .properties-perm-note {
+  margin: 0;
+}
+
+.properties-perm-grid {
+  display: grid;
+  grid-template-columns: max-content repeat(3, minmax(0, 1fr));
+  gap: 6px 14px;
+  align-items: center;
+  font-size: 0.82rem;
+}
+
+.properties-perm-grid-head {
+  font-size: 0.75rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.properties-perm-role {
+  color: var(--muted);
+}
+
+.properties-perm-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.properties-perm-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.properties-perm-octal {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+}
+
+.properties-perm-octal input {
+  width: 78px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.85rem;
+}
+
+.properties-perm-preview {
+  font-size: 0.8rem;
+  color: var(--text);
+}
+
+.properties-perm-error {
+  margin: 0;
+  font-size: 0.8rem;
+  color: #f87171;
+}
+
 .remote-text-editor {
   padding: 16px;
   border: 1px solid var(--border);

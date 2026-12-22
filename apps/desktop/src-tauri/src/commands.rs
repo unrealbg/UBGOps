@@ -903,6 +903,20 @@ pub async fn plan_delete(
         .await
 }
 #[tauri::command]
+pub async fn plan_set_permissions(
+    lifecycle: State<'_, LifecycleCoordinator>,
+    app: State<'_, Application>,
+    host_id: HostId,
+    host_session_id: HostSessionId,
+    sftp_session_id: SftpSessionId,
+    path: String,
+    mode: u32,
+) -> Result<FileOperationPlan, AppError> {
+    let _permit = lifecycle.admit()?;
+    app.plan_set_permissions(host_id, host_session_id, sftp_session_id, path, mode)
+        .await
+}
+#[tauri::command]
 pub async fn open_remote_text_file(
     lifecycle: State<'_, LifecycleCoordinator>,
     app: State<'_, Application>,

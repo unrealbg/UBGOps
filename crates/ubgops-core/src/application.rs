@@ -200,6 +200,7 @@ impl Application {
                 OperationRisk::Low
             }
             "file.rename"
+            | "file.set_permissions"
             | "file.transfer.accepted"
             | "file.upload_tree"
             | "file.download_tree"

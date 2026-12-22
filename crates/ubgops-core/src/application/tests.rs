@@ -5622,3 +5622,266 @@ async fn plan_and_execute_tree_transfers_record_moderate_risk_audit_events() {
         assert_eq!(ev.outcome, AuditOutcome::Success);
     }
 }
+
+#[tokio::test]
+async fn plan_and_execute_set_permissions_records_moderate_audit_and_fails_closed() {
+    struct ModeAuditClient {
+        info: SftpSessionInfo,
+        entries: std::sync::Mutex<std::collections::HashMap<String, (RemoteEntryKind, u32)>>,
+        fail_set_with: std::sync::Mutex<Option<AppError>>,
+    }
+
+    #[async_trait]
+    impl ubgops_sftp::SftpClient for ModeAuditClient {
+        fn info(&self) -> SftpSessionInfo {
+            self.info.clone()
+        }
+        async fn list(&self, _: &str, _: CancellationToken) -> Result<DirectoryListing, AppError> {
+            unreachable!()
+        }
+        async fn stat(&self, _: &str) -> Result<RemoteEntry, AppError> {
+            unreachable!()
+        }
+        async fn identity(
+            &self,
+            path: &str,
+        ) -> Result<Option<ubgops_sftp::EntryIdentity>, AppError> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .get(path)
+                .map(|(kind, _)| ubgops_sftp::EntryIdentity {
+                    kind: *kind,
+                    size: Some(64),
+                    modified: Some(1_700_000_000),
+                }))
+        }
+        async fn posix_mode(
+            &self,
+            path: &str,
+        ) -> Result<(ubgops_sftp::EntryIdentity, u32), AppError> {
+            let entries = self.entries.lock().unwrap();
+            let Some((kind, mode)) = entries.get(path).copied() else {
+                return Err(AppError::new(ErrorCode::NotFound, "Not found."));
+            };
+            if kind == RemoteEntryKind::Symlink {
+                return Err(AppError::new(
+                    ErrorCode::FilePolicy,
+                    "Permissions cannot be changed on symbolic links.",
+                ));
+            }
+            Ok((
+                ubgops_sftp::EntryIdentity {
+                    kind,
+                    size: Some(64),
+                    modified: Some(1_700_000_000),
+                },
+                mode,
+            ))
+        }
+        async fn set_permissions(&self, path: &str, mode: u32) -> Result<(), AppError> {
+            if let Some(error) = self.fail_set_with.lock().unwrap().clone() {
+                return Err(error);
+            }
+            if let Some((_, existing)) = self.entries.lock().unwrap().get_mut(path) {
+                *existing = mode;
+            }
+            Ok(())
+        }
+        async fn create_dir(&self, _: &str) -> Result<(), AppError> {
+            unreachable!()
+        }
+        async fn remove_file(&self, _: &str) -> Result<(), AppError> {
+            unreachable!()
+        }
+        async fn remove_dir(&self, _: &str) -> Result<(), AppError> {
+            unreachable!()
+        }
+        async fn rename_noclobber(&self, _: &str, _: &str) -> Result<(), AppError> {
+            unreachable!()
+        }
+        async fn upload_staged(
+            &self,
+            _: &mut (dyn AsyncRead + Unpin + Send),
+            _: &str,
+            _: ubgops_sftp::StagingOwnership,
+            _: CancellationToken,
+            _: ubgops_sftp::Progress,
+        ) -> ubgops_sftp::StagedUploadResult {
+            unreachable!()
+        }
+        async fn download(
+            &self,
+            _: &str,
+            _: &mut (dyn AsyncWrite + Unpin + Send),
+            _: CancellationToken,
+            _: ubgops_sftp::Progress,
+        ) -> Result<u64, AppError> {
+            unreachable!()
+        }
+        async fn commit_new(&self, _: &str, _: &str) -> Result<(), AppError> {
+            unreachable!()
+        }
+        async fn commit_replace(&self, _: &str, _: &str) -> Result<(), AppError> {
+            unreachable!()
+        }
+        async fn remove_owned_staging(
+            &self,
+            _: &str,
+        ) -> Result<ubgops_sftp::StagingCleanup, AppError> {
+            unreachable!()
+        }
+        async fn close(&self) {}
+    }
+
+    let (profile, app, _) = setup(false);
+    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    app.connect_host(host.id).await.unwrap();
+    let slot = app.slot(host.id).await;
+    let host_session_id = slot.data.lock().await.connection_id.unwrap();
+    let sftp_session_id = SftpSessionId::new();
+    let secret_path = "/srv/test/audit-chmod-target.sh";
+    let client = Arc::new(ModeAuditClient {
+        info: SftpSessionInfo {
+            id: sftp_session_id,
+            host_id: host.id,
+            host_session_id,
+            protocol_version: 3,
+            extensions: vec![],
+            limits: SftpLimits {
+                max_packet_bytes: None,
+                max_read_bytes: None,
+                max_write_bytes: None,
+                max_open_handles: None,
+                client_chunk_bytes: "65536".into(),
+                listing_entry_cap: 5_000,
+            },
+            root_path: "/srv/test".into(),
+            observation_revision: 0,
+        },
+        entries: std::sync::Mutex::new(std::collections::HashMap::from([
+            (secret_path.into(), (RemoteEntryKind::File, 0o0644)),
+            ("/srv/test/link".into(), (RemoteEntryKind::Symlink, 0o0777)),
+            ("/srv/test/suid".into(), (RemoteEntryKind::File, 0o4755)),
+            (
+                "/srv/test/sgid".into(),
+                (RemoteEntryKind::Directory, 0o2755),
+            ),
+            (
+                "/srv/test/sticky".into(),
+                (RemoteEntryKind::Directory, 0o1777),
+            ),
+        ])),
+        fail_set_with: std::sync::Mutex::new(None),
+    });
+    app.sftp_sessions
+        .lock()
+        .await
+        .insert(host.id, client.clone());
+
+    // Validation & fail-closed checks.
+    assert_eq!(
+        app.plan_set_permissions(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            secret_path.into(),
+            0o4755
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Validation
+    );
+    assert_eq!(
+        app.plan_set_permissions(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            "/srv/test/link".into(),
+            0o0644
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::FilePolicy
+    );
+    for special in ["/srv/test/suid", "/srv/test/sgid", "/srv/test/sticky"] {
+        assert_eq!(
+            app.plan_set_permissions(
+                host.id,
+                host_session_id,
+                sftp_session_id,
+                special.into(),
+                0o0755
+            )
+            .await
+            .unwrap_err()
+            .code,
+            ErrorCode::FilePolicy
+        );
+    }
+
+    // Success path records file.set_permissions Moderate Success without leaking path.
+    let plan = app
+        .plan_set_permissions(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            secret_path.into(),
+            0o0755,
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.kind, ubgops_model::FileOperationKind::SetPermissions);
+    assert_eq!(plan.risk, OperationRisk::Moderate);
+    let jobs = app
+        .execute_file_plan(host.id, host_session_id, sftp_session_id, plan.id)
+        .await
+        .expect("execute_file_plan for SetPermissions must have reviewed risk");
+    assert!(jobs.is_empty());
+
+    // Failed execution path records file.set_permissions Moderate Failed.
+    *client.fail_set_with.lock().unwrap() = Some(AppError::new(
+        ErrorCode::SftpDenied,
+        "The remote account denied this file operation.",
+    ));
+    let fail_plan = app
+        .plan_set_permissions(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            secret_path.into(),
+            0o0600,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        app.execute_file_plan(host.id, host_session_id, sftp_session_id, fail_plan.id)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::SftpDenied
+    );
+
+    let contents = std::fs::read_to_string(profile.path().join("audit.jsonl")).unwrap();
+    assert!(
+        !contents.contains("audit-chmod-target.sh"),
+        "audit.jsonl must not leak remote file paths"
+    );
+    let mode_events: Vec<ubgops_audit::AuditEvent> = contents
+        .lines()
+        .map(|line| serde_json::from_str::<ubgops_audit::AuditEvent>(line).unwrap())
+        .filter(|event| event.operation.kind == "file.set_permissions")
+        .collect();
+    assert_eq!(mode_events.len(), 2);
+    assert_eq!(mode_events[0].host, host.id);
+    assert_eq!(mode_events[0].actor, AuditActor::User);
+    assert_eq!(mode_events[0].operation.risk, OperationRisk::Moderate);
+    assert_eq!(mode_events[0].outcome, AuditOutcome::Success);
+    assert_eq!(mode_events[1].host, host.id);
+    assert_eq!(mode_events[1].actor, AuditActor::User);
+    assert_eq!(mode_events[1].operation.risk, OperationRisk::Moderate);
+    assert_eq!(mode_events[1].outcome, AuditOutcome::Failed);
+}
