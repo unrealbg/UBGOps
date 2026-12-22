@@ -49,6 +49,7 @@ impl HostProbe for LinuxProbe {
             ReadOnlyCommand::CpuStat
             | ReadOnlyCommand::MountedFilesystems
             | ReadOnlyCommand::LoggedInUsers
+            | ReadOnlyCommand::LoggedInUsersLoginctl
             | ReadOnlyCommand::EstablishedConnections
             | ReadOnlyCommand::NetworkDevices
             | ReadOnlyCommand::DiskStats

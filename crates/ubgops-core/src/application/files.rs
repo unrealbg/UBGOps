@@ -419,6 +419,31 @@ impl Application {
             .await
     }
 
+    pub async fn plan_upload_tree(
+        &self,
+        host_id: HostId,
+        host_session_id: HostSessionId,
+        sftp_session_id: SftpSessionId,
+        roots: Vec<ubgops_sftp::LocalUploadRoot>,
+        remote_directory: String,
+        policy: ConflictPolicy,
+    ) -> Result<FileOperationPlan, AppError> {
+        let startup = self.sftp_lifecycle_gate(host_id).await;
+        let _startup_guard = startup.lock().await;
+        let client = self
+            .owned_sftp(host_id, host_session_id, sftp_session_id)
+            .await?;
+        self.file_plans
+            .plan_upload_tree(
+                client,
+                roots,
+                remote_directory,
+                policy,
+                CancellationToken::new(),
+            )
+            .await
+    }
+
     pub async fn plan_download(
         &self,
         host_id: HostId,
@@ -434,9 +459,28 @@ impl Application {
             .owned_sftp(host_id, host_session_id, sftp_session_id)
             .await?;
         ubgops_sftp::validate_local_directory_handle(&local_directory)?;
-        self.file_plans
-            .plan_download(client, remote_paths, local_directory, policy)
-            .await
+        let mut has_directory = false;
+        for path in &remote_paths {
+            if client.stat(path).await?.kind == RemoteEntryKind::Directory {
+                has_directory = true;
+                break;
+            }
+        }
+        if has_directory {
+            self.file_plans
+                .plan_download_tree(
+                    client,
+                    remote_paths,
+                    local_directory,
+                    policy,
+                    CancellationToken::new(),
+                )
+                .await
+        } else {
+            self.file_plans
+                .plan_download(client, remote_paths, local_directory, policy)
+                .await
+        }
     }
 
     pub async fn plan_create_directory(
@@ -587,6 +631,8 @@ impl Application {
             FileOperationKind::EditText => "file.editor_save.accepted",
             FileOperationKind::CreateDirectory => "file.create_directory",
             FileOperationKind::CreateFile => "file.create_file",
+            FileOperationKind::UploadTree => "file.upload_tree",
+            FileOperationKind::DownloadTree => "file.download_tree",
             FileOperationKind::Rename => "file.rename",
             FileOperationKind::Delete => "file.delete",
             _ => "file.transfer.accepted",

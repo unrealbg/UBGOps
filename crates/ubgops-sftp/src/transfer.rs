@@ -1,9 +1,13 @@
 use crate::{
-    DestinationAction, FilePlanStore, InternalPlan, PlanPayload, PlannedDownload, PlannedUpload,
-    Progress, SftpClient, StagedUploadFailure, StagingOwnership,
+    DestinationAction, FilePlanStore, InternalPlan, LocalUploadTreeSource, PlanPayload,
+    PlannedDownload, PlannedDownloadTree, PlannedUpload, PlannedUploadTree, Progress, SftpClient,
+    StagedUploadFailure, StagingOwnership,
     policy::{
-        LocalIdentity, local_identity, validate_local_directory_handle, validate_local_source,
+        LocalIdentity, ensure_non_reparse_local_path, is_reparse_pub, local_identity,
+        open_local_source, validate_local_directory, validate_local_directory_handle,
+        validate_local_source,
     },
+    validate_windows_file_name,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,7 +39,9 @@ struct JobSpec {
 #[derive(Clone)]
 enum Source {
     Local(crate::LocalItem),
+    UploadTree(PlannedUploadTree),
     Remote(crate::policy::RemoteSource),
+    DownloadTree(PlannedDownloadTree),
     Editor {
         bytes: Vec<u8>,
         expected: crate::EditorRevision,
@@ -48,10 +54,17 @@ enum Destination {
         path: String,
         action: DestinationAction<crate::EntryIdentity>,
     },
+    RemoteTree {
+        root_path: String,
+    },
     Local {
         directory: crate::LocalDirectory,
         file_name: String,
         action: DestinationAction<LocalIdentity>,
+    },
+    LocalTree {
+        directory: crate::LocalDirectory,
+        root_name: String,
     },
 }
 struct JobRecord {
@@ -232,6 +245,16 @@ impl TransferManager {
                     .collect::<Result<Vec<_>, _>>()?;
                 self.enqueue_batch(specs).await
             }
+            PlanPayload::UploadTree { client, tree, .. } => {
+                let root_path = tree.remote_root.clone();
+                self.enqueue_batch(vec![JobSpec {
+                    client,
+                    direction: TransferDirection::Upload,
+                    source: Source::UploadTree(tree),
+                    destination: Destination::RemoteTree { root_path },
+                }])
+                .await
+            }
             PlanPayload::Download {
                 client,
                 policy,
@@ -242,6 +265,20 @@ impl TransferManager {
                     .map(|item| download_spec(client.clone(), policy, item))
                     .collect::<Result<Vec<_>, _>>()?;
                 self.enqueue_batch(specs).await
+            }
+            PlanPayload::DownloadTree { client, tree, .. } => {
+                let directory = tree.local_root.clone();
+                let root_name = tree.root_display.clone();
+                self.enqueue_batch(vec![JobSpec {
+                    client,
+                    direction: TransferDirection::Download,
+                    source: Source::DownloadTree(tree),
+                    destination: Destination::LocalTree {
+                        directory,
+                        root_name,
+                    },
+                }])
+                .await
             }
         }
     }
@@ -531,6 +568,7 @@ impl TransferManager {
                 let info = spec.client.info();
                 let id = TransferJobId::new();
                 let (source_display, destination_display, total) = labels(&spec);
+                let (completed_files, total_files) = tree_file_counts(&spec);
                 let view = TransferJob {
                     id,
                     host_id: info.host_id,
@@ -542,6 +580,9 @@ impl TransferManager {
                     state: TransferState::Queued,
                     confirmed_bytes: "0".into(),
                     total_bytes: total.map(|value| value.to_string()),
+                    completed_files,
+                    total_files,
+                    current_item_display: None,
                     error: None,
                     retryable: false,
                 };
@@ -752,6 +793,13 @@ fn download_spec(
         },
     })
 }
+fn tree_file_counts(spec: &JobSpec) -> (Option<u32>, Option<u32>) {
+    match &spec.source {
+        Source::UploadTree(tree) => (Some(0), Some(tree.transfer_files)),
+        Source::DownloadTree(tree) => (Some(0), Some(tree.transfer_files)),
+        _ => (None, None),
+    }
+}
 fn labels(spec: &JobSpec) -> (String, String, Option<u64>) {
     match (&spec.source, &spec.destination) {
         (Source::Editor { bytes, .. }, Destination::Remote { path, .. }) => (
@@ -763,6 +811,11 @@ fn labels(spec: &JobSpec) -> (String, String, Option<u64>) {
             crate::display_name(&s.display_name),
             crate::display_name(path),
             Some(s.size),
+        ),
+        (Source::UploadTree(tree), Destination::RemoteTree { root_path }) => (
+            tree.root_display.clone(),
+            crate::display_name(root_path),
+            Some(tree.transfer_bytes),
         ),
         (
             Source::Remote(s),
@@ -776,12 +829,26 @@ fn labels(spec: &JobSpec) -> (String, String, Option<u64>) {
             crate::display_name(&format!("{}\\{}", directory.display_name, file_name)),
             s.size,
         ),
+        (
+            Source::DownloadTree(tree),
+            Destination::LocalTree {
+                directory,
+                root_name,
+            },
+        ) => (
+            crate::display_name(&tree.remote_root),
+            crate::display_name(&format!("{}\\{}", directory.display_name, root_name)),
+            Some(tree.transfer_bytes),
+        ),
         _ => ("Unavailable".into(), "Unavailable".into(), None),
     }
 }
 fn destination_key(spec: &JobSpec) -> String {
     match &spec.destination {
         Destination::Remote { path, .. } => format!("r:{}:{path}", spec.client.info().id.0),
+        Destination::RemoteTree { root_path } => {
+            format!("rt:{}:{root_path}", spec.client.info().id.0)
+        }
         Destination::Local {
             directory,
             file_name,
@@ -791,6 +858,15 @@ fn destination_key(spec: &JobSpec) -> String {
             directory.identity.object_id.storage_id,
             directory.identity.object_id.file_id,
             file_name.to_lowercase()
+        ),
+        Destination::LocalTree {
+            directory,
+            root_name,
+        } => format!(
+            "lt:{}:{}:{}",
+            directory.identity.object_id.storage_id,
+            directory.identity.object_id.file_id,
+            root_name.to_lowercase()
         ),
     }
 }
@@ -820,8 +896,14 @@ async fn run_transfer(
         (Source::Local(source), destination @ Destination::Remote { .. }) => {
             run_upload(state, id, spec, source, destination, cancel).await
         }
+        (Source::UploadTree(tree), Destination::RemoteTree { .. }) => {
+            run_upload_tree(state, id, spec.client.clone(), tree, cancel).await
+        }
         (Source::Remote(source), destination @ Destination::Local { .. }) => {
             run_download(state, id, spec, source, destination, cancel).await
+        }
+        (Source::DownloadTree(tree), Destination::LocalTree { .. }) => {
+            run_download_tree(state, id, spec.client.clone(), tree, cancel).await
         }
         _ => Err(transfer_error("Invalid transfer specification.")),
     }
@@ -1243,6 +1325,457 @@ where
     Ok(())
 }
 
+async fn ensure_remote_dir(client: &Arc<dyn SftpClient>, path: &str) -> Result<(), AppError> {
+    if let Some(existing) = client.identity(path).await? {
+        if existing.kind != RemoteEntryKind::Directory {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "A remote file or symlink already exists where a directory is required.",
+            ));
+        }
+        return Ok(());
+    }
+    match client.create_dir(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.code == ErrorCode::Conflict => match client.identity(path).await? {
+            Some(existing) if existing.kind == RemoteEntryKind::Directory => Ok(()),
+            _ => Err(AppError::new(
+                ErrorCode::Conflict,
+                "A remote file or symlink already exists where a directory is required.",
+            )),
+        },
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_local_subdir(
+    root: &crate::LocalDirectory,
+    segments: &[String],
+) -> Result<std::path::PathBuf, AppError> {
+    validate_local_directory_handle(root)?;
+    let mut current = root.path.clone();
+    for segment in segments {
+        validate_windows_file_name(segment)?;
+        current.push(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || is_reparse_pub(&meta) {
+                    return Err(AppError::new(
+                        ErrorCode::FilePolicy,
+                        "A local destination directory is a symlink or reparse point.",
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "A local file already exists where a directory is required.",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(create_err) = std::fs::create_dir(&current)
+                    && create_err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(AppError::new(
+                        ErrorCode::LocalAccess,
+                        "A local destination directory could not be created.",
+                    ));
+                }
+                let meta = std::fs::symlink_metadata(&current).map_err(|_| {
+                    AppError::new(
+                        ErrorCode::LocalAccess,
+                        "A local destination directory could not be verified.",
+                    )
+                })?;
+                if meta.file_type().is_symlink()
+                    || is_reparse_pub(&meta)
+                    || !meta.file_type().is_dir()
+                {
+                    return Err(AppError::new(
+                        ErrorCode::FilePolicy,
+                        "A local destination directory failed safety verification.",
+                    ));
+                }
+            }
+            Err(_) => {
+                return Err(AppError::new(
+                    ErrorCode::LocalAccess,
+                    "A local destination directory could not be inspected.",
+                ));
+            }
+        }
+        validate_local_directory(&current)?;
+    }
+    Ok(current)
+}
+
+fn progress_with_offset(
+    state: Arc<Mutex<ManagerState>>,
+    id: TransferJobId,
+    offset: u64,
+) -> Progress {
+    Arc::new(move |bytes| {
+        let total = offset.saturating_add(bytes);
+        if let Ok(mut value) = state.lock()
+            && let Some(job) = value.jobs.get_mut(&id)
+        {
+            job.view.confirmed_bytes = total.to_string();
+        }
+    })
+}
+
+fn update_tree_progress(
+    state: &Arc<Mutex<ManagerState>>,
+    id: TransferJobId,
+    completed_files: u32,
+    confirmed_bytes: u64,
+    current_item: Option<String>,
+) {
+    if let Ok(mut value) = state.lock()
+        && let Some(job) = value.jobs.get_mut(&id)
+    {
+        job.view.completed_files = Some(completed_files);
+        job.view.confirmed_bytes = confirmed_bytes.to_string();
+        job.view.current_item_display = current_item;
+    }
+}
+
+async fn run_upload_tree(
+    state: &Arc<Mutex<ManagerState>>,
+    id: TransferJobId,
+    client: Arc<dyn SftpClient>,
+    tree: &PlannedUploadTree,
+    cancel: CancellationToken,
+) -> Result<(), AppError> {
+    set_state(state, id, TransferState::Transferring);
+    for dir_path in &tree.directories {
+        if cancel.is_cancelled() {
+            return Err(AppError::new(
+                ErrorCode::Cancelled,
+                "The folder upload was cancelled.",
+            ));
+        }
+        ensure_remote_dir(&client, dir_path).await?;
+    }
+
+    let mut base_confirmed: u64 = 0;
+    let mut completed_files: u32 = 0;
+    for entry in &tree.files {
+        if matches!(entry.action, DestinationAction::Skip) {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err(AppError::new(
+                ErrorCode::Cancelled,
+                "The folder upload was cancelled.",
+            ));
+        }
+        update_tree_progress(
+            state,
+            id,
+            completed_files,
+            base_confirmed,
+            Some(entry.relative_display.clone()),
+        );
+        let opened_item = match &entry.source {
+            LocalUploadTreeSource::SingleFile(item) => {
+                validate_local_source(item)?;
+                item.clone()
+            }
+            LocalUploadTreeSource::UnderDirectory {
+                root_dir,
+                relative_segments,
+                expected_identity,
+                expected_size,
+            } => {
+                let full_path = ensure_non_reparse_local_path(root_dir, relative_segments)?;
+                let name = relative_segments
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| transfer_error("Missing local source file name."))?;
+                let item = open_local_source(full_path, name)?;
+                if item.identity != *expected_identity || item.size != *expected_size {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "A local file changed after the folder upload was planned.",
+                    ));
+                }
+                item
+            }
+        };
+        let source_handle = opened_item.handle.try_clone().map_err(|_| {
+            AppError::new(
+                ErrorCode::LocalAccess,
+                "The selected local source handle is unavailable.",
+            )
+        })?;
+        let mut file = tokio::fs::File::from_std(source_handle);
+        tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(0))
+            .await
+            .map_err(|_| {
+                AppError::new(
+                    ErrorCode::LocalAccess,
+                    "The selected local source could not be read from the beginning.",
+                )
+            })?;
+        let current = client.identity(&entry.remote_path).await?;
+        let matches_precondition = match &entry.action {
+            DestinationAction::CreateNew => current.is_none(),
+            DestinationAction::ReplaceExisting(expected) => current.as_ref() == Some(expected),
+            DestinationAction::Skip => true,
+        };
+        if !matches_precondition {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "A remote destination changed after the folder upload was planned.",
+            ));
+        }
+        let parent = crate::parent_remote(&entry.remote_path)?;
+        let staging = crate::join_remote(
+            &parent,
+            &format!(".ubgops-{}-{completed_files}.part", id.0.simple()),
+        )?;
+        let ownership = StagingOwnership::new();
+        let mut staging_guard = RemoteStagingGuard::new(
+            client.clone(),
+            staging.clone(),
+            ownership.clone(),
+            state.clone(),
+            id,
+        );
+        let streamed = match client
+            .upload_staged(
+                &mut file,
+                &staging,
+                ownership,
+                cancel.clone(),
+                progress_with_offset(state.clone(), id, base_confirmed),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(StagedUploadFailure::NotCreated(error))
+            | Err(StagedUploadFailure::CreationOutcomeUnknown(error)) => return Err(error),
+            Err(StagedUploadFailure::OwnedFailure(error)) => {
+                staging_guard.cleanup().await?;
+                if cancel.is_cancelled() && error.code != ErrorCode::OutcomeUnknown {
+                    return Err(AppError::new(
+                        ErrorCode::Cancelled,
+                        "The folder upload was cancelled; completed files remain on the server.",
+                    ));
+                }
+                return Err(error);
+            }
+        };
+        drop(file);
+        if streamed != opened_item.size {
+            staging_guard.cleanup().await?;
+            return Err(transfer_error(
+                "A local source file size changed during folder upload.",
+            ));
+        }
+        if let Err(error) = validate_local_source(&opened_item) {
+            staging_guard.cleanup().await?;
+            return Err(error);
+        }
+        if cancel.is_cancelled() {
+            staging_guard.cleanup().await?;
+            return Err(AppError::new(
+                ErrorCode::Cancelled,
+                "The folder upload was cancelled; completed files remain on the server.",
+            ));
+        }
+        let post_current = match client.identity(&entry.remote_path).await {
+            Ok(value) => value,
+            Err(error) => {
+                staging_guard.cleanup().await?;
+                return Err(error);
+            }
+        };
+        let post_matches = match &entry.action {
+            DestinationAction::CreateNew => post_current.is_none(),
+            DestinationAction::ReplaceExisting(expected) => post_current.as_ref() == Some(expected),
+            DestinationAction::Skip => true,
+        };
+        if !post_matches {
+            staging_guard.cleanup().await?;
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "A remote destination changed during folder upload.",
+            ));
+        }
+        let is_replace = matches!(entry.action, DestinationAction::ReplaceExisting(_));
+        if let Err(error) = client
+            .prepare_upload_permissions(&staging, &entry.remote_path, is_replace)
+            .await
+        {
+            let _ = staging_guard.cleanup().await;
+            return Err(error);
+        }
+        let commit_result = if is_replace {
+            client.commit_replace(&staging, &entry.remote_path).await
+        } else {
+            client.commit_new(&staging, &entry.remote_path).await
+        };
+        match commit_result {
+            Ok(()) => staging_guard.disarm(),
+            Err(error) => match staging_guard.cleanup().await {
+                Ok(()) => return Err(error),
+                Err(_) if error.code == ErrorCode::OutcomeUnknown => {
+                    return Err(AppError::new(
+                        ErrorCode::OutcomeUnknown,
+                        "A final mutation and owned staging cleanup could not be confirmed; refresh before taking another action.",
+                    ));
+                }
+                Err(cleanup_error) => return Err(cleanup_error),
+            },
+        }
+        drop(opened_item);
+        base_confirmed = base_confirmed.saturating_add(streamed);
+        completed_files = completed_files.saturating_add(1);
+        update_tree_progress(state, id, completed_files, base_confirmed, None);
+    }
+    Ok(())
+}
+
+async fn run_download_tree(
+    state: &Arc<Mutex<ManagerState>>,
+    id: TransferJobId,
+    client: Arc<dyn SftpClient>,
+    tree: &PlannedDownloadTree,
+    cancel: CancellationToken,
+) -> Result<(), AppError> {
+    set_state(state, id, TransferState::Transferring);
+    validate_local_directory_handle(&tree.local_root)?;
+    for dir_segs in &tree.directories {
+        if cancel.is_cancelled() {
+            return Err(AppError::new(
+                ErrorCode::Cancelled,
+                "The folder download was cancelled.",
+            ));
+        }
+        ensure_local_subdir(&tree.local_root, dir_segs)?;
+    }
+
+    let mut base_confirmed: u64 = 0;
+    let mut completed_files: u32 = 0;
+    for entry in &tree.files {
+        if matches!(entry.action, DestinationAction::Skip) {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err(AppError::new(
+                ErrorCode::Cancelled,
+                "The folder download was cancelled.",
+            ));
+        }
+        update_tree_progress(
+            state,
+            id,
+            completed_files,
+            base_confirmed,
+            Some(entry.relative_display.clone()),
+        );
+        let local_parent = ensure_local_subdir(&tree.local_root, &entry.relative_dir_segments)?;
+        validate_windows_file_name(&entry.file_name)?;
+        if client.identity(&entry.remote.path).await? != Some(entry.remote.identity.clone()) {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "A remote file changed after the folder download was planned.",
+            ));
+        }
+        let destination = local_parent.join(&entry.file_name);
+        let named = Builder::new()
+            .prefix(".ubgops-")
+            .suffix(".part")
+            .tempfile_in(&local_parent)
+            .map_err(|_| {
+                AppError::new(
+                    ErrorCode::LocalAccess,
+                    "A local staging file could not be created.",
+                )
+            })?;
+        let (staging_file, temp) = named.into_parts();
+        let mut file = tokio::fs::File::from_std(staging_file);
+        let bytes = match client
+            .download(
+                &entry.remote.path,
+                &mut file,
+                cancel.clone(),
+                progress_with_offset(state.clone(), id, base_confirmed),
+            )
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) if cancel.is_cancelled() && error.code != ErrorCode::OutcomeUnknown => {
+                return Err(AppError::new(
+                    ErrorCode::Cancelled,
+                    "The folder download was cancelled; completed files remain locally.",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        if entry.remote.size.is_some_and(|size| size != bytes) {
+            return Err(transfer_error(
+                "A remote file size changed during folder download.",
+            ));
+        }
+        if client.identity(&entry.remote.path).await? != Some(entry.remote.identity.clone()) {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "A remote file changed during folder download.",
+            ));
+        }
+        file.sync_all()
+            .await
+            .map_err(|_| transfer_error("A local staging file could not be synchronized."))?;
+        drop(file);
+        if cancel.is_cancelled() {
+            return Err(AppError::new(
+                ErrorCode::Cancelled,
+                "The folder download was cancelled; completed files remain locally.",
+            ));
+        }
+        validate_local_directory_handle(&tree.local_root)?;
+        validate_local_directory(&local_parent)?;
+        let current = local_identity(&destination)?;
+        let matches_dest = match &entry.action {
+            DestinationAction::CreateNew => current.is_none(),
+            DestinationAction::ReplaceExisting(expected) => current.as_ref() == Some(expected),
+            DestinationAction::Skip => true,
+        };
+        if !matches_dest {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "A local destination changed during folder download.",
+            ));
+        }
+        match &entry.action {
+            DestinationAction::ReplaceExisting(_) => {
+                temp.persist(&destination).map_err(|_| {
+                    AppError::new(
+                        ErrorCode::OutcomeUnknown,
+                        "A local Replace result could not be confirmed.",
+                    )
+                })?;
+            }
+            DestinationAction::CreateNew => {
+                temp.persist_noclobber(&destination).map_err(|_| {
+                    AppError::new(
+                        ErrorCode::Conflict,
+                        "A local destination appeared before finalization.",
+                    )
+                })?;
+            }
+            DestinationAction::Skip => continue,
+        }
+        base_confirmed = base_confirmed.saturating_add(bytes);
+        completed_files = completed_files.saturating_add(1);
+        update_tree_progress(state, id, completed_files, base_confirmed, None);
+    }
+    Ok(())
+}
+
 async fn execute_mutation(
     client: Arc<dyn SftpClient>,
     spec: crate::MutationSpec,
@@ -1301,6 +1834,7 @@ fn set_state(manager: &Arc<Mutex<ManagerState>>, id: TransferJobId, next: Transf
             let terminal = terminal(&job.view.state);
             if terminal {
                 job.active_spec = None;
+                job.view.current_item_display = None;
                 job.view.retryable = false;
             }
             terminal
@@ -1829,6 +2363,9 @@ mod tests {
                     state: TransferState::Queued,
                     confirmed_bytes: "0".into(),
                     total_bytes: total_bytes.map(|value| value.to_string()),
+                    completed_files: None,
+                    total_files: None,
+                    current_item_display: None,
                     error: None,
                     retryable: false,
                 },
@@ -1997,6 +2534,9 @@ mod tests {
             state,
             confirmed_bytes: "0".into(),
             total_bytes: total.map(|value| value.to_string()),
+            completed_files: None,
+            total_files: None,
+            current_item_display: None,
             error: None,
             retryable,
         };
@@ -3425,5 +3965,492 @@ mod tests {
             TransferState::Cancelled
         );
         assert_eq!(client.remove_calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct TreeTransferClient {
+        info: ubgops_model::SftpSessionInfo,
+        dirs: Mutex<HashSet<String>>,
+        created_dirs: Mutex<Vec<String>>,
+        files: Mutex<HashMap<String, Vec<u8>>>,
+        modes: Mutex<HashMap<String, u32>>,
+        staging: Mutex<HashMap<String, Vec<u8>>>,
+        removed_staging: Mutex<Vec<String>>,
+        prep_perms_calls: Mutex<Vec<(String, bool)>>,
+        cancel_on_second_upload: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        upload_count: AtomicUsize,
+    }
+
+    impl TreeTransferClient {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                info: ubgops_model::SftpSessionInfo {
+                    id: SftpSessionId::new(),
+                    host_id: HostId::new(),
+                    host_session_id: HostSessionId::new(),
+                    protocol_version: 3,
+                    extensions: vec![
+                        ubgops_model::SftpExtension {
+                            name: "hardlink@openssh.com".into(),
+                            version: "1".into(),
+                        },
+                        ubgops_model::SftpExtension {
+                            name: "posix-rename@openssh.com".into(),
+                            version: "1".into(),
+                        },
+                    ],
+                    limits: ubgops_model::SftpLimits {
+                        max_packet_bytes: None,
+                        max_read_bytes: None,
+                        max_write_bytes: None,
+                        max_open_handles: None,
+                        client_chunk_bytes: "65536".into(),
+                        listing_entry_cap: 5_000,
+                    },
+                    root_path: "/srv/test".into(),
+                    observation_revision: 0,
+                },
+                dirs: Mutex::new(HashSet::from(["/srv/test".into()])),
+                created_dirs: Mutex::new(Vec::new()),
+                files: Mutex::new(HashMap::new()),
+                modes: Mutex::new(HashMap::new()),
+                staging: Mutex::new(HashMap::new()),
+                removed_staging: Mutex::new(Vec::new()),
+                prep_perms_calls: Mutex::new(Vec::new()),
+                cancel_on_second_upload: None,
+                upload_count: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl SftpClient for TreeTransferClient {
+        fn info(&self) -> ubgops_model::SftpSessionInfo {
+            self.info.clone()
+        }
+        async fn list(
+            &self,
+            path: &str,
+            _: CancellationToken,
+        ) -> Result<ubgops_model::DirectoryListing, AppError> {
+            let prefix = if path == "/" {
+                "/".to_owned()
+            } else {
+                format!("{}/", path.trim_end_matches('/'))
+            };
+            let mut entries = Vec::new();
+            for d in self.dirs.lock().unwrap().iter() {
+                if let Some(rest) = d.strip_prefix(&prefix)
+                    && !rest.is_empty()
+                    && !rest.contains('/')
+                {
+                    entries.push(ubgops_model::RemoteEntry {
+                        name: rest.into(),
+                        display_name: rest.into(),
+                        path: d.clone(),
+                        kind: RemoteEntryKind::Directory,
+                        size_bytes: None,
+                        modified_at: None,
+                        permissions: Some("0755".into()),
+                        uid: None,
+                        gid: None,
+                    });
+                }
+            }
+            for (f, data) in self.files.lock().unwrap().iter() {
+                if let Some(rest) = f.strip_prefix(&prefix)
+                    && !rest.is_empty()
+                    && !rest.contains('/')
+                {
+                    entries.push(ubgops_model::RemoteEntry {
+                        name: rest.into(),
+                        display_name: rest.into(),
+                        path: f.clone(),
+                        kind: RemoteEntryKind::File,
+                        size_bytes: Some(data.len().to_string()),
+                        modified_at: chrono::DateTime::from_timestamp(1_700_000_000, 0)
+                            .map(|dt| dt.to_rfc3339()),
+                        permissions: Some("0644".into()),
+                        uid: None,
+                        gid: None,
+                    });
+                }
+            }
+            Ok(ubgops_model::DirectoryListing {
+                host_id: self.info.host_id,
+                host_session_id: self.info.host_session_id,
+                sftp_session_id: self.info.id,
+                path: path.into(),
+                entries,
+                partial: false,
+                entry_cap: 5_000,
+            })
+        }
+        async fn stat(&self, path: &str) -> Result<ubgops_model::RemoteEntry, AppError> {
+            let name = path.rsplit_once('/').map_or(path, |(_, n)| n);
+            if self.dirs.lock().unwrap().contains(path) {
+                return Ok(ubgops_model::RemoteEntry {
+                    name: name.into(),
+                    display_name: name.into(),
+                    path: path.into(),
+                    kind: RemoteEntryKind::Directory,
+                    size_bytes: None,
+                    modified_at: None,
+                    permissions: Some("0755".into()),
+                    uid: None,
+                    gid: None,
+                });
+            }
+            if let Some(data) = self.files.lock().unwrap().get(path) {
+                return Ok(ubgops_model::RemoteEntry {
+                    name: name.into(),
+                    display_name: name.into(),
+                    path: path.into(),
+                    kind: RemoteEntryKind::File,
+                    size_bytes: Some(data.len().to_string()),
+                    modified_at: chrono::DateTime::from_timestamp(1_700_000_000, 0)
+                        .map(|dt| dt.to_rfc3339()),
+                    permissions: Some("0644".into()),
+                    uid: None,
+                    gid: None,
+                });
+            }
+            Err(AppError::new(ErrorCode::NotFound, "Not found"))
+        }
+        async fn identity(&self, path: &str) -> Result<Option<crate::EntryIdentity>, AppError> {
+            if self.dirs.lock().unwrap().contains(path) {
+                return Ok(Some(crate::EntryIdentity {
+                    kind: RemoteEntryKind::Directory,
+                    size: None,
+                    modified: None,
+                }));
+            }
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .get(path)
+                .map(|data| crate::EntryIdentity {
+                    kind: RemoteEntryKind::File,
+                    size: Some(data.len() as u64),
+                    modified: Some(1_700_000_000),
+                }))
+        }
+        async fn create_dir(&self, path: &str) -> Result<(), AppError> {
+            let mut dirs = self.dirs.lock().unwrap();
+            if !dirs.insert(path.into()) {
+                return Err(AppError::new(ErrorCode::Conflict, "Exists"));
+            }
+            self.created_dirs.lock().unwrap().push(path.into());
+            Ok(())
+        }
+        async fn prepare_upload_permissions(
+            &self,
+            staging: &str,
+            destination: &str,
+            replace: bool,
+        ) -> Result<(), AppError> {
+            self.prep_perms_calls
+                .lock()
+                .unwrap()
+                .push((destination.into(), replace));
+            let mode = if replace {
+                self.modes
+                    .lock()
+                    .unwrap()
+                    .get(destination)
+                    .copied()
+                    .unwrap_or(0o644)
+            } else {
+                0o644
+            };
+            self.modes.lock().unwrap().insert(staging.into(), mode);
+            Ok(())
+        }
+        async fn remove_file(&self, _: &str) -> Result<(), AppError> {
+            Err(transfer_error("unused"))
+        }
+        async fn remove_dir(&self, _: &str) -> Result<(), AppError> {
+            Err(transfer_error("unused"))
+        }
+        async fn rename_noclobber(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Err(transfer_error("unused"))
+        }
+        async fn upload_staged(
+            &self,
+            reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+            staging: &str,
+            ownership: StagingOwnership,
+            cancel: CancellationToken,
+            progress: Progress,
+        ) -> crate::StagedUploadResult {
+            ownership.mark_owned();
+            let count = self.upload_count.fetch_add(1, Ordering::SeqCst);
+            if count == 1
+                && let Some((started, release)) = &self.cancel_on_second_upload
+            {
+                started.notify_one();
+                tokio::select! {
+                    _ = release.notified() => {}
+                    _ = cancel.cancelled() => {
+                        return Err(StagedUploadFailure::OwnedFailure(AppError::new(
+                            ErrorCode::Cancelled,
+                            "cancelled",
+                        )));
+                    }
+                }
+            }
+            let mut bytes = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(reader, &mut bytes)
+                .await
+                .map_err(|_| StagedUploadFailure::OwnedFailure(transfer_error("read failed")))?;
+            let len = bytes.len() as u64;
+            progress(len);
+            self.staging.lock().unwrap().insert(staging.into(), bytes);
+            Ok(len)
+        }
+        async fn download(
+            &self,
+            remote: &str,
+            writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+            _: CancellationToken,
+            progress: Progress,
+        ) -> Result<u64, AppError> {
+            let bytes = self
+                .files
+                .lock()
+                .unwrap()
+                .get(remote)
+                .cloned()
+                .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Not found"))?;
+            tokio::io::AsyncWriteExt::write_all(writer, &bytes)
+                .await
+                .map_err(|_| transfer_error("write failed"))?;
+            let len = bytes.len() as u64;
+            progress(len);
+            Ok(len)
+        }
+        async fn commit_new(&self, staging: &str, destination: &str) -> Result<(), AppError> {
+            let bytes = self.staging.lock().unwrap().remove(staging).unwrap();
+            let mode = self.modes.lock().unwrap().remove(staging).unwrap_or(0o600);
+            self.files.lock().unwrap().insert(destination.into(), bytes);
+            self.modes.lock().unwrap().insert(destination.into(), mode);
+            Ok(())
+        }
+        async fn commit_replace(&self, staging: &str, destination: &str) -> Result<(), AppError> {
+            let bytes = self.staging.lock().unwrap().remove(staging).unwrap();
+            let mode = self.modes.lock().unwrap().remove(staging).unwrap_or(0o600);
+            self.files.lock().unwrap().insert(destination.into(), bytes);
+            self.modes.lock().unwrap().insert(destination.into(), mode);
+            Ok(())
+        }
+        async fn remove_owned_staging(
+            &self,
+            staging: &str,
+        ) -> Result<crate::StagingCleanup, AppError> {
+            self.staging.lock().unwrap().remove(staging);
+            self.removed_staging.lock().unwrap().push(staging.into());
+            Ok(crate::StagingCleanup::Removed)
+        }
+        async fn close(&self) {}
+    }
+
+    #[tokio::test]
+    async fn tree_upload_and_download_preserve_empty_dirs_modes_and_bytes() {
+        let local = tempfile::tempdir().unwrap();
+        let src_dir = local.path().join("project");
+        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+        std::fs::create_dir_all(src_dir.join("empty")).unwrap();
+        std::fs::write(src_dir.join("root.txt"), b"alpha").unwrap();
+        std::fs::write(src_dir.join("sub/nested.txt"), b"beta-gamma").unwrap();
+
+        let client = TreeTransferClient::new();
+        // Existing file with custom mode 0o750 to verify Replace preserves mode
+        client
+            .dirs
+            .lock()
+            .unwrap()
+            .insert("/srv/test/project".into());
+        client
+            .files
+            .lock()
+            .unwrap()
+            .insert("/srv/test/project/root.txt".into(), b"old".to_vec());
+        client
+            .modes
+            .lock()
+            .unwrap()
+            .insert("/srv/test/project/root.txt".into(), 0o750);
+
+        let store = FilePlanStore::default();
+        let manager = TransferManager::new();
+        let upload_plan = store
+            .plan_upload_tree(
+                client.clone(),
+                vec![crate::LocalUploadRoot::Directory {
+                    name: "project".into(),
+                    directory: crate::open_local_directory(src_dir).unwrap(),
+                }],
+                "/srv/test".into(),
+                ConflictPolicy::Replace,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let internal = store
+            .consume(
+                upload_plan.id,
+                upload_plan.host_id,
+                upload_plan.host_session_id,
+                upload_plan.sftp_session_id,
+            )
+            .unwrap();
+        let jobs = manager.execute(internal).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        let done = wait_for_state(&manager, jobs[0].id, TransferState::Completed).await;
+        assert_eq!(done.completed_files, Some(2));
+        assert_eq!(done.total_files, Some(2));
+        assert_eq!(done.confirmed_bytes, "15");
+        assert!(done.current_item_display.is_none());
+        assert!(
+            client
+                .dirs
+                .lock()
+                .unwrap()
+                .contains("/srv/test/project/empty")
+        );
+        assert_eq!(
+            client
+                .modes
+                .lock()
+                .unwrap()
+                .get("/srv/test/project/root.txt"),
+            Some(&0o750)
+        );
+        assert_eq!(
+            client
+                .modes
+                .lock()
+                .unwrap()
+                .get("/srv/test/project/sub/nested.txt"),
+            Some(&0o644)
+        );
+        assert_eq!(
+            client
+                .files
+                .lock()
+                .unwrap()
+                .get("/srv/test/project/root.txt")
+                .unwrap(),
+            b"alpha"
+        );
+        assert_eq!(
+            client
+                .files
+                .lock()
+                .unwrap()
+                .get("/srv/test/project/sub/nested.txt")
+                .unwrap(),
+            b"beta-gamma"
+        );
+
+        // Now download the same tree into a fresh local directory
+        let dst_parent = tempfile::tempdir().unwrap();
+        let dl_plan = store
+            .plan_download_tree(
+                client.clone(),
+                vec!["/srv/test/project".into()],
+                crate::open_local_directory(dst_parent.path().to_path_buf()).unwrap(),
+                ConflictPolicy::Skip,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let dl_internal = store
+            .consume(
+                dl_plan.id,
+                dl_plan.host_id,
+                dl_plan.host_session_id,
+                dl_plan.sftp_session_id,
+            )
+            .unwrap();
+        let dl_jobs = manager.execute(dl_internal).await.unwrap();
+        assert_eq!(dl_jobs.len(), 1);
+        let dl_done = wait_for_state(&manager, dl_jobs[0].id, TransferState::Completed).await;
+        assert_eq!(dl_done.completed_files, Some(2));
+        assert_eq!(dl_done.total_files, Some(2));
+        assert!(dst_parent.path().join("project/empty").is_dir());
+        assert_eq!(
+            std::fs::read(dst_parent.path().join("project/root.txt")).unwrap(),
+            b"alpha"
+        );
+        assert_eq!(
+            std::fs::read(dst_parent.path().join("project/sub/nested.txt")).unwrap(),
+            b"beta-gamma"
+        );
+    }
+
+    #[tokio::test]
+    async fn tree_upload_mid_tree_cancel_cleans_active_staging_and_keeps_committed_files() {
+        let local = tempfile::tempdir().unwrap();
+        let src_dir = local.path().join("batch");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("a.txt"), b"first").unwrap();
+        std::fs::write(src_dir.join("b.txt"), b"second").unwrap();
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut raw = Arc::try_unwrap(TreeTransferClient::new()).ok().unwrap();
+        raw.cancel_on_second_upload = Some((started.clone(), release));
+        let client = Arc::new(raw);
+        let info = client.info();
+
+        let store = FilePlanStore::default();
+        let manager = TransferManager::new();
+        let plan = store
+            .plan_upload_tree(
+                client.clone(),
+                vec![crate::LocalUploadRoot::Directory {
+                    name: "batch".into(),
+                    directory: crate::open_local_directory(src_dir).unwrap(),
+                }],
+                "/srv/test".into(),
+                ConflictPolicy::Skip,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let internal = store
+            .consume(
+                plan.id,
+                plan.host_id,
+                plan.host_session_id,
+                plan.sftp_session_id,
+            )
+            .unwrap();
+        let jobs = manager.execute(internal).await.unwrap();
+        started.notified().await;
+        manager
+            .cancel(jobs[0].id, info.host_id, info.host_session_id, info.id)
+            .unwrap();
+        let cancelled = wait_for_state(&manager, jobs[0].id, TransferState::Cancelled).await;
+        assert_eq!(cancelled.completed_files, Some(1));
+        assert_eq!(
+            client
+                .files
+                .lock()
+                .unwrap()
+                .get("/srv/test/batch/a.txt")
+                .unwrap(),
+            b"first"
+        );
+        assert!(
+            !client
+                .files
+                .lock()
+                .unwrap()
+                .contains_key("/srv/test/batch/b.txt")
+        );
+        assert!(client.staging.lock().unwrap().is_empty());
+        assert_eq!(client.removed_staging.lock().unwrap().len(), 1);
     }
 }

@@ -117,6 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         FileOperationKind::decl(&config),
         PlannedDestinationAction::decl(&config),
         FilePlanItem::decl(&config),
+        TreePlanSummary::decl(&config),
         FileOperationPlan::decl(&config),
         TransferDirection::decl(&config),
         TransferState::decl(&config),

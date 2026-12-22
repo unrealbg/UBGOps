@@ -51,6 +51,7 @@ fn main() {
             "plan_remote_text_save",
             "discard_remote_text_document",
             "choose_upload_files",
+            "choose_upload_folder",
             "choose_download_directory",
             "claim_drag_drop_upload",
             "discard_drag_drop",

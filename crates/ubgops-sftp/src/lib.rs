@@ -15,9 +15,11 @@ pub use path::{
 };
 pub use policy::{
     DestinationAction, FilePlanStore, InternalPlan, LocalDirectory, LocalIdentity, LocalItem,
-    LocalObjectId, MutationSpec, PlanPayload, PlannedDownload, PlannedUpload, RemoteSource,
-    content_sha256_hex, open_local_directory, open_local_source, validate_local_directory,
-    validate_local_directory_handle,
+    LocalObjectId, LocalUploadRoot, LocalUploadTreeSource, MAX_TREE_DEPTH, MAX_TREE_ENTRIES,
+    MAX_TREE_FILES, MAX_TREE_SCAN_TIMEOUT, MAX_TREE_TOTAL_BYTES, MutationSpec, PlanPayload,
+    PlannedDownload, PlannedDownloadTree, PlannedTreeDownloadFile, PlannedTreeUploadFile,
+    PlannedUpload, PlannedUploadTree, RemoteSource, content_sha256_hex, open_local_directory,
+    open_local_source, validate_local_directory, validate_local_directory_handle,
 };
 pub use transfer::TransferManager;
 

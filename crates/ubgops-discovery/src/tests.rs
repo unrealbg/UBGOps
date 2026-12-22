@@ -37,6 +37,7 @@ impl RemoteSession for PartialSession {
             | ReadOnlyCommand::BlockDeviceMetadata
             | ReadOnlyCommand::MountedFilesystems
             | ReadOnlyCommand::LoggedInUsers
+            | ReadOnlyCommand::LoggedInUsersLoginctl
             | ReadOnlyCommand::EstablishedConnections
             | ReadOnlyCommand::ListeningPorts | ReadOnlyCommand::DnsConfiguration | ReadOnlyCommand::NetworkRoutesV4 | ReadOnlyCommand::NetworkRoutesV6 | ReadOnlyCommand::SystemServices | ReadOnlyCommand::NetworkAddresses | ReadOnlyCommand::SystemJournal | ReadOnlyCommand::DockerContainers => {
                 panic!("on-demand inventory is not a connection probe")

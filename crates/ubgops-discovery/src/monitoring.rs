@@ -848,6 +848,36 @@ pub async fn observe_monitor(
             Err(_) => {}
         }
     }
+    // Ubuntu 24.04 omits /var/run/utmp, so `who` may succeed with empty output (or fail)
+    // while active SSH sessions exist. Fall back to systemd-logind only when `who` yielded none.
+    if reading.logged_in_users.as_ref().is_none_or(Vec::is_empty) {
+        if cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
+        match engine
+            .execute(
+                session,
+                &engine.plan(ReadOnlyCommand::LoggedInUsersLoginctl),
+                cancellation.clone(),
+            )
+            .await
+        {
+            Ok(output) => {
+                if let Ok(users) = parse_loginctl_sessions(&output) {
+                    reading.logged_in_users = Some(users);
+                }
+            }
+            Err(error) if error.code == ErrorCode::Cancelled || cancellation.is_cancelled() => {
+                return Err(cancelled());
+            }
+            Err(error) if error.code == ErrorCode::Connection => return Err(error),
+            Err(_) => {
+                if reading.logged_in_users.is_none() {
+                    reading.logged_in_users = Some(Vec::new());
+                }
+            }
+        }
+    }
     reading.observed_at = chrono::Utc::now().to_rfc3339();
     Ok(reading)
 }
@@ -972,6 +1002,47 @@ pub fn parse_logged_in_users(output: &str) -> Result<Vec<LoggedInUserCount>, App
         let Some(username) = line.split_whitespace().next() else {
             continue;
         };
+        if username.is_empty()
+            || username.len() > 64
+            || username
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            continue;
+        }
+        let entry = counts.entry(username.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+    let mut users: Vec<LoggedInUserCount> = counts
+        .into_iter()
+        .map(|(username, sessions)| LoggedInUserCount { username, sessions })
+        .collect();
+    users.sort_by(|a, b| {
+        b.sessions
+            .cmp(&a.sessions)
+            .then_with(|| a.username.cmp(&b.username))
+    });
+    users.truncate(MAX_USER_BUCKETS);
+    Ok(users)
+}
+
+/// Parses `LC_ALL=C loginctl list-sessions --no-legend` output into bounded per-user session counts.
+/// Expected columns: `SESSION UID USER SEAT TTY ...`
+pub fn parse_loginctl_sessions(output: &str) -> Result<Vec<LoggedInUserCount>, AppError> {
+    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        if cols[1].parse::<u32>().is_err() {
+            continue;
+        }
+        let username = cols[2];
         if username.is_empty()
             || username.len() > 64
             || username
@@ -1479,6 +1550,7 @@ mod tests {
                     ReadOnlyCommand::BlockDeviceMetadata => Ok(String::new()),
                     ReadOnlyCommand::MountedFilesystems
                     | ReadOnlyCommand::LoggedInUsers
+                    | ReadOnlyCommand::LoggedInUsersLoginctl
                     | ReadOnlyCommand::EstablishedConnections => Ok(String::new()),
                     _ => unreachable!(),
                 }
@@ -1579,5 +1651,152 @@ tcp ESTAB 0 0 10.0.0.5:9004 10.0.0.9:40004
                 count: 1
             }
         );
+    }
+
+    #[test]
+    fn parses_loginctl_sessions_with_aggregation_cap_and_malformed_filtering() {
+        assert!(parse_loginctl_sessions("").unwrap().is_empty());
+        let long_user = "u".repeat(65);
+        let sample = format!(
+            "\
+  42 1000 alice - pts/0
+  43 0 root - pts/1
+  44 0 root -
+  short line
+  baduid notanumber bob - pts/2
+  45 1001 {long_user} - pts/3
+  46 1002 bad\x07user - pts/4
+  47 1003 u1 - pts/5
+  48 1004 u2 - pts/6
+  49 1005 u3 - pts/7
+  50 1006 u4 - pts/8
+  51 1007 u5 - pts/9
+  52 1008 u6 - pts/10
+  53 1009 u7 - pts/11
+  54 1010 u8 - pts/12
+"
+        );
+        let users = parse_loginctl_sessions(&sample).unwrap();
+        assert_eq!(users.len(), MAX_USER_BUCKETS);
+        assert_eq!(
+            users[0],
+            LoggedInUserCount {
+                username: "root".into(),
+                sessions: 2,
+            }
+        );
+        assert_eq!(
+            users[1],
+            LoggedInUserCount {
+                username: "alice".into(),
+                sessions: 1,
+            }
+        );
+        assert!(!users.iter().any(|u| u.username.len() > 64));
+        assert!(!users.iter().any(|u| u.username.contains('\x07')));
+        assert!(!users.iter().any(|u| u.username == "bob"));
+    }
+
+    #[tokio::test]
+    async fn observe_monitor_skips_loginctl_when_who_populated_and_falls_back_when_empty() {
+        struct MonitorStub {
+            who_output: String,
+            loginctl_result: Result<String, AppError>,
+            loginctl_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl RemoteSession for MonitorStub {
+            async fn execute(
+                &self,
+                command: ReadOnlyCommand,
+                _: CancellationToken,
+            ) -> Result<String, AppError> {
+                match command {
+                    ReadOnlyCommand::CpuStat => Ok("cpu 100 0 50 850 10 0 0 0\n".into()),
+                    ReadOnlyCommand::Memory => Ok(
+                        "MemTotal: 4096 kB\nMemAvailable: 2048 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n"
+                            .into(),
+                    ),
+                    ReadOnlyCommand::RootFilesystem => Ok("/dev/sda 1000 200 800 20% /\n".into()),
+                    ReadOnlyCommand::NetworkDevices => {
+                        Ok("a\nb\n eth0: 100 0 0 0 0 0 0 0 200 0 0 0 0 0 0 0\n".into())
+                    }
+                    ReadOnlyCommand::DiskStats => {
+                        Ok(" 8 0 sda 1 0 100 0 1 0 200 0 0 0 0 0 0 0 0 0 0\n".into())
+                    }
+                    ReadOnlyCommand::BlockDeviceMetadata
+                    | ReadOnlyCommand::MountedFilesystems
+                    | ReadOnlyCommand::EstablishedConnections => Ok(String::new()),
+                    ReadOnlyCommand::LoggedInUsers => Ok(self.who_output.clone()),
+                    ReadOnlyCommand::LoggedInUsersLoginctl => {
+                        self.loginctl_calls.fetch_add(1, Ordering::Relaxed);
+                        self.loginctl_result.clone()
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            async fn disconnect(&self) -> Result<(), AppError> {
+                Ok(())
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+
+        // Case (a): `who` populated -> fallback skipped.
+        let who_populated = MonitorStub {
+            who_output: "alice pts/0 2026-12-22 10:00 (10.0.0.2)\n".into(),
+            loginctl_result: Ok("1 0 root - pts/0\n".into()),
+            loginctl_calls: AtomicUsize::new(0),
+        };
+        let reading = observe_monitor(&who_populated, CancellationToken::new())
+            .await
+            .expect("who populated succeeds");
+        assert_eq!(who_populated.loginctl_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            reading.logged_in_users.unwrap(),
+            vec![LoggedInUserCount {
+                username: "alice".into(),
+                sessions: 1,
+            }]
+        );
+
+        // Case (b): `who` empty + `loginctl` populated (utmp-less Ubuntu 24.04).
+        let who_empty = MonitorStub {
+            who_output: String::new(),
+            loginctl_result: Ok(
+                "  10 0 root - pts/0\n  11 0 root - pts/1\n  12 1000 ops - pts/2\n".into(),
+            ),
+            loginctl_calls: AtomicUsize::new(0),
+        };
+        let reading = observe_monitor(&who_empty, CancellationToken::new())
+            .await
+            .expect("loginctl fallback succeeds");
+        assert_eq!(who_empty.loginctl_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            reading.logged_in_users.unwrap(),
+            vec![
+                LoggedInUserCount {
+                    username: "root".into(),
+                    sessions: 2,
+                },
+                LoggedInUserCount {
+                    username: "ops".into(),
+                    sessions: 1,
+                },
+            ]
+        );
+
+        // Case (c): both empty / `loginctl` absent degrades gracefully to empty list.
+        let absent = MonitorStub {
+            who_output: String::new(),
+            loginctl_result: Err(AppError::new(ErrorCode::Discovery, "loginctl not found")),
+            loginctl_calls: AtomicUsize::new(0),
+        };
+        let reading = observe_monitor(&absent, CancellationToken::new())
+            .await
+            .expect("missing loginctl degrades gracefully");
+        assert_eq!(absent.loginctl_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(reading.logged_in_users.unwrap(), Vec::new());
     }
 }
