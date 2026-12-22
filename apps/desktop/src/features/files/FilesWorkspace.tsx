@@ -19,7 +19,14 @@ import { useHostSession } from '../../api/queries';
 import { Icon } from '../../components/Icon';
 import { FileTypeIcon, hasBinaryExtension } from '../../components/FileTypeIcon';
 import { bytesPerSecond } from '../overview/format';
-import { buildRemoteBreadcrumbs, formatRemotePermissions, parentRemotePath } from './remotePath';
+import {
+  buildRemoteBreadcrumbs,
+  formatRemotePermissions,
+  normalizeRemotePath,
+  parentRemotePath,
+  resolveTildeRemotePath,
+} from './remotePath';
+import type { TerminalCwdSignal } from '../terminal/terminalCwd';
 import {
   OVERFLOW_MENU_MAX_HEIGHT_PX,
   buildRenameDestinationPath,
@@ -28,6 +35,7 @@ import {
   computeVisibleBreadcrumbs,
   evaluateFileMutationProtection,
   hasUnsafeClipboardPathChars,
+  normalizeRemotePathForMatch,
   type FileMutationTarget,
   type OverflowMenuLayout,
 } from './filesWorkspaceSync';
@@ -62,6 +70,9 @@ type Approval = {
 
 const AUTO_TREE_MAX_FILES = 25;
 const AUTO_TREE_MAX_BYTES = 50n * 1024n * 1024n;
+const FOLLOW_TERMINAL_DEBOUNCE_MS = 300;
+const FOLLOW_NEGATIVE_CACHE_TTL_MS = 30_000;
+const FOLLOW_NEGATIVE_CACHE_CAP = 64;
 
 function canAutoExecuteTransferPlan(plan: FileOperationPlan): boolean {
   if (plan.kind === 'uploadTree' || plan.kind === 'downloadTree') {
@@ -121,6 +132,9 @@ export function FilesWorkspace(props: {
   onDirectorySnapshotChange?: (snapshot: { currentPath: string | null; files: QuickOpenRemoteFile[] }) => void;
   onTransfersCountChange?: (count: number) => void;
   onLegacyModalGuardChange?: (active: boolean) => void;
+  followTerminalFolder?: boolean;
+  onToggleFollowTerminalFolder?: () => void;
+  terminalCwd?: TerminalCwdSignal | null;
 }) {
   const outerRegistry = useOptionalReadOnlyEditor();
   if (outerRegistry) {
@@ -152,6 +166,9 @@ function FilesWorkspaceInner({
   onDirectorySnapshotChange,
   onTransfersCountChange,
   onLegacyModalGuardChange,
+  followTerminalFolder = false,
+  onToggleFollowTerminalFolder,
+  terminalCwd = null,
 }: {
   host: Host;
   visible: boolean;
@@ -171,6 +188,9 @@ function FilesWorkspaceInner({
   onDirectorySnapshotChange?: (snapshot: { currentPath: string | null; files: QuickOpenRemoteFile[] }) => void;
   onTransfersCountChange?: (count: number) => void;
   onLegacyModalGuardChange?: (active: boolean) => void;
+  followTerminalFolder?: boolean;
+  onToggleFollowTerminalFolder?: () => void;
+  terminalCwd?: TerminalCwdSignal | null;
 }) {
   const registry = useReadOnlyEditor();
   const connection = useHostSession(host.id, 1_000);
@@ -318,6 +338,8 @@ function FilesWorkspaceInner({
   const autoRefreshedUploadJobIdsRef = useRef<Set<string>>(new Set());
   const pendingUploadRefreshDirsRef = useRef<Set<string>>(new Set());
   const uploadAutoRefreshTimerRef = useRef<number | null>(null);
+  const followDebounceTimerRef = useRef<number | null>(null);
+  const followNegativeCacheRef = useRef<{ sessionKey: string; entries: Map<string, number> } | null>(null);
   const triggerCoalescedRefreshRef = useRef<
     (
       initialSession: SftpSessionInfo,
@@ -357,6 +379,10 @@ function FilesWorkspaceInner({
       if (uploadAutoRefreshTimerRef.current !== null) {
         window.clearTimeout(uploadAutoRefreshTimerRef.current);
         uploadAutoRefreshTimerRef.current = null;
+      }
+      if (followDebounceTimerRef.current !== null) {
+        window.clearTimeout(followDebounceTimerRef.current);
+        followDebounceTimerRef.current = null;
       }
     };
   }, []);
@@ -760,18 +786,23 @@ function FilesWorkspaceInner({
       | { type: 'push' }
       | { type: 'replace' }
       | { type: 'history'; targetIndex?: number; preserveError?: boolean }
-      | { type: 'refresh-preserve'; acknowledgeSeq?: number } = { type: 'push' },
+      | { type: 'refresh-preserve'; acknowledgeSeq?: number }
+      | { type: 'follow' } = { type: 'push' },
   ): Promise<boolean> => {
+    const isFollow = mode.type === 'follow';
     const isPreserveRefresh = mode.type === 'refresh-preserve';
-    const preserveExistingError = isPreserveRefresh || (mode.type === 'history' && mode.preserveError === true);
-    if (!isPreserveRefresh) {
+    const preserveExistingError =
+      isFollow || isPreserveRefresh || (mode.type === 'history' && mode.preserveError === true);
+    if (!isPreserveRefresh && !isFollow) {
       queuedRefreshRef.current = null;
       inFlightRefreshRef.current = null;
       setRefreshError(null);
     }
     const preFetchRevision = confirmedSaveRevisionRef.current;
     const generation = ++requestGeneration.current;
-    setLoading(true);
+    if (!isFollow) {
+      setLoading(true);
+    }
     if (!preserveExistingError) {
       setError(null);
       setBlockedByMonacoEditor(false);
@@ -831,6 +862,15 @@ function FilesWorkspaceInner({
         historyIndexRef.current = nextIndex;
         setHistory(nextHistory);
         setHistoryIndex(nextIndex);
+      } else if (mode.type === 'follow') {
+        if (historyRef.current[historyIndexRef.current] !== result.path) {
+          const nextHistory = [...historyRef.current.slice(0, historyIndexRef.current + 1), result.path];
+          const nextIndex = nextHistory.length - 1;
+          historyRef.current = nextHistory;
+          historyIndexRef.current = nextIndex;
+          setHistory(nextHistory);
+          setHistoryIndex(nextIndex);
+        }
       } else if (mode.type === 'replace') {
         historyRef.current = [result.path];
         historyIndexRef.current = 0;
@@ -847,6 +887,9 @@ function FilesWorkspaceInner({
       return true;
     } catch (reason) {
       if (mounted.current && generation === requestGeneration.current) {
+        if (isFollow) {
+          return false;
+        }
         const message = applicationError(reason).message;
         if (preserveExistingError) {
           setRefreshError({ path: target, message });
@@ -857,7 +900,7 @@ function FilesWorkspaceInner({
       }
       return false;
     } finally {
-      if (mounted.current && generation === requestGeneration.current) setLoading(false);
+      if (!isFollow && mounted.current && generation === requestGeneration.current) setLoading(false);
     }
   }, [recordDirRefreshWatermark]);
 
@@ -1975,6 +2018,140 @@ function FilesWorkspaceInner({
   const activeEmptyContextMenu =
     visible && emptyContextMenu && emptyContextMenu.path === currentPath ? emptyContextMenu : null;
 
+  const hasActiveTransfer = transfers.some((job) => isActiveTransferState(job.state));
+
+  useEffect(() => {
+    if (followDebounceTimerRef.current !== null) {
+      window.clearTimeout(followDebounceTimerRef.current);
+      followDebounceTimerRef.current = null;
+    }
+    if (
+      !followTerminalFolder ||
+      !terminalCwd ||
+      !sftp ||
+      !connected ||
+      !ownsConnection ||
+      stale ||
+      !visible
+    ) {
+      return;
+    }
+    if (
+      loading ||
+      filesGuardActive ||
+      properties ||
+      editor ||
+      binaryOpenPrompt ||
+      activeRowContextMenu ||
+      activeEmptyContextMenu ||
+      breadcrumbMenuOpen ||
+      actionsMenuOpen ||
+      dragHoverCount !== null ||
+      hasActiveTransfer
+    ) {
+      return;
+    }
+    const addressInputId = `files-address-${host.id}`;
+    if (typeof document !== 'undefined' && document.activeElement?.id === addressInputId) {
+      return;
+    }
+    const resolved = terminalCwd.tildeRelative
+      ? resolveTildeRemotePath(terminalCwd.path, sftp.rootPath)
+      : normalizeRemotePath(terminalCwd.path);
+    if (!resolved) {
+      return;
+    }
+    const currentListingPath = listingPathRef.current;
+    if (
+      currentListingPath &&
+      normalizeRemotePathForMatch(resolved) === normalizeRemotePathForMatch(currentListingPath)
+    ) {
+      return;
+    }
+    const sessionKey = `${sftp.hostId}:${sftp.hostSessionId}:${sftp.id}`;
+    let cache = followNegativeCacheRef.current;
+    if (!cache || cache.sessionKey !== sessionKey) {
+      cache = { sessionKey, entries: new Map() };
+      followNegativeCacheRef.current = cache;
+    }
+    const nowMs = Date.now();
+    for (const [cachedPath, expiresAt] of cache.entries) {
+      if (expiresAt <= nowMs) {
+        cache.entries.delete(cachedPath);
+      }
+    }
+    const cachedExpiry = cache.entries.get(resolved);
+    if (cachedExpiry !== undefined && cachedExpiry > nowMs) {
+      return;
+    }
+    const targetSession = sftp;
+    followDebounceTimerRef.current = window.setTimeout(() => {
+      followDebounceTimerRef.current = null;
+      if (
+        !mounted.current ||
+        !visibleNow.current ||
+        !activeSession.current ||
+        !sameSftpSession(activeSession.current, targetSession)
+      ) {
+        return;
+      }
+      if (typeof document !== 'undefined' && document.activeElement?.id === addressInputId) {
+        return;
+      }
+      const livePath = listingPathRef.current;
+      if (
+        livePath &&
+        normalizeRemotePathForMatch(resolved) === normalizeRemotePathForMatch(livePath)
+      ) {
+        return;
+      }
+      void loadDirectory(targetSession, resolved, { type: 'follow' }).then((ok) => {
+        if (ok || !mounted.current) return;
+        let currentCache = followNegativeCacheRef.current;
+        if (!currentCache || currentCache.sessionKey !== sessionKey) {
+          currentCache = { sessionKey, entries: new Map() };
+          followNegativeCacheRef.current = currentCache;
+        }
+        const stamp = Date.now();
+        for (const [cachedPath, expiresAt] of currentCache.entries) {
+          if (expiresAt <= stamp) currentCache.entries.delete(cachedPath);
+        }
+        if (!currentCache.entries.has(resolved) && currentCache.entries.size >= FOLLOW_NEGATIVE_CACHE_CAP) {
+          const oldest = currentCache.entries.keys().next().value;
+          if (oldest !== undefined) currentCache.entries.delete(oldest);
+        }
+        currentCache.entries.set(resolved, stamp + FOLLOW_NEGATIVE_CACHE_TTL_MS);
+      });
+    }, FOLLOW_TERMINAL_DEBOUNCE_MS);
+    return () => {
+      if (followDebounceTimerRef.current !== null) {
+        window.clearTimeout(followDebounceTimerRef.current);
+        followDebounceTimerRef.current = null;
+      }
+    };
+  }, [
+    actionsMenuOpen,
+    activeEmptyContextMenu,
+    activeRowContextMenu,
+    binaryOpenPrompt,
+    breadcrumbMenuOpen,
+    connected,
+    dragHoverCount,
+    editor,
+    filesGuardActive,
+    followTerminalFolder,
+    hasActiveTransfer,
+    host.id,
+    loadDirectory,
+    loading,
+    ownsConnection,
+    properties,
+    sftp,
+    stale,
+    terminalCwd,
+    visible,
+  ]);
+
   useEffect(() => {
     if (!activeRowContextMenu && !activeEmptyContextMenu) return;
     const close = () => {
@@ -2424,6 +2601,24 @@ function FilesWorkspaceInner({
             'Copy path'
           )}
         </Button>
+        {!(compact && density.consolidateActions) && onToggleFollowTerminalFolder && (
+          <Button
+            type="button"
+            variant="ghost"
+            className={`files-follow-btn ${followTerminalFolder ? 'is-active' : ''}`}
+            aria-label="Follow terminal folder"
+            aria-pressed={Boolean(followTerminalFolder)}
+            title={
+              followTerminalFolder
+                ? 'Follow terminal folder: ON (click to pause)'
+                : 'Follow terminal folder: OFF (click to sync with terminal cd)'
+            }
+            onClick={onToggleFollowTerminalFolder}
+          >
+            <Icon name="folderSync" size={13} />
+            {!density.veryNarrow && 'Follow'}
+          </Button>
+        )}
       </div>
       {listing && breadcrumbs.length > 0 && (
         <nav
@@ -2687,6 +2882,22 @@ function FilesWorkspaceInner({
                 >
                   <Icon name="filter" size={13} />
                 </button>
+                {onToggleFollowTerminalFolder && (
+                  <button
+                    type="button"
+                    className={`files-icon-btn ${followTerminalFolder ? 'is-active' : ''}`}
+                    aria-label="Follow terminal folder"
+                    aria-pressed={Boolean(followTerminalFolder)}
+                    title={
+                      followTerminalFolder
+                        ? 'Follow terminal folder: ON (click to pause)'
+                        : 'Follow terminal folder: OFF (click to sync with terminal cd)'
+                    }
+                    onClick={onToggleFollowTerminalFolder}
+                  >
+                    <Icon name="folderSync" size={13} />
+                  </button>
+                )}
               </>
             )}
             <Button

@@ -3715,7 +3715,9 @@ input[type='checkbox'] {
   position: absolute;
   z-index: 5;
   display: grid;
-  width: 152px;
+  min-width: 176px;
+  width: max-content;
+  max-width: 220px;
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -5706,6 +5708,12 @@ dialog.modal:has(.save-review-diff-shell) {
 }
 
 .files-icon-btn.is-active {
+  color: var(--accent);
+  background: var(--accent-dim);
+  border-color: rgba(34, 211, 238, 0.35);
+}
+
+.files-follow-btn.is-active {
   color: var(--accent);
   background: var(--accent-dim);
   border-color: rgba(34, 211, 238, 0.35);

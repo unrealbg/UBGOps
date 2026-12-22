@@ -5,6 +5,11 @@ import { applicationError, terminalApi } from '../../api/client';
 import { useHostSession } from '../../api/queries';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { Icon } from '../../components/Icon';
+import {
+  loadWorkspaceFeaturePreferences,
+  saveWorkspaceFeaturePreferences,
+} from '../workspace/workspaceFeaturePreferences';
+import type { TerminalCwdSignal } from './terminalCwd';
 import { TerminalPane } from './TerminalPane';
 import { mergeTerminalSession, type SessionUpdateSource } from './terminalFlow';
 
@@ -31,6 +36,10 @@ export function TerminalWorkspace({
   hideHeading = false,
   monitoringOpen = false,
   onToggleMonitoring,
+  discoveryHostname = null,
+  syntaxHighlighting: controlledSyntaxHighlighting,
+  onToggleSyntaxHighlighting: controlledOnToggleSyntaxHighlighting,
+  onActiveWorkingDirectoryChange,
   actionsRef,
   onOpeningChange,
 }: {
@@ -45,6 +54,10 @@ export function TerminalWorkspace({
   hideHeading?: boolean;
   monitoringOpen?: boolean;
   onToggleMonitoring?: () => void;
+  discoveryHostname?: string | null;
+  syntaxHighlighting?: boolean;
+  onToggleSyntaxHighlighting?: () => void;
+  onActiveWorkingDirectoryChange?: (signal: TerminalCwdSignal | null) => void;
   actionsRef?: MutableRefObject<TerminalWorkspaceHandle | null>;
   onOpeningChange?: (opening: boolean) => void;
 }) {
@@ -62,14 +75,60 @@ export function TerminalWorkspace({
   const [focusRequest, setFocusRequest] = useState<{ sessionId: string; nonce: number } | null>(null);
   const [autoCopySelection, setAutoCopySelection] = useState(true);
   const [rightClickPaste, setRightClickPaste] = useState(true);
+  const [localSyntaxHighlighting, setLocalSyntaxHighlighting] = useState(
+    () => loadWorkspaceFeaturePreferences().terminalSyntaxHighlighting,
+  );
+  const syntaxHighlighting = controlledSyntaxHighlighting ?? localSyntaxHighlighting;
+  const handleToggleSyntaxHighlighting = useCallback(() => {
+    if (controlledOnToggleSyntaxHighlighting) {
+      controlledOnToggleSyntaxHighlighting();
+      return;
+    }
+    setLocalSyntaxHighlighting((current) => {
+      const next = !current;
+      const existing = loadWorkspaceFeaturePreferences();
+      saveWorkspaceFeaturePreferences({
+        followTerminalFolder: existing.followTerminalFolder,
+        terminalSyntaxHighlighting: next,
+      });
+      return next;
+    });
+  }, [controlledOnToggleSyntaxHighlighting]);
   const [menuRequest, setMenuRequest] = useState<{ sessionId: string; nonce: number } | null>(null);
   const mutationRevisions = useRef(new Map<string, number>());
+  const cwdBySessionRef = useRef(new Map<string, TerminalCwdSignal>());
+  const onActiveWorkingDirectoryChangeRef = useRef(onActiveWorkingDirectoryChange);
   const mountedRef = useRef(true);
   const activeIdRef = useRef(activeId);
 
+  const allowedHostnames = useMemo(
+    () =>
+      [host.connection.hostname, discoveryHostname].filter(
+        (value): value is string => typeof value === 'string' && value.trim().length > 0,
+      ),
+    [discoveryHostname, host.connection.hostname],
+  );
+
   useLayoutEffect(() => {
     activeIdRef.current = activeId;
+    onActiveWorkingDirectoryChangeRef.current = onActiveWorkingDirectoryChange;
+  }, [activeId, onActiveWorkingDirectoryChange]);
+
+  useEffect(() => {
+    onActiveWorkingDirectoryChangeRef.current?.(
+      activeId ? (cwdBySessionRef.current.get(activeId) ?? null) : null,
+    );
   }, [activeId]);
+
+  const handlePaneWorkingDirectoryChange = useCallback(
+    (sessionId: string, signal: TerminalCwdSignal) => {
+      cwdBySessionRef.current.set(sessionId, signal);
+      if (sessionId === activeIdRef.current) {
+        onActiveWorkingDirectoryChangeRef.current?.(signal);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -185,6 +244,7 @@ export function TerminalWorkspace({
     setError(null);
     try {
       await terminalApi.close(session);
+      cwdBySessionRef.current.delete(session.id);
       setSessions((current) => {
         const remaining = current.filter((item) => item.id !== session.id);
         setActiveId((active) => (active === session.id ? (remaining[0]?.id ?? null) : active));
@@ -482,9 +542,13 @@ export function TerminalWorkspace({
               focusRequestNonce={focusRequest && focusRequest.sessionId === session.id ? focusRequest.nonce : 0}
               autoCopySelection={autoCopySelection}
               rightClickPaste={rightClickPaste}
+              syntaxHighlighting={syntaxHighlighting}
+              allowedHostnames={allowedHostnames}
               menuRequestNonce={menuRequest && menuRequest.sessionId === session.id ? menuRequest.nonce : 0}
               onToggleAutoCopySelection={() => setAutoCopySelection((current) => !current)}
               onToggleRightClickPaste={() => setRightClickPaste((current) => !current)}
+              onToggleSyntaxHighlighting={handleToggleSyntaxHighlighting}
+              onWorkingDirectoryChange={handlePaneWorkingDirectoryChange}
               onSession={acceptPolledSession}
               onError={reportError}
               onOpenSearch={() => setSearchOpen(true)}

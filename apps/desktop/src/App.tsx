@@ -20,6 +20,7 @@ import { HostOverview } from './features/overview/HostOverview';
 import { CompactMonitorStrip } from './features/overview/CompactMonitorStrip';
 import { LiveMonitoring } from './features/overview/LiveMonitoring';
 import { TerminalWorkspace, type TerminalWorkspaceHandle } from './features/terminal/TerminalWorkspace';
+import type { TerminalCwdSignal } from './features/terminal/terminalCwd';
 import { FilesWorkspace } from './features/files/FilesWorkspace';
 import type { ProtectedWorkSnapshot } from './features/editor/editorLifecycle';
 import { ReadOnlyEditorProvider, useReadOnlyEditor } from './features/editor/ReadOnlyEditorRegistry';
@@ -47,6 +48,13 @@ import {
   saveWorkspaceLayoutPreferences,
   type PersistedWorkspaceLayoutPreferences,
 } from './features/workspace/workspaceLayoutPersistence';
+import {
+  loadWorkspaceFeaturePreferences,
+  sameWorkspaceFeaturePreferences,
+  sanitizeWorkspaceFeaturePreferences,
+  saveWorkspaceFeaturePreferences,
+  type PersistedWorkspaceFeaturePreferences,
+} from './features/workspace/workspaceFeaturePreferences';
 import { summarizeHostHiddenEditorState } from './features/workspace/hiddenEditorState';
 import { useHostSftpSession } from './features/workspace/useHostSftpSession';
 import {
@@ -149,6 +157,10 @@ function SshWorkspace({
   onEffectivePanelsChange,
   onModalGuardChange,
   onRegisterNewTerminal,
+  followTerminalFolder = true,
+  onToggleFollowTerminalFolder,
+  terminalSyntaxHighlighting = true,
+  onToggleTerminalSyntaxHighlighting,
   detachedHostId = null,
   detachedPhase = 'docked',
   detachedInitialUiState,
@@ -183,6 +195,10 @@ function SshWorkspace({
     guard: HostLocalGuardState,
   ) => void;
   onRegisterNewTerminal?: (hostId: string, handler: (() => void) | null) => void;
+  followTerminalFolder?: boolean;
+  onToggleFollowTerminalFolder?: () => void;
+  terminalSyntaxHighlighting?: boolean;
+  onToggleTerminalSyntaxHighlighting?: () => void;
   detachedHostId?: string | null;
   detachedPhase?: 'docked' | 'detaching' | 'detached' | 'reattaching';
   detachedInitialUiState?: Partial<ReadOnlyEditorPanelUiState>;
@@ -207,6 +223,10 @@ function SshWorkspace({
   }>({ currentPath: null, files: [] });
   const [transfersCount, setTransfersCount] = useState(0);
   const [terminalOpening, setTerminalOpening] = useState(false);
+  const [activeTerminalCwdState, setActiveTerminalCwdState] = useState<{
+    hostSessionId: string | null;
+    signal: TerminalCwdSignal;
+  } | null>(null);
   const terminalActionsRef = useRef<TerminalWorkspaceHandle | null>(null);
   const editorPanelRef = useRef<ReadOnlyEditorPanelHandle | null>(null);
   const isDetachedForHost = detachedHostId === host.id;
@@ -299,6 +319,19 @@ function SshWorkspace({
   }, [editorModalGuard, legacyModalGuard]);
 
   const connected = connection.data?.state === 'connected';
+  const liveHostSessionId = connected ? (connection.data?.hostSessionId ?? null) : null;
+  const activeTerminalCwd =
+    connected &&
+    activeTerminalCwdState !== null &&
+    activeTerminalCwdState.hostSessionId === liveHostSessionId
+      ? activeTerminalCwdState.signal
+      : null;
+  const handleActiveTerminalCwdChange = useCallback(
+    (signal: TerminalCwdSignal | null) => {
+      setActiveTerminalCwdState(signal ? { hostSessionId: liveHostSessionId, signal } : null);
+    },
+    [liveHostSessionId],
+  );
   const shouldEnsureSftp =
     connected &&
     ((hostVisible && (effectivePanels.files || effectivePanels.editor)) ||
@@ -864,6 +897,9 @@ function SshWorkspace({
               onTransfersCountChange={setTransfersCount}
               onShowFull={() => maximizePane('files')}
               onShowOverview={onShowOverview}
+              followTerminalFolder={followTerminalFolder}
+              onToggleFollowTerminalFolder={onToggleFollowTerminalFolder}
+              terminalCwd={activeTerminalCwd}
             />
           ) : null
         }
@@ -1016,6 +1052,10 @@ function SshWorkspace({
               hideHeading
               actionsRef={terminalActionsRef}
               onOpeningChange={setTerminalOpening}
+              discoveryHostname={connection.data?.discovery?.hostname ?? null}
+              syntaxHighlighting={terminalSyntaxHighlighting}
+              onToggleSyntaxHighlighting={onToggleTerminalSyntaxHighlighting}
+              onActiveWorkingDirectoryChange={handleActiveTerminalCwdChange}
             />
           ) : null
         }
@@ -1080,6 +1120,42 @@ function AppShellContent({
   const [globalLayoutPrefs, setGlobalLayoutPrefs] = useState<PersistedWorkspaceLayoutPreferences>(
     () => loadWorkspaceLayoutPreferences(),
   );
+  const [featurePrefs, setFeaturePrefs] = useState<PersistedWorkspaceFeaturePreferences>(
+    () => loadWorkspaceFeaturePreferences(),
+  );
+  const featurePrefsRef = useRef<PersistedWorkspaceFeaturePreferences>(featurePrefs);
+  useLayoutEffect(() => {
+    featurePrefsRef.current = featurePrefs;
+  }, [featurePrefs]);
+  const persistFeaturePrefs = useCallback(
+    (
+      updater: (
+        current: PersistedWorkspaceFeaturePreferences,
+      ) => PersistedWorkspaceFeaturePreferences,
+    ) => {
+      const current = featurePrefsRef.current;
+      const candidate = sanitizeWorkspaceFeaturePreferences(updater(current));
+      if (sameWorkspaceFeaturePreferences(current, candidate)) {
+        return;
+      }
+      featurePrefsRef.current = candidate;
+      setFeaturePrefs(candidate);
+      saveWorkspaceFeaturePreferences(candidate);
+    },
+    [],
+  );
+  const toggleFollowTerminalFolder = useCallback(() => {
+    persistFeaturePrefs((current) => ({
+      ...current,
+      followTerminalFolder: !current.followTerminalFolder,
+    }));
+  }, [persistFeaturePrefs]);
+  const toggleTerminalSyntaxHighlighting = useCallback(() => {
+    persistFeaturePrefs((current) => ({
+      ...current,
+      terminalSyntaxHighlighting: !current.terminalSyntaxHighlighting,
+    }));
+  }, [persistFeaturePrefs]);
   const globalLayoutPrefsRef = useRef<PersistedWorkspaceLayoutPreferences>(globalLayoutPrefs);
   useLayoutEffect(() => {
     globalLayoutPrefsRef.current = globalLayoutPrefs;
@@ -2137,6 +2213,10 @@ function AppShellContent({
                 onEffectivePanelsChange={handleHostEffectivePanelsChange}
                 onModalGuardChange={handleModalGuardChange}
                 onRegisterNewTerminal={registerHostTerminalHandler}
+                followTerminalFolder={featurePrefs.followTerminalFolder}
+                onToggleFollowTerminalFolder={toggleFollowTerminalFolder}
+                terminalSyntaxHighlighting={featurePrefs.terminalSyntaxHighlighting}
+                onToggleTerminalSyntaxHighlighting={toggleTerminalSyntaxHighlighting}
                 detachedHostId={detachedBridge.detachedHostId}
                 detachedPhase={detachedBridge.phase}
                 detachedInitialUiState={detachedBridge.initialUiStateByHost[host.id]}

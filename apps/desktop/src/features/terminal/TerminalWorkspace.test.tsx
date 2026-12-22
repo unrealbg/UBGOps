@@ -29,6 +29,8 @@ const mocks = vi.hoisted(() => ({
   xtermDataHandlers: [] as Array<(data: string) => void>,
   xtermSelectionHandlers: [] as Array<() => void>,
   xtermPassedKeys: [] as Array<{ key: string; code: string }>,
+  xtermOscHandlers: new Map<number, Array<(data: string) => boolean | Promise<boolean>>>(),
+  xtermBufferType: 'normal' as 'normal' | 'alternate',
   xtermDisposals: 0,
 }));
 
@@ -88,6 +90,25 @@ vi.mock('@xterm/xterm', () => ({
     get modes() {
       return { bracketedPasteMode: mocks.bracketedPasteMode };
     }
+    get buffer() {
+      return { active: { type: mocks.xtermBufferType } };
+    }
+    parser = {
+      registerOscHandler(ident: number, callback: (data: string) => boolean | Promise<boolean>) {
+        const list = mocks.xtermOscHandlers.get(ident) ?? [];
+        list.push(callback);
+        mocks.xtermOscHandlers.set(ident, list);
+        return {
+          dispose() {
+            const current = mocks.xtermOscHandlers.get(ident) ?? [];
+            mocks.xtermOscHandlers.set(
+              ident,
+              current.filter((item) => item !== callback),
+            );
+          },
+        };
+      },
+    };
     constructor(options: { cols: number; rows: number }) {
       this.cols = options.cols;
       this.rows = options.rows;
@@ -223,6 +244,8 @@ beforeEach(() => {
   mocks.xtermDataHandlers.length = 0;
   mocks.xtermSelectionHandlers.length = 0;
   mocks.xtermPassedKeys.length = 0;
+  mocks.xtermOscHandlers.clear();
+  mocks.xtermBufferType = 'normal';
   mocks.xtermDisposals = 0;
 });
 
@@ -943,5 +966,115 @@ describe('TerminalWorkspace', () => {
       { key: 'F5', code: 'F5' },
       { key: 'r', code: 'KeyR' },
     ]);
+  });
+
+  test('emits active terminal CWD from OSC 7, OSC 9;9, and OSC 0/2 fallback with latching and multi-tab isolation', async () => {
+    const user = userEvent.setup();
+    const tab1 = terminal('host-a', 'terminal-1', 'Tab 1');
+    const tab2 = terminal('host-a', 'terminal-2', 'Tab 2');
+    mocks.sessions.set('host-a', [tab1, tab2]);
+    mocks.poll.mockImplementation(() => new Promise(() => {}));
+    const onCwd = vi.fn();
+
+    render(
+      <TerminalWorkspace
+        host={host('host-a', 'Alpha')}
+        visible
+        discoveryHostname="prod-01"
+        onActiveWorkingDirectoryChange={onCwd}
+        onShowOverview={() => {}}
+      />,
+    );
+    await activeTerminalInput();
+
+    // First tab handler is index 0, second tab is index 1
+    const osc7 = (tabIdx: number, data: string) => mocks.xtermOscHandlers.get(7)![tabIdx]!(data);
+    const osc9 = (tabIdx: number, data: string) => mocks.xtermOscHandlers.get(9)![tabIdx]!(data);
+    const osc2 = (tabIdx: number, data: string) => mocks.xtermOscHandlers.get(2)![tabIdx]!(data);
+
+    // Fallback title works before any explicit OSC 7 / 9;9 signal
+    expect(osc2(0, 'operator@prod-01: ~/app')).toBe(false);
+    expect(onCwd).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: '~/app', source: 'title', tildeRelative: true }),
+    );
+
+    // Alt-screen suppresses title fallback
+    mocks.xtermBufferType = 'alternate';
+    osc2(0, 'operator@prod-01: /etc');
+    expect(onCwd).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: '~/app', source: 'title' }),
+    );
+    mocks.xtermBufferType = 'normal';
+
+    // Explicit OSC 7 latches off title fallback for tab 0
+    expect(osc7(0, 'file://prod-01/var/log/nginx')).toBe(true);
+    expect(onCwd).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: '/var/log/nginx', source: 'osc7', tildeRelative: false }),
+    );
+    osc2(0, 'operator@prod-01: /tmp');
+    expect(onCwd).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: '/var/log/nginx', source: 'osc7' }),
+    );
+
+    // Background tab 1 records CWD passively without firing callback until activated
+    onCwd.mockClear();
+    expect(osc9(1, '4;1;50')).toBe(false); // non-CWD subcommand ignored
+    expect(osc9(1, '9;/srv/deploy')).toBe(true);
+    expect(onCwd).not.toHaveBeenCalled();
+
+    // Switching to tab 2 emits its last recorded CWD
+    await user.click(screen.getByRole('tab', { name: 'Tab 2' }));
+    await waitFor(() =>
+      expect(onCwd).toHaveBeenLastCalledWith(
+        expect.objectContaining({ path: '/srv/deploy', source: 'osc9', tildeRelative: false }),
+      ),
+    );
+  });
+
+  test('highlights output by default, skips alt-screen, toggles via menu, and persists preference', async () => {
+    const user = userEvent.setup();
+    const original = terminal('host-a', 'terminal-a', 'Shell');
+    mocks.sessions.set('host-a', [original]);
+    mocks.poll
+      .mockResolvedValueOnce({
+        session: original,
+        chunksBase64: [bytesToBase64(new TextEncoder().encode('error 10.0.0.1 active'))],
+        outputDrained: false,
+      })
+      .mockResolvedValueOnce({
+        session: original,
+        chunksBase64: [bytesToBase64(new TextEncoder().encode('\x1b[?1049herror htop\x1b[?1049l'))],
+        outputDrained: false,
+      })
+      .mockImplementation(() => new Promise(() => {}));
+
+    render(<TerminalWorkspace host={host('host-a', 'Alpha')} visible onShowOverview={() => {}} />);
+    const input = await activeTerminalInput();
+    await waitFor(() => expect(mocks.xtermWrites).toHaveLength(1));
+    const firstOut = new TextDecoder().decode(mocks.xtermWrites[0]);
+    expect(firstOut).toContain('\x1b[38;2;248;113;113merror\x1b[39m');
+    expect(firstOut).toContain('\x1b[38;2;103;232;249m10.0.0.1\x1b[39m');
+    expect(firstOut).toContain('\x1b[38;2;53;217;148mactive\x1b[39m');
+    act(() => mocks.xtermWriteCallbacks.shift()?.());
+
+    await waitFor(() => expect(mocks.xtermWrites).toHaveLength(2));
+    expect(new TextDecoder().decode(mocks.xtermWrites[1])).toBe('\x1b[?1049herror htop\x1b[?1049l');
+    act(() => mocks.xtermWriteCallbacks.shift()?.());
+
+    // Open terminal menu and toggle Syntax highlighting OFF
+    const canvas = input.closest('.terminal-canvas')!;
+    fireEvent.contextMenu(canvas, { clientX: 40, clientY: 40, shiftKey: true });
+    const toggle = await screen.findByRole('menuitemcheckbox', { name: /Syntax highlighting/i });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    await user.click(toggle);
+
+    const persisted = JSON.parse(window.localStorage.getItem('ubgops.workspace.features.v1') ?? '{}');
+    expect(persisted.terminalSyntaxHighlighting).toBe(false);
+
+    fireEvent.contextMenu(canvas, { clientX: 40, clientY: 40, shiftKey: true });
+    expect(await screen.findByRole('menuitemcheckbox', { name: /Syntax highlighting/i })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
   });
 });
