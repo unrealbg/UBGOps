@@ -307,6 +307,8 @@ export const filesApi = {
     request<FileOperationPlan>('plan_create_file', { ...sftpArgs(session), parent, name }),
   planRename: (session: SftpOwnership, source: string, newName: string) => request<FileOperationPlan>('plan_rename', { ...sftpArgs(session), source, newName }),
   planDelete: (session: SftpOwnership, path: string) => request<FileOperationPlan>('plan_delete', { ...sftpArgs(session), path }),
+  planSetPermissions: (session: SftpOwnership, path: string, mode: number) =>
+    request<FileOperationPlan>('plan_set_permissions', { ...sftpArgs(session), path, mode }),
   execute: (session: SftpOwnership, planId: string) => request<TransferJob[]>('execute_file_plan', { ...sftpArgs(session), planId }),
   discardPlan: (session: SftpOwnership, planId: string) => request<void>('discard_file_plan', { ...sftpArgs(session), planId }),
   discardEditorPlan: (session: SftpOwnership, planId: string) => request<boolean>('discard_file_plan', { ...sftpArgs(session), planId }),

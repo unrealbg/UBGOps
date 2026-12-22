@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildRemoteBreadcrumbs,
+  formatOctalMode,
+  formatRemotePermissions,
   MAX_REMOTE_PATH_BYTES,
   normalizeRemotePath,
   parentRemotePath,
+  parseRemotePermissionsMode,
+  parseUserOctalModeInput,
   resolveTildeRemotePath,
 } from './remotePath';
 
@@ -66,5 +70,57 @@ describe('remotePath helpers', () => {
     expect(resolveTildeRemotePath('~other', '/home/test')).toBeNull();
     expect(resolveTildeRemotePath('/var/log', null)).toBe('/var/log');
     expect(resolveTildeRemotePath('~/bad\0dir', '/home/test')).toBeNull();
+  });
+
+  it('parses POSIX symbolic and octal permission modes and detects special bits', () => {
+    expect(parseRemotePermissionsMode('-rw-r--r--')).toEqual({ mode: 0o644, hasSpecialBits: false });
+    expect(parseRemotePermissionsMode('drwxr-xr-x+')).toEqual({ mode: 0o755, hasSpecialBits: false });
+    expect(parseRemotePermissionsMode('rw-r-----')).toEqual({ mode: 0o640, hasSpecialBits: false });
+    expect(parseRemotePermissionsMode('100644')).toEqual({ mode: 0o644, hasSpecialBits: false });
+    expect(parseRemotePermissionsMode('0o0755')).toEqual({ mode: 0o755, hasSpecialBits: false });
+    expect(parseRemotePermissionsMode('0750')).toEqual({ mode: 0o750, hasSpecialBits: false });
+    expect(parseRemotePermissionsMode('-rwsr-xr-x')).toEqual({ mode: 0o4755, hasSpecialBits: true });
+    expect(parseRemotePermissionsMode('rwsr-xr-x')).toEqual({ mode: 0o4755, hasSpecialBits: true });
+    expect(parseRemotePermissionsMode('rwSr--r--')).toEqual({ mode: 0o4644, hasSpecialBits: true });
+    expect(parseRemotePermissionsMode('rwxr-sr-x')).toEqual({ mode: 0o2755, hasSpecialBits: true });
+    expect(parseRemotePermissionsMode('-rw-r-Sr--')).toEqual({ mode: 0o2644, hasSpecialBits: true });
+    expect(parseRemotePermissionsMode('rwxr-xr-t')).toEqual({ mode: 0o1755, hasSpecialBits: true });
+    expect(parseRemotePermissionsMode('rw-r--r-T')).toEqual({ mode: 0o1644, hasSpecialBits: true });
+    expect(parseRemotePermissionsMode('rwsrwsrwt')).toEqual({ mode: 0o7777, hasSpecialBits: true });
+    expect(parseRemotePermissionsMode('drwxrwxrwt')).toEqual({ mode: 0o1777, hasSpecialBits: true });
+    expect(parseRemotePermissionsMode('drwxrwxr-T')).toEqual({ mode: 0o1774, hasSpecialBits: true });
+    expect(parseRemotePermissionsMode('4755')).toEqual({ mode: 0o4755, hasSpecialBits: true });
+    expect(parseRemotePermissionsMode('041777')).toEqual({ mode: 0o1777, hasSpecialBits: true });
+    expect(parseRemotePermissionsMode(null)).toBeNull();
+    expect(parseRemotePermissionsMode('')).toBeNull();
+    expect(parseRemotePermissionsMode('invalid')).toBeNull();
+  });
+
+  it('formats symbolic permissions including all 12 POSIX bits', () => {
+    expect(formatRemotePermissions('rwsr-xr-x')).toBe('rwsr-xr-x (4755)');
+    expect(formatRemotePermissions('rwSr--r--')).toBe('rwSr--r-- (4644)');
+    expect(formatRemotePermissions('rwxr-sr-x')).toBe('rwxr-sr-x (2755)');
+    expect(formatRemotePermissions('rw-r-Sr--')).toBe('rw-r-Sr-- (2644)');
+    expect(formatRemotePermissions('rwxr-xr-t')).toBe('rwxr-xr-t (1755)');
+    expect(formatRemotePermissions('rw-r--r-T')).toBe('rw-r--r-T (1644)');
+    expect(formatRemotePermissions('rwsrwsrwt')).toBe('rwsrwsrwt (7777)');
+    expect(formatRemotePermissions('rwxr-xr-x')).toBe('rwxr-xr-x (0755)');
+  });
+
+  it('formats standard octal modes and validates user octal input', () => {
+    expect(formatOctalMode(0o644)).toBe('rw-r--r-- (0644)');
+    expect(formatOctalMode(0o755)).toBe('rwxr-xr-x (0755)');
+    expect(formatOctalMode(0o000)).toBe('--------- (0000)');
+    expect(parseUserOctalModeInput('0644')).toEqual({ ok: true, mode: 0o644 });
+    expect(parseUserOctalModeInput('755')).toEqual({ ok: true, mode: 0o755 });
+    expect(parseUserOctalModeInput(' 0600 ')).toEqual({ ok: true, mode: 0o600 });
+    expect(parseUserOctalModeInput('0888').ok).toBe(false);
+    expect(parseUserOctalModeInput('abc').ok).toBe(false);
+    expect(parseUserOctalModeInput('64').ok).toBe(false);
+    expect(parseUserOctalModeInput('4755')).toEqual({
+      ok: false,
+      error: 'Special bits (setuid, setgid, sticky) are not allowed. Use 0000–0777.',
+    });
+    expect(parseUserOctalModeInput('1777').ok).toBe(false);
   });
 });

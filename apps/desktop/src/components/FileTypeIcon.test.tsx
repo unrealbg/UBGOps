@@ -66,6 +66,12 @@ describe('FileTypeIcon', () => {
     expect(isExecutablePermissions('0644')).toBe(false);
     expect(isExecutablePermissions('-rwxr-xr-x')).toBe(true);
     expect(isExecutablePermissions('-rw-r--r--')).toBe(false);
+    expect(isExecutablePermissions('rwsr-xr-x')).toBe(true);
+    expect(isExecutablePermissions('rwxr-sr-x')).toBe(true);
+    expect(isExecutablePermissions('rwxr-xr-t')).toBe(true);
+    expect(isExecutablePermissions('rwSr--r--')).toBe(false);
+    expect(isExecutablePermissions('rw-r-Sr--')).toBe(false);
+    expect(isExecutablePermissions('rw-r--r-T')).toBe(false);
     expect(isExecutablePermissions(null)).toBe(false);
     expect(hasArchiveExtension('logs.tar.xz')).toBe(true);
     expect(hasArchiveExtension('notes.txt')).toBe(false);

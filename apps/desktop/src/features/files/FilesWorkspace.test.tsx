@@ -36,6 +36,7 @@ vi.mock('../../api/client', async (original) => ({
     planCreateFile: vi.fn(),
     planRename: vi.fn(),
     planDelete: vi.fn(),
+    planSetPermissions: vi.fn(),
     execute: vi.fn(), discardPlan: vi.fn(), discardGrant: vi.fn(),
     transfers: vi.fn(), cancel: vi.fn(), planRetry: vi.fn(),
   },
@@ -2191,5 +2192,179 @@ describe('Files workspace boundaries', () => {
       await new Promise((resolve) => window.setTimeout(resolve, 400));
     });
     expect(filesApi.list).not.toHaveBeenCalled();
+  });
+
+  it('syncs 3x3 checkboxes and octal input bidirectionally, validates bounds, and applies chmod with dual refresh', async () => {
+    const fileEntry = {
+      name: 'deploy.sh',
+      displayName: 'deploy.sh',
+      path: '/home/test/deploy.sh',
+      kind: 'file' as const,
+      sizeBytes: '128',
+      modifiedAt: null,
+      permissions: '-rw-r--r--',
+      uid: 1000,
+      gid: 1000,
+    };
+    const updatedEntry = { ...fileEntry, permissions: '-rwxr-xr-x' };
+    vi.mocked(filesApi.list).mockImplementation(async (owner, path) => ({
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries: [fileEntry],
+    }));
+    vi.mocked(filesApi.properties)
+      .mockResolvedValueOnce(fileEntry)
+      .mockResolvedValueOnce(updatedEntry);
+    vi.mocked(filesApi.planSetPermissions).mockResolvedValue({
+      id: 'plan-chmod-1',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      kind: 'setPermissions',
+      risk: 'moderate',
+      conflictPolicy: null,
+      items: [{ sourceDisplay: 'deploy.sh', destinationDisplay: '0644 -> 0755', sizeBytes: null }],
+      expiresAt: '2026-10-01T20:00:00Z',
+    });
+    vi.mocked(filesApi.execute).mockResolvedValue([]);
+
+    renderFiles();
+    await screen.findByText('deploy.sh');
+    await userEvent.click(screen.getByRole('button', { name: 'Properties' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Remote properties' });
+
+    expect(within(dialog).getByLabelText('Octal permissions')).toHaveValue('0644');
+    expect(within(dialog).getByText('rw-r--r-- (0644) → rw-r--r-- (0644)')).toBeInTheDocument();
+    const applyBtn = within(dialog).getByRole('button', { name: 'Apply permissions' });
+    expect(applyBtn).toBeDisabled();
+
+    // Checkboxes -> octal sync
+    await userEvent.click(within(dialog).getByLabelText('Owner Execute'));
+    await userEvent.click(within(dialog).getByLabelText('Group Execute'));
+    await userEvent.click(within(dialog).getByLabelText('Other Execute'));
+    expect(within(dialog).getByLabelText('Octal permissions')).toHaveValue('0755');
+    expect(within(dialog).getByText('rw-r--r-- (0644) → rwxr-xr-x (0755)')).toBeInTheDocument();
+    expect(applyBtn).toBeEnabled();
+
+    // Octal -> checkbox sync and validation errors
+    const octalInput = within(dialog).getByLabelText('Octal permissions');
+    await userEvent.clear(octalInput);
+    await userEvent.type(octalInput, '0888');
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(/3 or 4 octal digits/i);
+    expect(applyBtn).toBeDisabled();
+
+    await userEvent.clear(octalInput);
+    await userEvent.type(octalInput, '4755');
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(/Special bits/i);
+    expect(applyBtn).toBeDisabled();
+
+    await userEvent.clear(octalInput);
+    await userEvent.type(octalInput, '755');
+    expect(within(dialog).getByLabelText('Owner Execute')).toBeChecked();
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    expect(applyBtn).toBeEnabled();
+
+    const listCallsBefore = vi.mocked(filesApi.list).mock.calls.length;
+    await userEvent.click(applyBtn);
+
+    await waitFor(() => {
+      expect(filesApi.planSetPermissions).toHaveBeenCalledWith(session, '/home/test/deploy.sh', 0o755);
+      expect(filesApi.execute).toHaveBeenCalledWith(session, 'plan-chmod-1');
+    });
+    await waitFor(() => {
+      expect(filesApi.properties).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(filesApi.list).mock.calls.length).toBeGreaterThan(listCallsBefore);
+      expect(within(dialog).getByText('rwxr-xr-x (0755)')).toBeInTheDocument();
+    });
+    expect(within(dialog).getByRole('button', { name: 'Apply permissions' })).toBeDisabled();
+  });
+
+  it('shows non-recursive notice for directories and inline error when chmod fails', async () => {
+    const dirEntry = {
+      name: 'public',
+      displayName: 'public',
+      path: '/home/test/public',
+      kind: 'directory' as const,
+      sizeBytes: null,
+      modifiedAt: null,
+      permissions: 'drwxr-x---',
+      uid: 1000,
+      gid: 1000,
+    };
+    vi.mocked(filesApi.list).mockImplementation(async (owner, path) => ({
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries: [dirEntry],
+    }));
+    vi.mocked(filesApi.properties).mockResolvedValue(dirEntry);
+    vi.mocked(filesApi.planSetPermissions).mockRejectedValue({
+      code: 'sftpDenied',
+      message: 'The remote account denied this file operation.',
+    });
+
+    renderFiles();
+    await screen.findByText('public');
+    await userEvent.click(screen.getByRole('button', { name: 'Properties' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Remote properties' });
+
+    expect(within(dialog).getByText('Applies to this directory only (non-recursive).')).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByLabelText('Other Execute'));
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Apply permissions' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'The remote account denied this file operation.',
+    );
+    expect(screen.getByRole('dialog', { name: 'Remote properties' })).toBeInTheDocument();
+  });
+
+  it.each([
+    {
+      label: 'symlink',
+      entry: { name: 'link', displayName: 'link', path: '/home/test/link', kind: 'symlink' as const, sizeBytes: null, modifiedAt: null, permissions: 'lrwxrwxrwx', uid: 0, gid: 0 },
+      expectedNote: /symbolic links/i,
+      expectedPermissionsText: 'rwxrwxrwx (0777)',
+    },
+    {
+      label: 'missing POSIX metadata',
+      entry: { name: 'opaque', displayName: 'opaque', path: '/home/test/opaque', kind: 'file' as const, sizeBytes: '10', modifiedAt: null, permissions: null, uid: null, gid: null },
+      expectedNote: /unavailable/i,
+      expectedPermissionsText: 'Unknown',
+    },
+    {
+      label: 'special bits (setuid suid.bin)',
+      entry: { name: 'suid.bin', displayName: 'suid.bin', path: '/home/test/suid.bin', kind: 'file' as const, sizeBytes: '10', modifiedAt: null, permissions: 'rwsr-xr-x', uid: 0, gid: 0 },
+      expectedNote: /setuid, setgid, or sticky bits/i,
+      expectedPermissionsText: 'rwsr-xr-x (4755)',
+    },
+  ])('renders permissions read-only for $label entries', async ({ entry, expectedNote, expectedPermissionsText }) => {
+    vi.mocked(filesApi.list).mockImplementation(async (owner, path) => ({
+      hostId: owner.hostId,
+      hostSessionId: owner.hostSessionId,
+      sftpSessionId: owner.id,
+      path,
+      partial: false,
+      entryCap: 5000,
+      entries: [entry],
+    }));
+    vi.mocked(filesApi.properties).mockResolvedValue(entry);
+
+    renderFiles();
+    await screen.findByText(entry.displayName);
+    await userEvent.click(screen.getByRole('button', { name: 'Properties' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Remote properties' });
+
+    const permissionsLabel = within(dialog).getByText('Permissions');
+    expect(permissionsLabel.nextElementSibling).toHaveTextContent(expectedPermissionsText);
+    expect(within(dialog).getByRole('note')).toHaveTextContent(expectedNote);
+    expect(within(dialog).queryByRole('group', { name: 'POSIX permission bits' })).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText('Octal permissions')).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole('button', { name: 'Apply permissions' })).not.toBeInTheDocument();
   });
 });

@@ -613,6 +613,43 @@ impl Application {
         )
     }
 
+    pub async fn plan_set_permissions(
+        &self,
+        host_id: HostId,
+        host_session_id: HostSessionId,
+        sftp_session_id: SftpSessionId,
+        path: String,
+        mode: u32,
+    ) -> Result<FileOperationPlan, AppError> {
+        if mode > 0o0777 {
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "Permissions must be a standard POSIX mode between 0000 and 0777.",
+            ));
+        }
+        let startup = self.sftp_lifecycle_gate(host_id).await;
+        let _startup_guard = startup.lock().await;
+        let client = self
+            .owned_sftp(host_id, host_session_id, sftp_session_id)
+            .await?;
+        let (expected, expected_mode) = client.posix_mode(&path).await?;
+        if (expected_mode & 0o7000) != 0 {
+            return Err(AppError::new(
+                ErrorCode::FilePolicy,
+                "Entries with setuid, setgid, or sticky bits cannot be edited here.",
+            ));
+        }
+        self.file_plans.plan_mutation(
+            client,
+            MutationSpec::SetPermissions {
+                path,
+                expected,
+                expected_mode,
+                target_mode: mode,
+            },
+        )
+    }
+
     pub async fn execute_file_plan(
         &self,
         host_id: HostId,
@@ -635,6 +672,7 @@ impl Application {
             FileOperationKind::DownloadTree => "file.download_tree",
             FileOperationKind::Rename => "file.rename",
             FileOperationKind::Delete => "file.delete",
+            FileOperationKind::SetPermissions => "file.set_permissions",
             _ => "file.transfer.accepted",
         };
         let started = Instant::now();

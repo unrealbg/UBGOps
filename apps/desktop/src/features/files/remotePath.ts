@@ -158,3 +158,80 @@ export function formatRemotePermissions(raw: string | null | undefined): string 
 
   return trimmed;
 }
+
+export interface ParsedRemotePermissionsMode {
+  readonly mode: number;
+  readonly hasSpecialBits: boolean;
+}
+
+/**
+ * Parses POSIX permission metadata (symbolic `rwxr-xr-x` / `-rwsr-xr-x` with optional
+ * trailing ACL marker `+`/`.`/`@`, or octal `0644` / `100644` / `0o0644`).
+ * Returns `null` when metadata is missing or unrecognized.
+ */
+export function parseRemotePermissionsMode(
+  raw: string | null | undefined,
+): ParsedRemotePermissionsMode | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/[+.@]$/, '');
+  if (!trimmed) return null;
+
+  if (/^[-dlcbps?]([r-][w-][xsStT-]){3}$/.test(trimmed) || /^([r-][w-][xsStT-]){3}$/.test(trimmed)) {
+    const rwx = trimmed.length === 10 ? trimmed.slice(1) : trimmed;
+    let special = 0;
+    const digit = (offset: number, specialChar: 's' | 't', specialBit: number): number => {
+      const r = rwx[offset] === 'r' ? 4 : 0;
+      const w = rwx[offset + 1] === 'w' ? 2 : 0;
+      const xChar = rwx[offset + 2]!;
+      const x = xChar === 'x' || xChar === 's' || xChar === 't' ? 1 : 0;
+      if (xChar === specialChar || xChar === specialChar.toUpperCase()) {
+        special |= specialBit;
+      }
+      return r + w + x;
+    };
+    const u = digit(0, 's', 4);
+    const g = digit(3, 's', 2);
+    const o = digit(6, 't', 1);
+    return {
+      mode: (special << 9) | (u << 6) | (g << 3) | o,
+      hasSpecialBits: special !== 0,
+    };
+  }
+
+  if (/^(?:0o)?[0-7]{3,6}$/.test(trimmed)) {
+    const rawBits = Number.parseInt(trimmed.replace(/^0o/, ''), 8) & 0o7777;
+    return {
+      mode: rawBits,
+      hasSpecialBits: (rawBits & 0o7000) !== 0,
+    };
+  }
+
+  return null;
+}
+
+/** Formats standard POSIX permission bits (`0o0000..=0o0777`) as `rwxr-xr-x (0755)`. */
+export function formatOctalMode(mode: number): string {
+  const masked = mode & 0o0777;
+  const triplet = (bits: number): string =>
+    `${bits & 4 ? 'r' : '-'}${bits & 2 ? 'w' : '-'}${bits & 1 ? 'x' : '-'}`;
+  const rwx = triplet((masked >> 6) & 7) + triplet((masked >> 3) & 7) + triplet(masked & 7);
+  return `${rwx} (${masked.toString(8).padStart(4, '0')})`;
+}
+
+/** Validates user-entered octal permissions (`000`–`777` or `0000`–`0777`). */
+export function parseUserOctalModeInput(
+  raw: string,
+): { ok: true; mode: number } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!/^[0-7]{3,4}$/.test(trimmed)) {
+    return { ok: false, error: 'Enter 3 or 4 octal digits (e.g. 0644 or 755).' };
+  }
+  const value = Number.parseInt(trimmed, 8);
+  if (value > 0o0777) {
+    return {
+      ok: false,
+      error: 'Special bits (setuid, setgid, sticky) are not allowed. Use 0000–0777.',
+    };
+  }
+  return { ok: true, mode: value };
+}

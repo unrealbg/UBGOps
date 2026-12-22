@@ -1816,6 +1816,21 @@ async fn execute_mutation(
                 )),
             }
         }
+        crate::MutationSpec::SetPermissions {
+            path,
+            expected,
+            expected_mode,
+            target_mode,
+        } => {
+            let (current_identity, current_mode) = client.posix_mode(&path).await?;
+            if current_identity != expected || current_mode != expected_mode {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "The remote entry or its permissions changed after approval.",
+                ));
+            }
+            client.set_permissions(&path, target_mode).await
+        }
     }
 }
 fn progress(state: Arc<Mutex<ManagerState>>, id: TransferJobId) -> Progress {
@@ -4452,5 +4467,178 @@ mod tests {
         );
         assert!(client.staging.lock().unwrap().is_empty());
         assert_eq!(client.removed_staging.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn execute_mutation_set_permissions_checks_toctou_identity_and_mode() {
+        use crate::EntryIdentity;
+        struct ModeClient {
+            info: SftpSessionInfo,
+            identity: std::sync::Mutex<EntryIdentity>,
+            mode: std::sync::Mutex<u32>,
+            applied: std::sync::Mutex<Vec<(String, u32)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SftpClient for ModeClient {
+            fn info(&self) -> SftpSessionInfo {
+                self.info.clone()
+            }
+            async fn list(
+                &self,
+                _: &str,
+                _: CancellationToken,
+            ) -> Result<DirectoryListing, AppError> {
+                unreachable!()
+            }
+            async fn stat(&self, _: &str) -> Result<RemoteEntry, AppError> {
+                unreachable!()
+            }
+            async fn identity(&self, _: &str) -> Result<Option<EntryIdentity>, AppError> {
+                Ok(Some(self.identity.lock().unwrap().clone()))
+            }
+            async fn posix_mode(&self, _: &str) -> Result<(EntryIdentity, u32), AppError> {
+                Ok((
+                    self.identity.lock().unwrap().clone(),
+                    *self.mode.lock().unwrap(),
+                ))
+            }
+            async fn set_permissions(&self, path: &str, mode: u32) -> Result<(), AppError> {
+                *self.mode.lock().unwrap() = mode;
+                self.applied.lock().unwrap().push((path.to_owned(), mode));
+                Ok(())
+            }
+            async fn create_dir(&self, _: &str) -> Result<(), AppError> {
+                unreachable!()
+            }
+            async fn remove_file(&self, _: &str) -> Result<(), AppError> {
+                unreachable!()
+            }
+            async fn remove_dir(&self, _: &str) -> Result<(), AppError> {
+                unreachable!()
+            }
+            async fn rename_noclobber(&self, _: &str, _: &str) -> Result<(), AppError> {
+                unreachable!()
+            }
+            async fn upload_staged(
+                &self,
+                _: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+                _: &str,
+                _: crate::StagingOwnership,
+                _: CancellationToken,
+                _: crate::Progress,
+            ) -> crate::StagedUploadResult {
+                unreachable!()
+            }
+            async fn download(
+                &self,
+                _: &str,
+                _: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+                _: CancellationToken,
+                _: crate::Progress,
+            ) -> Result<u64, AppError> {
+                unreachable!()
+            }
+            async fn commit_new(&self, _: &str, _: &str) -> Result<(), AppError> {
+                unreachable!()
+            }
+            async fn commit_replace(&self, _: &str, _: &str) -> Result<(), AppError> {
+                unreachable!()
+            }
+            async fn remove_owned_staging(
+                &self,
+                _: &str,
+            ) -> Result<crate::StagingCleanup, AppError> {
+                unreachable!()
+            }
+            async fn close(&self) {}
+        }
+
+        let make_client = || {
+            Arc::new(ModeClient {
+                info: SftpSessionInfo {
+                    id: SftpSessionId::new(),
+                    host_id: HostId::new(),
+                    host_session_id: HostSessionId::new(),
+                    protocol_version: 3,
+                    extensions: vec![],
+                    limits: SftpLimits {
+                        max_packet_bytes: None,
+                        max_read_bytes: None,
+                        max_write_bytes: None,
+                        max_open_handles: None,
+                        client_chunk_bytes: "65536".into(),
+                        listing_entry_cap: 5_000,
+                    },
+                    root_path: "/srv/test".into(),
+                    observation_revision: 0,
+                },
+                identity: std::sync::Mutex::new(EntryIdentity {
+                    kind: RemoteEntryKind::File,
+                    size: Some(100),
+                    modified: Some(1_700_000_000),
+                }),
+                mode: std::sync::Mutex::new(0o0644),
+                applied: std::sync::Mutex::new(Vec::new()),
+            })
+        };
+
+        let expected = EntryIdentity {
+            kind: RemoteEntryKind::File,
+            size: Some(100),
+            modified: Some(1_700_000_000),
+        };
+
+        // Matching identity and mode succeeds.
+        let ok_client = make_client();
+        execute_mutation(
+            ok_client.clone(),
+            crate::MutationSpec::SetPermissions {
+                path: "/srv/test/app.sh".into(),
+                expected: expected.clone(),
+                expected_mode: 0o0644,
+                target_mode: 0o0755,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *ok_client.applied.lock().unwrap(),
+            vec![("/srv/test/app.sh".to_owned(), 0o0755)]
+        );
+
+        // Changed identity fails with Conflict.
+        let id_drift_client = make_client();
+        id_drift_client.identity.lock().unwrap().size = Some(200);
+        let err = execute_mutation(
+            id_drift_client.clone(),
+            crate::MutationSpec::SetPermissions {
+                path: "/srv/test/app.sh".into(),
+                expected: expected.clone(),
+                expected_mode: 0o0644,
+                target_mode: 0o0755,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(id_drift_client.applied.lock().unwrap().is_empty());
+
+        // Changed mode fails with Conflict.
+        let mode_drift_client = make_client();
+        *mode_drift_client.mode.lock().unwrap() = 0o0600;
+        let err = execute_mutation(
+            mode_drift_client.clone(),
+            crate::MutationSpec::SetPermissions {
+                path: "/srv/test/app.sh".into(),
+                expected,
+                expected_mode: 0o0644,
+                target_mode: 0o0755,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(mode_drift_client.applied.lock().unwrap().is_empty());
     }
 }

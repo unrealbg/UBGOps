@@ -43,7 +43,7 @@ async function fixture() {
 
 test('all custom commands retain one native admission permit and no renderer lifecycle control exists', async () => {
   const result = await verifyLifecycleSource(REPOSITORY_ROOT);
-  assert.equal(result.commandCount, 77);
+  assert.equal(result.commandCount, 78);
 });
 
 test('source policy fails closed when command admission is removed or released early', async () => {
