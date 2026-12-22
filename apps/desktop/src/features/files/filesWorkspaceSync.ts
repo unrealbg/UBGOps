@@ -7,7 +7,9 @@ import type {
   ReadOnlyDocumentTab,
   SessionProtectionSnapshot,
 } from '../editor/ReadOnlyEditorRegistry';
-import { parentRemotePath, type RemoteBreadcrumb } from './remotePath';
+import { hasUnsafeRemotePathChars, parentRemotePath, type RemoteBreadcrumb } from './remotePath';
+
+export { hasUnsafeRemotePathChars };
 
 export interface FileMutationTarget {
   readonly sourcePath: string;
@@ -76,24 +78,6 @@ const BLOCKING_MONACO_EDIT_STATES = new Set<ReadOnlyDocumentTab['editState']>([
   'reloading',
   'outcomeUnknown',
 ]);
-
-export function hasUnsafeRemotePathChars(value: string): boolean {
-  for (const ch of value) {
-    const code = ch.codePointAt(0)!;
-    if (
-      code < 32 ||
-      code === 127 ||
-      code === 0x061c ||
-      code === 0x200e ||
-      code === 0x200f ||
-      (code >= 0x202a && code <= 0x202e) ||
-      (code >= 0x2066 && code <= 0x2069)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
 
 export const hasUnsafeClipboardPathChars = hasUnsafeRemotePathChars;
 

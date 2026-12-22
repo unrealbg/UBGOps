@@ -36,6 +36,7 @@ const paths = {
   folderPlus: 'M3 6V4h7l2 3h9v13H3z M12 10v6 M9 13h6',
   filePlus: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M12 11v6 M9 14h6',
   folderOpen: 'M3 19V5h6l2 2h8v4 M3 19l3-8h15l-3 8z',
+  folderSync: 'M3 6V4h7l2 3h9v4 M3 6v13h8 M17 12l3 3-3 3 M20 15h-6 M17 22l-3-3 3-3 M14 19h6',
   trash: 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 11v6 M14 11v6',
   edit: 'M12 20h9 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',
   copy: 'M9 9h10v11H9z M5 15H4V4h11v1',

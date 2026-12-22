@@ -3,6 +3,77 @@ export type RemoteBreadcrumb = {
   path: string;
 };
 
+export const MAX_REMOTE_PATH_BYTES = 4096;
+
+const utf8Encoder = new TextEncoder();
+
+export function hasUnsafeRemotePathChars(value: string): boolean {
+  for (const ch of value) {
+    const code = ch.codePointAt(0)!;
+    if (
+      code < 32 ||
+      code === 127 ||
+      code === 0x061c ||
+      code === 0x200e ||
+      code === 0x200f ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Lexically normalizes an absolute POSIX remote path: requires leading `/`,
+ * enforces UTF-8 byte length <= 4096, rejects NUL/control/bidi characters,
+ * collapses repeated `/`, and resolves `.` and `..` without escaping `/`.
+ */
+export function normalizeRemotePath(raw: string): string | null {
+  if (!raw || !raw.startsWith('/')) return null;
+  if (hasUnsafeRemotePathChars(raw)) return null;
+  if (utf8Encoder.encode(raw).length > MAX_REMOTE_PATH_BYTES) return null;
+
+  const stack: string[] = [];
+  for (const segment of raw.split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      stack.pop();
+      continue;
+    }
+    stack.push(segment);
+  }
+  const normalized = stack.length === 0 ? '/' : `/${stack.join('/')}`;
+  if (utf8Encoder.encode(normalized).length > MAX_REMOTE_PATH_BYTES) return null;
+  return normalized;
+}
+
+/**
+ * Expands `~` and `~/...` strictly against the session's absolute SFTP rootPath.
+ * Rejects `~otheruser` and missing/unsafe home roots.
+ */
+export function resolveTildeRemotePath(
+  raw: string,
+  homeRootPath: string | null | undefined,
+): string | null {
+  if (!raw || hasUnsafeRemotePathChars(raw)) return null;
+  if (raw === '~') {
+    return homeRootPath ? normalizeRemotePath(homeRootPath) : null;
+  }
+  if (raw.startsWith('~/')) {
+    const base = homeRootPath ? normalizeRemotePath(homeRootPath) : null;
+    if (!base) return null;
+    const suffix = raw.slice(1);
+    const combined = base === '/' ? suffix : `${base}${suffix}`;
+    return normalizeRemotePath(combined);
+  }
+  if (raw.startsWith('~')) {
+    return null;
+  }
+  return normalizeRemotePath(raw);
+}
+
 /** Computes the parent remote POSIX path, mirroring crates/ubgops-sftp/src/path.rs::parent_remote. */
 export function parentRemotePath(path: string): string | null {
   if (!path || path === '/') return null;

@@ -1999,4 +1999,197 @@ describe('Files workspace boundaries', () => {
     await userEvent.click(within(strip).getByRole('button', { name: 'Cancel assets' }));
     await waitFor(() => expect(filesApi.cancel).toHaveBeenCalledExactlyOnceWith(session, 'tree-job-1'));
   });
+
+  it('follows active terminal CWD with debounce, tilde expansion, silent error handling, negative cache, and toggle', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const onToggleFollow = vi.fn();
+    const view = render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          followTerminalFolder
+          onToggleFollowTerminalFolder={onToggleFollow}
+          terminalCwd={null}
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue('/home/test');
+
+    // Toggle button reflects ON state
+    const toggleBtn = screen.getByRole('button', { name: 'Follow terminal folder' });
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+    await userEvent.click(toggleBtn);
+    expect(onToggleFollow).toHaveBeenCalledOnce();
+
+    // Debounced follow with tilde expansion against sftp.rootPath
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          followTerminalFolder
+          onToggleFollowTerminalFolder={onToggleFollow}
+          terminalCwd={{ path: '~/logs', source: 'title', tildeRelative: true, seq: 1 }}
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(filesApi.list).toHaveBeenCalledWith(session, '/home/test/logs'), {
+      timeout: 2000,
+    });
+    expect(await screen.findByDisplayValue('/home/test/logs')).toBeVisible();
+
+    // Silent failure + negative cache (never shows an error banner, never floods SFTP)
+    vi.mocked(filesApi.list).mockClear();
+    vi.mocked(filesApi.list).mockRejectedValueOnce({
+      code: 'notFound',
+      message: 'Directory does not exist',
+      hostKey: null,
+    });
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          followTerminalFolder
+          onToggleFollowTerminalFolder={onToggleFollow}
+          terminalCwd={{ path: '/srv/missing', source: 'osc7', tildeRelative: false, seq: 2 }}
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(filesApi.list).toHaveBeenCalledWith(session, '/srv/missing'), {
+      timeout: 2000,
+    });
+    expect(screen.queryByText(/Directory does not exist/i)).not.toBeInTheDocument();
+    expect(screen.getByDisplayValue('/home/test/logs')).toBeVisible();
+
+    // Repeating the same failing path is suppressed by the 30s negative cache
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          followTerminalFolder
+          onToggleFollowTerminalFolder={onToggleFollow}
+          terminalCwd={{ path: '/srv/missing', source: 'osc7', tildeRelative: false, seq: 3 }}
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 400));
+    });
+    expect(filesApi.list).toHaveBeenCalledTimes(1);
+
+    // Suppressed while follow toggle is OFF, then syncs when toggled ON
+    vi.mocked(filesApi.list).mockClear();
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          followTerminalFolder={false}
+          onToggleFollowTerminalFolder={onToggleFollow}
+          terminalCwd={{ path: '/var/log', source: 'osc7', tildeRelative: false, seq: 4 }}
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 400));
+    });
+    expect(filesApi.list).not.toHaveBeenCalled();
+
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          followTerminalFolder
+          onToggleFollowTerminalFolder={onToggleFollow}
+          terminalCwd={{ path: '/var/log', source: 'osc7', tildeRelative: false, seq: 4 }}
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(filesApi.list).toHaveBeenCalledWith(session, '/var/log'), {
+      timeout: 2000,
+    });
+  });
+
+  it('suppresses follow-terminal-folder while address input has focus, modal is open, or transfer is active', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    vi.mocked(filesApi.transfers).mockResolvedValue([
+      {
+        id: 'active-tx',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload',
+        sourceDisplay: 'a.bin',
+        destinationDisplay: '/home/test/a.bin',
+        state: 'transferring',
+        confirmedBytes: '10',
+        totalBytes: '100',
+        error: null,
+        retryable: false,
+      },
+    ]);
+    const view = render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          followTerminalFolder
+          onToggleFollowTerminalFolder={vi.fn()}
+          terminalCwd={null}
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue('/home/test');
+    await waitFor(() => expect(filesApi.transfers).toHaveBeenCalled());
+    vi.mocked(filesApi.list).mockClear();
+
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          followTerminalFolder
+          onToggleFollowTerminalFolder={vi.fn()}
+          terminalCwd={{ path: '/etc/nginx', source: 'osc7', tildeRelative: false, seq: 1 }}
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 400));
+    });
+    expect(filesApi.list).not.toHaveBeenCalled();
+
+    // Clear transfer, but focus address bar -> still suppressed
+    vi.mocked(filesApi.transfers).mockResolvedValue([]);
+    const addressInput = screen.getByLabelText('Remote path');
+    addressInput.focus();
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          followTerminalFolder
+          onToggleFollowTerminalFolder={vi.fn()}
+          terminalCwd={{ path: '/etc/nginx', source: 'osc7', tildeRelative: false, seq: 2 }}
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 400));
+    });
+    expect(filesApi.list).not.toHaveBeenCalled();
+  });
 });

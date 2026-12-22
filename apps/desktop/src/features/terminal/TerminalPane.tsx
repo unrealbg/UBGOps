@@ -10,11 +10,19 @@ import { terminalApi, applicationError } from '../../api/client';
 import { isBrowserReloadOrNavigationKey } from '../../browserNavigationGuard';
 import { inspectTerminalPaste, type PasteInspection } from './pasteGuard';
 import {
+  parseOsc7Cwd,
+  parseOsc9Cwd,
+  parseOscTitleCwd,
+  type TerminalCwdSignal,
+} from './terminalCwd';
+import { TerminalSyntaxHighlighter } from './terminalSyntaxHighlighter';
+import {
   BoundedTerminalInput,
   bytesToBase64,
   MAX_QUEUED_INPUT_BYTES,
   runTerminalPollLoop,
   TERMINAL_INPUT_FAILURE_MESSAGE,
+  type TerminalWriteTarget,
 } from './terminalFlow';
 
 const RESIZE_DEBOUNCE_MS = 80;
@@ -34,9 +42,13 @@ export function TerminalPane({
   focusRequestNonce = 0,
   autoCopySelection = true,
   rightClickPaste = true,
+  syntaxHighlighting = true,
+  allowedHostnames = [],
   menuRequestNonce = 0,
   onToggleAutoCopySelection,
   onToggleRightClickPaste,
+  onToggleSyntaxHighlighting,
+  onWorkingDirectoryChange,
   onSession,
   onError,
   onOpenSearch,
@@ -50,9 +62,13 @@ export function TerminalPane({
   focusRequestNonce?: number;
   autoCopySelection?: boolean;
   rightClickPaste?: boolean;
+  syntaxHighlighting?: boolean;
+  allowedHostnames?: readonly string[];
   menuRequestNonce?: number;
   onToggleAutoCopySelection?: () => void;
   onToggleRightClickPaste?: () => void;
+  onToggleSyntaxHighlighting?: () => void;
+  onWorkingDirectoryChange?: (sessionId: string, signal: TerminalCwdSignal) => void;
   onSession: (session: TerminalSession) => void;
   onError: (message: string | null) => void;
   onOpenSearch: () => void;
@@ -66,6 +82,12 @@ export function TerminalPane({
   const sessionRef = useRef(session);
   const autoCopyRef = useRef(autoCopySelection);
   const rightClickPasteRef = useRef(rightClickPaste);
+  const syntaxHighlightingRef = useRef(syntaxHighlighting);
+  const allowedHostnamesRef = useRef(allowedHostnames);
+  const onWorkingDirectoryChangeRef = useRef(onWorkingDirectoryChange);
+  const hasExplicitCwdRef = useRef(false);
+  const cwdSeqRef = useRef(0);
+  const highlighterRef = useRef<TerminalSyntaxHighlighter | null>(null);
   const pointerDragActiveRef = useRef(false);
   const pointerSelectionChangedRef = useRef(false);
   const copiedTimerRef = useRef<number | null>(null);
@@ -94,6 +116,18 @@ export function TerminalPane({
   useEffect(() => {
     rightClickPasteRef.current = rightClickPaste;
   }, [rightClickPaste]);
+
+  useEffect(() => {
+    syntaxHighlightingRef.current = syntaxHighlighting;
+  }, [syntaxHighlighting]);
+
+  useEffect(() => {
+    allowedHostnamesRef.current = allowedHostnames;
+  }, [allowedHostnames]);
+
+  useEffect(() => {
+    onWorkingDirectoryChangeRef.current = onWorkingDirectoryChange;
+  }, [onWorkingDirectoryChange]);
 
   async function flushInput() {
     if (flushingInput.current || stopped.current) return;
@@ -193,6 +227,8 @@ export function TerminalPane({
     const element = containerRef.current;
     if (!element) return;
     stopped.current = false;
+    hasExplicitCwdRef.current = false;
+    highlighterRef.current = new TerminalSyntaxHighlighter();
     inputQueue.current = new BoundedTerminalInput();
     inputAbort.current = new AbortController();
     const terminal = new Terminal({
@@ -240,6 +276,55 @@ export function TerminalPane({
     terminalRef.current = terminal;
     fitRef.current = fit;
     searchRef.current = searchAddon;
+
+    const emitCwd = (path: string, source: TerminalCwdSignal['source'], tildeRelative: boolean) => {
+      cwdSeqRef.current += 1;
+      onWorkingDirectoryChangeRef.current?.(sessionRef.current.id, {
+        path,
+        source,
+        tildeRelative,
+        seq: cwdSeqRef.current,
+      });
+    };
+    const oscDisposables: Array<{ dispose(): void }> = [];
+    if (typeof terminal.parser?.registerOscHandler === 'function') {
+      oscDisposables.push(
+        terminal.parser.registerOscHandler(7, (data) => {
+          const parsed = parseOsc7Cwd(data, allowedHostnamesRef.current);
+          if (parsed) {
+            hasExplicitCwdRef.current = true;
+            emitCwd(parsed, 'osc7', false);
+          }
+          return true;
+        }),
+        terminal.parser.registerOscHandler(9, (data) => {
+          const result = parseOsc9Cwd(data);
+          if (result.handled && result.path) {
+            hasExplicitCwdRef.current = true;
+            emitCwd(result.path, 'osc9', false);
+          }
+          return result.handled;
+        }),
+        terminal.parser.registerOscHandler(0, (data) => {
+          if (!hasExplicitCwdRef.current && terminal.buffer?.active?.type !== 'alternate') {
+            const parsed = parseOscTitleCwd(data, allowedHostnamesRef.current);
+            if (parsed) {
+              emitCwd(parsed.path, 'title', parsed.tildeRelative);
+            }
+          }
+          return false;
+        }),
+        terminal.parser.registerOscHandler(2, (data) => {
+          if (!hasExplicitCwdRef.current && terminal.buffer?.active?.type !== 'alternate') {
+            const parsed = parseOscTitleCwd(data, allowedHostnamesRef.current);
+            if (parsed) {
+              emitCwd(parsed.path, 'title', parsed.tildeRelative);
+            }
+          }
+          return false;
+        }),
+      );
+    }
 
     let fontCancelled = false;
     if (typeof document !== 'undefined' && typeof document.fonts?.load === 'function') {
@@ -343,8 +428,8 @@ export function TerminalPane({
       const bounds = element.getBoundingClientRect();
       contextActionTaken.current = false;
       setContextMenu({
-        x: Math.min(Math.max(8, event.clientX - bounds.left), Math.max(8, bounds.width - 190)),
-        y: Math.min(Math.max(8, event.clientY - bounds.top), Math.max(8, bounds.height - 250)),
+        x: Math.min(Math.max(8, event.clientX - bounds.left), Math.max(8, bounds.width - 210)),
+        y: Math.min(Math.max(8, event.clientY - bounds.top), Math.max(8, bounds.height - 285)),
         canCopy: terminal.hasSelection(),
       });
     };
@@ -361,12 +446,16 @@ export function TerminalPane({
       element.removeEventListener('pointerdown', pointerDownHandler);
       window.removeEventListener('pointerup', pointerUpHandler);
       element.removeEventListener('contextmenu', contextHandler);
+      for (const disposable of oscDisposables) {
+        disposable.dispose();
+      }
       selectionDisposable.dispose();
       dataDisposable.dispose();
       binaryDisposable.dispose();
       searchAddon.dispose();
       fit.dispose();
       terminal.dispose();
+      highlighterRef.current = null;
       terminalRef.current = null;
       fitRef.current = null;
       searchRef.current = null;
@@ -379,10 +468,22 @@ export function TerminalPane({
     const cancellation = new AbortController();
     const terminal = terminalRef.current;
     if (!terminal) return;
+    const writeTarget: TerminalWriteTarget = {
+      write(data, callback) {
+        const highlighter = highlighterRef.current;
+        const transformed = highlighter
+          ? highlighter.process(data, {
+              enabled: syntaxHighlightingRef.current,
+              terminalInAlternateBuffer: terminal.buffer?.active?.type === 'alternate',
+            })
+          : data;
+        terminal.write(transformed, callback);
+      },
+    };
     void runTerminalPollLoop({
       getSession: () => sessionRef.current,
       poll: terminalApi.poll,
-      terminal,
+      terminal: writeTarget,
       onSession,
       onError: (reason) => onError(reason === null ? null : applicationError(reason).message),
       signal: cancellation.signal,
@@ -562,7 +663,7 @@ export function TerminalPane({
           <button role="menuitem" onClick={() => runContextAction(onOpenSearch, false)}>
             Search
           </button>
-          {(onToggleAutoCopySelection || onToggleRightClickPaste) && (
+          {(onToggleAutoCopySelection || onToggleRightClickPaste || onToggleSyntaxHighlighting) && (
             <div className="terminal-context-divider" role="separator" />
           )}
           {onToggleAutoCopySelection && (
@@ -581,6 +682,15 @@ export function TerminalPane({
               onClick={() => runContextAction(onToggleRightClickPaste)}
             >
               <span>{rightClickPaste ? '✓ ' : ''}Right-click pastes</span>
+            </button>
+          )}
+          {onToggleSyntaxHighlighting && (
+            <button
+              role="menuitemcheckbox"
+              aria-checked={syntaxHighlighting}
+              onClick={() => runContextAction(onToggleSyntaxHighlighting)}
+            >
+              <span>{syntaxHighlighting ? '✓ ' : ''}Syntax highlighting</span>
             </button>
           )}
         </div>
