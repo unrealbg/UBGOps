@@ -30,7 +30,7 @@ UBGOps installs **no remote agent** on your servers. A standard SSH server with 
 ## Key Features (`v0.2.0`)
 
 ### Workspace & Terminal
-- **MobaXterm-style split layout:** Default `Left SFTP | Right Terminal` workspace with resizable/maximizable panes, local layout persistence, and a browser reload/navigation guard (`F5` refreshes SFTP outside the terminal/editor).
+- **Integrated split-pane layout:** Default `Left SFTP | Right Terminal` workspace with resizable/maximizable panes, local layout persistence, and a browser reload/navigation guard (`F5` refreshes SFTP outside the terminal/editor).
 - **Real `xterm-256color` SSH PTYs:** Multi-tab sessions, bundled full-glyph `DejaVu Sans Mono` (Latin, Cyrillic, and Box Drawing), local scrollback search, select-to-copy, right-click paste, and a multiline paste safety guard.
 - **Streaming terminal syntax highlighting (`UX-08`):** VT/ANSI-aware highlighter with foreground-only `\x1b[39m` resets, split UTF-8 carryover, and automatic pause inside alternate-screen apps (`vim`, `htop`, `less`, `tmux`).
 - **Follow terminal folder (`UX-04`):** Zero-injection SFTP directory sync driven by standard `OSC 7` / `OSC 9;9` sequences with a safe hostname-matched Linux `OSC 0` / `OSC 2` fallback.
