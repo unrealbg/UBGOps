@@ -987,17 +987,18 @@ mod tests {
     #[test]
     fn private_key_import_is_bounded_zeroized_one_shot_and_rejects_bad_files() {
         let dir = tempfile::tempdir().unwrap();
-        let bad_file = dir.path().join("notes.txt");
+        let root = dir.path().canonicalize().unwrap();
+        let bad_file = root.join("notes.txt");
         std::fs::write(&bad_file, "hello world").unwrap();
-        let big_file = dir.path().join("big.pem");
+        let big_file = root.join("big.pem");
         std::fs::write(&big_file, vec![b'a'; (MAX_PRIVATE_KEY_BYTES + 1) as usize]).unwrap();
-        let nul_file = dir.path().join("bin.pem");
+        let nul_file = root.join("bin.pem");
         std::fs::write(&nul_file, b"abc\0def").unwrap();
         let enc_pem = format!(
             "{}ENCRYPTED {}{}\nMIIFDjBABgkqhkiG9w0BBQ0w\n{}ENCRYPTED {}{}\n",
             "-----BEGIN ", "PRIVATE KEY", "-----", "-----END ", "PRIVATE KEY", "-----",
         );
-        let good_file = dir.path().join("id_ed25519");
+        let good_file = root.join("id_ed25519");
         std::fs::write(&good_file, &enc_pem).unwrap();
 
         let service = LocalAccessService::default();
@@ -1058,11 +1059,12 @@ mod tests {
     #[test]
     fn drag_drop_stage_claim_supports_folders_mixed_items_and_enforces_one_shot_and_peek() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("release.txt");
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("release.txt");
         std::fs::write(&file, b"payload").unwrap();
-        let subdir = dir.path().join("folder");
+        let subdir = root.join("folder");
         std::fs::create_dir(&subdir).unwrap();
-        let subdir2 = dir.path().join("folder-b");
+        let subdir2 = root.join("folder-b");
         std::fs::create_dir(&subdir2).unwrap();
         let scope = GrantScope {
             host_id: HostId::new(),
@@ -1121,7 +1123,7 @@ mod tests {
 
         // Cap enforcement keeps most recent PENDING_DROP_CAP entries.
         for i in 0..(PENDING_DROP_CAP + 2) {
-            let p = dir.path().join(format!("f{i}.txt"));
+            let p = root.join(format!("f{i}.txt"));
             std::fs::write(&p, b"x").unwrap();
             service.stage_drag_drop(vec![p]).unwrap();
         }

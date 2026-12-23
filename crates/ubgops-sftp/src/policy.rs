@@ -4615,7 +4615,7 @@ mod tests {
         std::fs::create_dir_all(root_path.join("a/b")).unwrap();
         std::fs::write(root_path.join("a/b/one.txt"), b"12345").unwrap();
         std::fs::write(root_path.join("a/two.txt"), b"67890").unwrap();
-        let local_dir = open_local_directory(root_path).unwrap();
+        let local_dir = open_local_directory(root_path.canonicalize().unwrap()).unwrap();
         let client = TreeMockClient::new();
         client.add_dir("/srv/test", vec![]);
         let store = FilePlanStore::default();
@@ -4719,7 +4719,7 @@ mod tests {
         let root_path = dir.path().join("pkg");
         std::fs::create_dir_all(root_path.join("empty")).unwrap();
         std::fs::write(root_path.join("app.txt"), b"hello").unwrap();
-        let local_dir = open_local_directory(root_path).unwrap();
+        let local_dir = open_local_directory(root_path.canonicalize().unwrap()).unwrap();
         let store = FilePlanStore::default();
 
         // File-vs-directory type mismatch fails closed
@@ -4811,7 +4811,7 @@ mod tests {
     #[tokio::test]
     async fn plan_download_tree_rejects_symlink_reserved_windows_name_and_case_collision() {
         let local = tempfile::tempdir().unwrap();
-        let local_dir = open_local_directory(local.path().to_path_buf()).unwrap();
+        let local_dir = open_local_directory(local.path().canonicalize().unwrap()).unwrap();
         let store = FilePlanStore::default();
 
         // Symlink rejected
@@ -4913,7 +4913,7 @@ mod tests {
         let outside = dir.path().join("outside.txt");
         std::fs::write(&outside, b"secret").unwrap();
         std::os::unix::fs::symlink(&outside, root_path.join("escape.txt")).unwrap();
-        let local_dir = open_local_directory(root_path).unwrap();
+        let local_dir = open_local_directory(root_path.canonicalize().unwrap()).unwrap();
         let client = TreeMockClient::new();
         client.add_dir("/srv/test", vec![]);
         let store = FilePlanStore::default();
