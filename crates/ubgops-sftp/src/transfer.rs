@@ -4303,7 +4303,8 @@ mod tests {
                 client.clone(),
                 vec![crate::LocalUploadRoot::Directory {
                     name: "project".into(),
-                    directory: crate::open_local_directory(src_dir).unwrap(),
+                    directory: crate::open_local_directory(src_dir.canonicalize().unwrap())
+                        .unwrap(),
                 }],
                 "/srv/test".into(),
                 ConflictPolicy::Replace,
@@ -4374,7 +4375,7 @@ mod tests {
             .plan_download_tree(
                 client.clone(),
                 vec!["/srv/test/project".into()],
-                crate::open_local_directory(dst_parent.path().to_path_buf()).unwrap(),
+                crate::open_local_directory(dst_parent.path().canonicalize().unwrap()).unwrap(),
                 ConflictPolicy::Skip,
                 CancellationToken::new(),
             )
@@ -4426,7 +4427,8 @@ mod tests {
                 client.clone(),
                 vec![crate::LocalUploadRoot::Directory {
                     name: "batch".into(),
-                    directory: crate::open_local_directory(src_dir).unwrap(),
+                    directory: crate::open_local_directory(src_dir.canonicalize().unwrap())
+                        .unwrap(),
                 }],
                 "/srv/test".into(),
                 ConflictPolicy::Skip,

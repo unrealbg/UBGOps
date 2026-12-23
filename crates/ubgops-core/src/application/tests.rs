@@ -5552,7 +5552,8 @@ async fn plan_and_execute_tree_transfers_record_moderate_risk_audit_events() {
             sftp_session_id,
             vec![ubgops_sftp::LocalUploadRoot::Directory {
                 name: "audit-pkg".into(),
-                directory: ubgops_sftp::open_local_directory(folder).unwrap(),
+                directory: ubgops_sftp::open_local_directory(folder.canonicalize().unwrap())
+                    .unwrap(),
             }],
             "/srv/test".into(),
             ConflictPolicy::Skip,
@@ -5584,7 +5585,7 @@ async fn plan_and_execute_tree_transfers_record_moderate_risk_audit_events() {
             host_session_id,
             sftp_session_id,
             vec!["/srv/test/audit-pkg".into()],
-            ubgops_sftp::open_local_directory(local_dst.path().to_path_buf()).unwrap(),
+            ubgops_sftp::open_local_directory(local_dst.path().canonicalize().unwrap()).unwrap(),
             ConflictPolicy::Skip,
         )
         .await
