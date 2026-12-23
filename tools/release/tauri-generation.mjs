@@ -13,7 +13,7 @@ export const MINISIGN_VERIFY_VERSION = '0.2.5';
 export const BASE64_VERSION = '0.22.1';
 export const SEMVER_VERSION = '1.0.28';
 export const UPDATER_PUBLIC_KEY_SHA256 =
-  '19215ba156d83fe9629e235dc06ab54ec6f9d30f07fd54c3c63adf62282615dd';
+  'ab0a906b4e8f0e60a5910087fdae9a78761431950deebd79cadd33684ba6dfd4';
 export const UPDATER_ENDPOINT =
   'https://github.com/unrealbg/UBGOps/releases/latest/download/latest.json';
 
