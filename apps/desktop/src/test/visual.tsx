@@ -5,12 +5,16 @@ import type {
   ContainerSnapshot,
   DirectoryListing,
   DnsConfigurationSnapshot,
+  FileOperationPlan,
   Host,
   HostMonitorSample,
   HostSession,
   ListeningPortSnapshot,
   NetworkRouteSnapshot,
   NetworkSnapshot,
+  RemoteEntry,
+  RemoteReadOnlyDocument,
+  RemoteTextDocument,
   ServiceSnapshot,
   SftpSessionInfo,
   SshEndpointTrust,
@@ -19,6 +23,7 @@ import type {
   TerminalSession,
 } from '@ubgops/protocol';
 import App from '../App';
+import type { WorkspaceSection } from '../components/HostSidebar';
 import {
   containersApi,
   filesApi,
@@ -38,10 +43,25 @@ import '../styles.css';
 
 if (!import.meta.env.DEV) throw new Error('Visual test entry is development-only.');
 
+const VALID_SECTIONS: ReadonlySet<WorkspaceSection> = new Set([
+  'overview',
+  'terminal',
+  'files',
+  'services',
+  'network',
+  'security',
+  'logs',
+  'containers',
+]);
+
 const params = new URLSearchParams(location.search);
 const mode = params.get('state') ?? 'connected';
-const initialSection = params.get('section') === 'terminal' ? 'terminal' : 'overview';
+const rawSection = params.get('section') ?? 'overview';
+const initialSection: WorkspaceSection = VALID_SECTIONS.has(rawSection as WorkspaceSection)
+  ? (rawSection as WorkspaceSection)
+  : 'overview';
 const initialTerminalMonitoring = params.get('monitoring') === '1';
+const showBanner = params.get('banner') !== '0';
 
 const hosts: Host[] =
   mode === 'empty'
@@ -99,7 +119,10 @@ const session: HostSession =
           },
         },
       }
-    : connected;
+    : {
+        ...connected,
+        sftpChannel: { state: 'active', sftpSessionId: 'sftp-visual-1' },
+      };
 
 const sessionById = (id: string): HostSession => {
   if (id === host.id) return session;
@@ -131,7 +154,7 @@ hostApi.save = async () => {
 hostApi.delete = async () => undefined;
 
 updateApi.state = async () => ({
-  currentVersion: '0.1.2',
+  currentVersion: '0.2.0',
   phase: 'upToDate',
   availableVersion: null,
   announcementId: null,
@@ -327,6 +350,27 @@ monitorApi.sample = async (hostId, hostSessionId): Promise<HostMonitorSample> =>
     networkRxBytesPerSecond: mode === 'diskio-warming' || recoveryGap ? null : rxCurve[idx]!,
     networkTxBytesPerSecond: mode === 'diskio-warming' || recoveryGap ? null : txCurve[idx]!,
     diskIo,
+    filesystems: [
+      {
+        mountPoint: '/',
+        totalBytes: 100 * 1024 ** 3,
+        usedBytes: Math.round((32.4 + (idx % 4) * 0.3) * 1024 ** 3),
+      },
+      {
+        mountPoint: '/srv/data',
+        totalBytes: 500 * 1024 ** 3,
+        usedBytes: Math.round((184.2 + (idx % 3) * 1.1) * 1024 ** 3),
+      },
+    ],
+    activeConnections: [
+      { port: 443, count: 14 },
+      { port: 22, count: 2 },
+      { port: 5432, count: 4 },
+    ],
+    loggedInUsers: [
+      { username: 'deploy', sessions: 2 },
+      { username: 'ops', sessions: 1 },
+    ],
     warnings,
   };
 };
@@ -379,18 +423,30 @@ terminalApi.poll = async (sess): Promise<TerminalOutputBatch> => {
   const samplePtyText =
     sess.id === 'term-visual-1'
       ? [
-          '\x1b[1;36mdeploy@gateway\x1b[0m:\x1b[1;34m~\x1b[0m$ uname -srm && uptime -p\r\n',
-          'Linux 6.12.0-synthetic x86_64\r\n',
-          'up 1 day, 1 hour, 14 minutes\r\n\r\n',
-          '\x1b[1;36mdeploy@gateway\x1b[0m:\x1b[1;34m~\x1b[0m$ systemctl --failed --no-legend\r\n',
-          '\x1b[32m●\x1b[0m 0 loaded units failed (simulated fixture)\r\n\r\n',
-          '\x1b[1;36mdeploy@gateway\x1b[0m:\x1b[1;34m~\x1b[0m$ ss -lnt | head -n 5\r\n',
-          '\x1b[90mState      Recv-Q Send-Q Local Address:Port   Peer Address:Port\x1b[0m\r\n',
-          'LISTEN     0      128    192.0.2.10:22        0.0.0.0:*\r\n',
-          'LISTEN     0      511    \x1b[33m127.0.0.1:8080\x1b[0m       0.0.0.0:*\r\n',
-          '\x1b[1;36mdeploy@gateway\x1b[0m:\x1b[1;34m~\x1b[0m$ ',
+          '\x1b]7;file://gateway.example.test/home/test\x07',
+          'deploy@gateway:~$ uname -srm && uptime -p\r\n',
+          'Linux 6.12.0-generic x86_64\r\n',
+          'up 14 days, 6 hours, 22 minutes\r\n\r\n',
+          'deploy@gateway:~$ systemctl status nginx.service --no-pager -l\r\n',
+          '● nginx.service - Reverse proxy HTTP server\r\n',
+          '     Loaded: loaded (/lib/systemd/system/nginx.service; enabled)\r\n',
+          '     Active: active (running) since 2026-09-14 08:12:44 UTC\r\n\r\n',
+          'deploy@gateway:~$ curl -sS http://127.0.0.1:8080/healthz\r\n',
+          '{"status":"ok","service":"gateway","upstream":"192.0.2.10:8080","latency_ms":4.2}\r\n\r\n',
+          'deploy@gateway:~$ tail -n 3 access.log\r\n',
+          '2026-09-14T11:58:12Z INFO  GET /api/v1/health 200 OK from 198.51.100.4 3ms\r\n',
+          '2026-09-14T11:58:45Z WARN  upstream retry queued for worker.example.test\r\n',
+          '2026-09-14T11:59:02Z ERROR timeout connecting to 203.0.113.19:5432\r\n\r\n',
+          'deploy@gateway:~$ ss -lnt | head -n 4\r\n',
+          'State   Recv-Q Send-Q Local Address:Port  Peer Address:Port\r\n',
+          'LISTEN  0      128    192.0.2.10:22       0.0.0.0:*\r\n',
+          'LISTEN  0      511    127.0.0.1:8080      0.0.0.0:*\r\n',
+          'LISTEN  0      511    192.0.2.10:443      0.0.0.0:*\r\n\r\n',
+          showBanner
+            ? 'deploy@gateway:~$ # Simulated fixture ready\r\n'
+            : 'deploy@gateway:~$ ',
         ].join('')
-      : '\x1b[1;36mdeploy@gateway\x1b[0m:\x1b[1;34m~\x1b[0m$ # Secondary synthetic session ready\r\n';
+      : 'deploy@gateway:~$ # Secondary session ready\r\n';
   return { session: tab, chunksBase64: [toBase64(samplePtyText)], outputDrained: false };
 };
 terminalApi.write = async () => undefined;
@@ -416,8 +472,231 @@ const sftpSession: SftpSessionInfo = {
     clientChunkBytes: '65536',
     listingEntryCap: 5000,
   },
-  observationRevision: 1,
+  observationRevision: connected.observationRevision,
 };
+
+const SYNTHETIC_FILE_CONTENTS: Record<string, string> = {
+  'gateway.conf': [
+    '# UBGOps gateway reverse-proxy configuration (example.test)',
+    'upstream app_backend {',
+    '    server 127.0.0.1:8080 max_fails=3 fail_timeout=15s;',
+    '    server 192.0.2.11:8080 backup;',
+    '    keepalive 32;',
+    '}',
+    '',
+    'server {',
+    '    listen 443 ssl http2;',
+    '    server_name gateway.example.test;',
+    '',
+    '    ssl_certificate     /etc/ssl/certs/gateway.example.test.pem;',
+    '    ssl_certificate_key /etc/ssl/private/gateway.example.test.key;',
+    '    ssl_protocols       TLSv1.3;',
+    '',
+    '    access_log /srv/app/logs/access.log main;',
+    '    error_log  /srv/app/logs/error.log warn;',
+    '',
+    '    location /healthz {',
+    '        proxy_pass http://app_backend/healthz;',
+    '        proxy_set_header Host $host;',
+    '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+    '    }',
+    '',
+    '    location /api/ {',
+    '        proxy_pass http://app_backend;',
+    '        proxy_http_version 1.1;',
+    '        proxy_set_header Connection "";',
+    '        proxy_read_timeout 30s;',
+    '    }',
+    '}',
+    '',
+  ].join('\n'),
+  'config.yaml': [
+    '# Service configuration for gateway.example.test',
+    'service:',
+    '  name: edge-gateway',
+    '  environment: staging',
+    '  listen: "192.0.2.10:8080"',
+    '  workers: 4',
+    '',
+    'upstream:',
+    '  endpoint: "http://worker.example.test:9000"',
+    '  timeout_ms: 5000',
+    '  retries: 2',
+    '',
+    'logging:',
+    '  level: info',
+    '  format: json',
+    '  path: /srv/app/logs/gateway.log',
+    '',
+    'metrics:',
+    '  enabled: true',
+    '  bind: "127.0.0.1:9100"',
+    '',
+  ].join('\n'),
+  'deploy.sh': [
+    '#!/usr/bin/env bash',
+    'set -euo pipefail',
+    '',
+    'APP_DIR="/srv/app/current"',
+    'echo "Reloading gateway configuration from ${APP_DIR}"',
+    'systemctl reload nginx.service',
+    'curl -fsS http://127.0.0.1:8080/healthz',
+    '',
+  ].join('\n'),
+  'server.ts': [
+    "import { createServer } from 'node:http';",
+    '',
+    'const PORT = 8080;',
+    'const HOST = "127.0.0.1";',
+    '',
+    'const server = createServer((req, res) => {',
+    '  if (req.url === "/healthz") {',
+    '    res.writeHead(200, { "content-type": "application/json" });',
+    '    res.end(JSON.stringify({ status: "ok", host: "gateway.example.test" }));',
+    '    return;',
+    '  }',
+    '  res.writeHead(404);',
+    '  res.end("Not found");',
+    '});',
+    '',
+    'server.listen(PORT, HOST);',
+    '',
+  ].join('\n'),
+  'metrics.json': [
+    '{',
+    '  "host": "gateway.example.test",',
+    '  "observedAt": "2026-09-14T12:00:00Z",',
+    '  "cpuPercent": 38.5,',
+    '  "memoryUsedGiB": 4.6,',
+    '  "memoryTotalGiB": 8.0,',
+    '  "activeConnections": { "443": 14, "22": 2, "5432": 4 }',
+    '}',
+    '',
+  ].join('\n'),
+};
+
+function buildEntries(basePath: string): RemoteEntry[] {
+  const prefix = basePath === '/' ? '' : basePath.replace(/\/+$/, '');
+  return [
+    {
+      name: 'configs',
+      displayName: 'configs',
+      path: `${prefix}/configs`,
+      kind: 'directory',
+      sizeBytes: null,
+      modifiedAt: '2026-09-14T11:20:00Z',
+      permissions: 'drwxr-xr-x',
+      uid: 1000,
+      gid: 1000,
+    },
+    {
+      name: 'releases',
+      displayName: 'releases',
+      path: `${prefix}/releases`,
+      kind: 'directory',
+      sizeBytes: null,
+      modifiedAt: '2026-09-14T10:45:00Z',
+      permissions: 'drwxr-xr-x',
+      uid: 1000,
+      gid: 1000,
+    },
+    {
+      name: 'gateway.conf',
+      displayName: 'gateway.conf',
+      path: `${prefix}/gateway.conf`,
+      kind: 'file',
+      sizeBytes: '2418',
+      modifiedAt: '2026-09-14T11:52:00Z',
+      permissions: '-rw-r--r--',
+      uid: 1000,
+      gid: 1000,
+    },
+    {
+      name: 'deploy.sh',
+      displayName: 'deploy.sh',
+      path: `${prefix}/deploy.sh`,
+      kind: 'file',
+      sizeBytes: '1840',
+      modifiedAt: '2026-09-14T11:10:00Z',
+      permissions: '-rwxr-xr-x',
+      uid: 1000,
+      gid: 1000,
+    },
+    {
+      name: 'config.yaml',
+      displayName: 'config.yaml',
+      path: `${prefix}/config.yaml`,
+      kind: 'file',
+      sizeBytes: '1294',
+      modifiedAt: '2026-09-14T10:30:00Z',
+      permissions: '-rw-r--r--',
+      uid: 1000,
+      gid: 1000,
+    },
+    {
+      name: 'server.ts',
+      displayName: 'server.ts',
+      path: `${prefix}/server.ts`,
+      kind: 'file',
+      sizeBytes: '6120',
+      modifiedAt: '2026-09-14T10:05:00Z',
+      permissions: '-rw-r--r--',
+      uid: 1000,
+      gid: 1000,
+    },
+    {
+      name: 'metrics.json',
+      displayName: 'metrics.json',
+      path: `${prefix}/metrics.json`,
+      kind: 'file',
+      sizeBytes: '18432',
+      modifiedAt: '2026-09-14T09:40:00Z',
+      permissions: '-rw-r--r--',
+      uid: 1000,
+      gid: 1000,
+    },
+    {
+      name: 'architecture.png',
+      displayName: 'architecture.png',
+      path: `${prefix}/architecture.png`,
+      kind: 'file',
+      sizeBytes: '42610',
+      modifiedAt: '2026-09-13T18:22:00Z',
+      permissions: '-rw-r--r--',
+      uid: 1000,
+      gid: 1000,
+    },
+    {
+      name: 'access.log',
+      displayName: 'access.log',
+      path: `${prefix}/access.log`,
+      kind: 'file',
+      sizeBytes: '94208',
+      modifiedAt: '2026-09-14T11:59:00Z',
+      permissions: '-rw-r--r--',
+      uid: 1000,
+      gid: 1000,
+    },
+  ];
+}
+
+function findEntryByPath(path: string): RemoteEntry {
+  const name = path.split('/').filter(Boolean).pop() ?? path;
+  const parent = path.slice(0, Math.max(0, path.lastIndexOf('/'))) || '/';
+  const match = buildEntries(parent).find((entry) => entry.name === name);
+  if (match) return { ...match, path };
+  return {
+    name,
+    displayName: name,
+    path,
+    kind: 'file',
+    sizeBytes: '1024',
+    modifiedAt: '2026-09-14T11:00:00Z',
+    permissions: '-rw-r--r--',
+    uid: 1000,
+    gid: 1000,
+  };
+}
 
 filesApi.open = async () => sftpSession;
 filesApi.list = async (_sess, path): Promise<DirectoryListing> => ({
@@ -427,42 +706,65 @@ filesApi.list = async (_sess, path): Promise<DirectoryListing> => ({
   path,
   partial: false,
   entryCap: 5000,
-  entries: [
+  entries: buildEntries(path),
+});
+filesApi.properties = async (_sess, path): Promise<RemoteEntry> => findEntryByPath(path);
+filesApi.planSetPermissions = async (_sess, path, mode): Promise<FileOperationPlan> => ({
+  id: 'plan-visual-chmod-1',
+  hostId: host.id,
+  hostSessionId: connected.hostSessionId!,
+  sftpSessionId: sftpSession.id,
+  kind: 'setPermissions',
+  risk: 'moderate',
+  conflictPolicy: null,
+  items: [
     {
-      name: 'configs',
-      displayName: 'configs',
-      path: `${path}/configs`,
-      kind: 'directory',
+      sourceDisplay: path,
+      destinationDisplay: `0${(mode & 0o777).toString(8).padStart(3, '0')}`,
       sizeBytes: null,
-      modifiedAt: '2026-09-14T11:20:00Z',
-      permissions: 'drwxr-xr-x',
-      uid: 1000,
-      gid: 1000,
-    },
-    {
-      name: 'nginx.conf',
-      displayName: 'nginx.conf',
-      path: `${path}/nginx.conf`,
-      kind: 'file',
-      sizeBytes: '4280',
-      modifiedAt: '2026-09-14T10:05:00Z',
-      permissions: '-rw-r--r--',
-      uid: 1000,
-      gid: 1000,
-    },
-    {
-      name: 'synthetic-report.json',
-      displayName: 'synthetic-report.json',
-      path: `${path}/synthetic-report.json`,
-      kind: 'file',
-      sizeBytes: '18432',
-      modifiedAt: '2026-09-14T09:40:00Z',
-      permissions: '-rw-r--r--',
-      uid: 1000,
-      gid: 1000,
     },
   ],
+  expiresAt: new Date(Date.now() + 60_000).toISOString(),
 });
+filesApi.discardPlan = async () => undefined;
+filesApi.openReadOnly = async (_sess, requestId, path): Promise<RemoteReadOnlyDocument> => {
+  const entry = findEntryByPath(path);
+  const text = SYNTHETIC_FILE_CONTENTS[entry.name] ?? `# Contents of ${entry.displayName}\n`;
+  return {
+    id: `ro-visual-${requestId}`,
+    hostId: host.id,
+    hostSessionId: connected.hostSessionId!,
+    sftpSessionId: sftpSession.id,
+    path,
+    displayName: entry.displayName,
+    text,
+    originalBytes: new TextEncoder().encode(text).length,
+    newline: 'lf',
+    bom: false,
+    maxBytes: 1_048_576,
+    modifiedAt: entry.modifiedAt,
+    permissions: entry.permissions,
+  };
+};
+filesApi.cancelReadOnlyOpen = async () => true;
+filesApi.openText = async (_sess, path): Promise<RemoteTextDocument> => {
+  const entry = findEntryByPath(path);
+  const text = SYNTHETIC_FILE_CONTENTS[entry.name] ?? `# Contents of ${entry.displayName}\n`;
+  return {
+    id: `ed-visual-${entry.name}`,
+    hostId: host.id,
+    hostSessionId: connected.hostSessionId!,
+    sftpSessionId: sftpSession.id,
+    path,
+    text,
+    originalBytes: new TextEncoder().encode(text).length,
+    newline: 'lf',
+    bom: false,
+    maxBytes: 1_048_576,
+    contentSha256: '0000000000000000000000000000000000000000000000000000000000000000',
+  };
+};
+filesApi.discardTextDocument = async () => undefined;
 filesApi.transfers = async () => [];
 
 servicesApi.list = async (hostId, hostSessionId): Promise<ServiceSnapshot> => ({
@@ -651,25 +953,27 @@ securityApi.get = async (hostId): Promise<SshEndpointTrust> => ({
 useSelection.setState({ hostId: mode === 'empty' || mode === 'list' ? null : host.id });
 const root = document.getElementById('root');
 if (!root) throw new Error('Missing visual test root.');
-root.style.setProperty('--shell-offset', '27px');
+root.style.setProperty('--shell-offset', showBanner ? '27px' : '0px');
 
 createRoot(root).render(
   <QueryClientProvider client={new QueryClient()}>
-    <div
-      style={{
-        height: '27px',
-        boxSizing: 'border-box',
-        display: 'flex',
-        alignItems: 'center',
-        padding: '0 16px',
-        color: '#fcd34d',
-        background: '#1c2130',
-        borderBottom: '1px solid #3c485e',
-        fontSize: 11,
-      }}
-    >
-      UI TEST FIXTURE · Simulated hosts and measurements · No SSH connection
-    </div>
+    {showBanner && (
+      <div
+        style={{
+          height: '27px',
+          boxSizing: 'border-box',
+          display: 'flex',
+          alignItems: 'center',
+          padding: '0 16px',
+          color: '#fcd34d',
+          background: '#1c2130',
+          borderBottom: '1px solid #3c485e',
+          fontSize: 11,
+        }}
+      >
+        UI TEST FIXTURE · Simulated hosts and measurements · No SSH connection
+      </div>
+    )}
     <App
       initialSection={initialSection}
       initialTerminalMonitoring={initialTerminalMonitoring}
