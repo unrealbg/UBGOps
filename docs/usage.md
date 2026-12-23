@@ -42,7 +42,7 @@ Download the latest release from [GitHub Releases](https://github.com/unrealbg/U
 
 ## 3. Split Workspace & Terminal Ergonomics
 
-Connecting to a host opens the **Overview** or the MobaXterm-style split workspace (**Left SFTP | Right Terminal**):
+Connecting to a host opens the **Overview** or the integrated SFTP + terminal split workspace (**Left SFTP | Right Terminal**):
 
 - **Pane controls:** Drag the split divider to resize panes, toggle visibility for Files, Terminal, or the docked Editor, or maximize any single pane from the toolbar or command palette. Layout preferences persist locally per host/session model.
 - **Bundled monospace font:** UBGOps bundles `DejaVu Sans Mono` (Regular and Bold) with full Latin, Cyrillic, and Box Drawing glyph coverage so CLI dashboards and Unicode borders align cleanly across platforms.
