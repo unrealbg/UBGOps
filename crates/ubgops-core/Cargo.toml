@@ -3,6 +3,7 @@ name = "ubgops-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 ubgops-model.workspace = true
