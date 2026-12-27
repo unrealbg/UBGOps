@@ -25,6 +25,13 @@ impl Application {
         self.rotation_plans.lock().await.remove(&id);
         data.view.state = data.view.state.transition(ConnectionState::Disconnected)?;
         data.view.error = None;
-        self.record(id, "identity.trust", AuditOutcome::Success, started)
+        let _audit_status = self.record_with_risk_status(
+            id,
+            "identity.trust",
+            OperationRisk::High,
+            AuditOutcome::Success,
+            started,
+        );
+        Ok(())
     }
 }
