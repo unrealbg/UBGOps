@@ -9,7 +9,7 @@ impl Application {
         &self,
         input: HostInput,
         credential: Option<CredentialInput>,
-    ) -> Result<Host, AppError> {
+    ) -> Result<HostSaveResult, AppError> {
         let started = Instant::now();
         let edited_id = input.id;
         let _host_operation = if let Some(id) = edited_id {
@@ -95,8 +95,14 @@ impl Application {
         {
             self.remove_secret(old.credential_id).await?;
         }
-        self.record(host.id, "host.save", AuditOutcome::Success, started)?;
-        Ok(host)
+        let audit_status = self.record_with_risk_status(
+            host.id,
+            "host.save",
+            OperationRisk::Low,
+            AuditOutcome::Success,
+            started,
+        );
+        Ok(HostSaveResult { host, audit_status })
     }
     async fn remove_secret(&self, id: HostId) -> Result<(), AppError> {
         let secrets = self.secrets.clone();
@@ -104,7 +110,7 @@ impl Application {
             .await
             .map_err(|_| AppError::new(ErrorCode::SecureStorage, "Secure storage task failed."))?
     }
-    pub async fn delete_host(&self, id: HostId) -> Result<(), AppError> {
+    pub async fn delete_host(&self, id: HostId) -> Result<HostDeleteResult, AppError> {
         let started = Instant::now();
         let _host_operation = self.remote_operations.lifecycle_guard(id).await?;
         let (stored, work) = {
@@ -128,6 +134,13 @@ impl Application {
         self.remove_secret(stored.credential_id).await?;
         self.remove_monitor(id).await;
         self.terminals.remove_host(id).await;
-        self.record(id, "host.delete", AuditOutcome::Success, started)
+        let audit_status = self.record_with_risk_status(
+            id,
+            "host.delete",
+            OperationRisk::Low,
+            AuditOutcome::Success,
+            started,
+        );
+        Ok(HostDeleteResult { audit_status })
     }
 }

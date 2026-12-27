@@ -399,8 +399,8 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
       .mockResolvedValueOnce(makePlan('plan-t2', '/etc/app.conf', session));
 
     vi.mocked(filesApi.execute)
-      .mockResolvedValueOnce([makeJob('job-1', 'transferring', session)])
-      .mockResolvedValueOnce([makeJob('job-2', 'completed', session)]);
+      .mockResolvedValueOnce({ jobs: [makeJob('job-1', 'transferring', session)], auditStatus: 'persisted' })
+      .mockResolvedValueOnce({ jobs: [makeJob('job-2', 'completed', session)], auditStatus: 'persisted' });
 
     const { result } = renderHook(() => useReadOnlyEditor(), { wrapper });
     await act(async () => {
@@ -532,9 +532,9 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
       makePlan('plan-job-unk', '/etc/app.conf', session),
     );
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
       makeJob('job-unk', 'transferring', session),
-    ]);
+    ], auditStatus: 'persisted' });
     await act(async () => {
       result.current.updateEditableBuffer(tabId, 'job-unk-edit\n');
     });
@@ -815,7 +815,7 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
     await act(async () => {
       await result.current.prepareSave(tabId, session);
     });
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-8a', 'completed', session)]);
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [makeJob('job-8a', 'completed', session)], auditStatus: 'persisted' });
     vi.mocked(filesApi.openText).mockResolvedValueOnce(
       makeRemoteTextDoc('ed-8b-mismatch', '/etc/concurrent.conf', 'EXTERNAL_WRITE\n', session),
     );
@@ -842,7 +842,7 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
       await result.current.reloadDocument(tabId, session, { allowDirtyDiscard: true });
     });
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(makePlan('plan-poll', '/etc/concurrent.conf', session));
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-evicted', 'transferring', session)]);
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [makeJob('job-evicted', 'transferring', session)], auditStatus: 'persisted' });
     vi.mocked(filesApi.transfers).mockResolvedValue([]);
     await act(async () => {
       result.current.updateEditableBuffer(tabId, 'saved-edit\n');
@@ -1145,9 +1145,9 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
       makePlan('plan-10b', '/etc/ro-10.conf', session),
     );
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
       makeJob('job-10', 'transferring', session, null, '/etc/ro-10.conf'),
-    ]);
+    ], auditStatus: 'persisted' });
     await act(async () => {
       await result.current.prepareSave('ro-10', session);
       await result.current.executeSave('ro-10', session);
@@ -1254,7 +1254,7 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
       .mockRejectedValue(new Error('Poll failure'));
 
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(makePlan('plan-11a', '/etc/m.conf', session));
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-11a', 'transferring', session, null, '/etc/m.conf')]);
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [makeJob('job-11a', 'transferring', session, null, '/etc/m.conf')], auditStatus: 'persisted' });
     await act(async () => {
       await result.current.prepareSave(tabId, session);
       await result.current.executeSave(tabId, session);
@@ -1317,7 +1317,7 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
 
     // Scenario B: Superseded slow refresh after host disconnect must keep lastSaveOutcome: 'confirmed'
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(makePlan('plan-11b', '/etc/m.conf', session));
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-11b', 'completed', session, null, '/etc/m.conf')]);
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [makeJob('job-11b', 'completed', session, null, '/etc/m.conf')], auditStatus: 'persisted' });
     let resolveSuperseded!: (doc: RemoteTextDocument) => void;
     vi.mocked(filesApi.openText).mockImplementationOnce(
       () => new Promise((r) => { resolveSuperseded = r; }),
@@ -1405,9 +1405,9 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
       await act(async () => {
         await result.current.prepareSave(tabId, session);
       });
-      vi.mocked(filesApi.execute).mockResolvedValueOnce([
+      vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
         makeJob(`j1-${kind}`, 'completed', session, null, `/etc/${kind}.conf`),
-      ]);
+      ], auditStatus: 'persisted' });
       await act(async () => {
         await result.current.executeSave(tabId, session);
       });
@@ -1427,9 +1427,9 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
       });
 
       if (kind === 'completed') {
-        vi.mocked(filesApi.execute).mockResolvedValueOnce([
+        vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
           makeJob(`j2-${kind}`, 'completed', session, null, `/etc/${kind}.conf`),
-        ]);
+        ], auditStatus: 'persisted' });
         await act(async () => {
           await result.current.executeSave(tabId, session);
         });
@@ -1484,9 +1484,9 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
           activeSaveOpId: null,
         });
       } else {
-        vi.mocked(filesApi.execute).mockResolvedValueOnce([
+        vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
           makeJob(`j2-${kind}`, 'transferring', session, null, `/etc/${kind}.conf`),
-        ]);
+        ], auditStatus: 'persisted' });
         await act(async () => {
           await result.current.executeSave(tabId, session);
         });
@@ -1571,9 +1571,9 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
         vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
           makePlan(`p3-${kind}`, `/etc/${kind}.conf`, session),
         );
-        vi.mocked(filesApi.execute).mockResolvedValueOnce([
+        vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
           makeJob(`j3-${kind}`, 'completed', session, null, `/etc/${kind}.conf`),
-        ]);
+        ], auditStatus: 'persisted' });
         vi.mocked(filesApi.openText).mockResolvedValueOnce(
           makeRemoteTextDoc('ed-4', `/etc/${kind}.conf`, 'T3\n', session),
         );
@@ -1757,9 +1757,9 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
       makePlan('p-14-r', '/etc/thousand.conf', session),
     );
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
       makeJob('job-14-r', 'completed', session),
-    ]);
+    ], auditStatus: 'persisted' });
     await act(async () => {
       await result.current.prepareSave(tabId, session);
     });
@@ -1793,9 +1793,9 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
       vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
         makePlan(`p-1k-${i}`, '/etc/thousand.conf', session),
       );
-      vi.mocked(filesApi.execute).mockResolvedValueOnce([
+      vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
         makeJob(`j-1k-${i}`, 'completed', session),
-      ]);
+      ], auditStatus: 'persisted' });
       vi.mocked(filesApi.openText).mockResolvedValueOnce(
         makeRemoteTextDoc(`ed-1k-${i}`, '/etc/thousand.conf', nextText, session),
       );
@@ -1882,9 +1882,9 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
       makePlan('plan-1a2', '/etc/refresh-purge.conf', hostB),
     );
     let resolveRefresh!: (doc: RemoteTextDocument) => void;
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
       makeJob('job-1a2', 'completed', hostB),
-    ]);
+    ], auditStatus: 'persisted' });
     vi.mocked(filesApi.openText).mockImplementationOnce(
       () => new Promise((resolve) => { resolveRefresh = resolve; }),
     );
@@ -2156,9 +2156,9 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
     });
     expect(filesApi.openText).toHaveBeenCalledTimes(2);
 
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
       makeJob('job-ttl-a', 'completed', session, null, '/etc/ttl-a.conf'),
-    ]);
+    ], auditStatus: 'persisted' });
     vi.mocked(filesApi.openText).mockResolvedValueOnce(
       makeRemoteTextDoc('ed-post-save', '/etc/ttl-a.conf', 'line1\nlocal-edit\n', session),
     );

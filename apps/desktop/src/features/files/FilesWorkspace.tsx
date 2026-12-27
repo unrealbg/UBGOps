@@ -134,6 +134,18 @@ function FilesWorkspaceInner({
   const [error, setError] = useState<string | null>(null);
   const [blockedByMonacoEditor, setBlockedByMonacoEditor] = useState(false);
   const [refreshError, setRefreshError] = useState<RefreshErrorState | null>(null);
+  const [auditWarningState, setAuditWarningState] = useState<{
+    hostId: string;
+    message: string;
+  } | null>(null);
+  const auditWarning =
+    auditWarningState?.hostId === host.id ? auditWarningState.message : null;
+  const setAuditWarning = useCallback(
+    (message: string | null) => {
+      setAuditWarningState(message ? { hostId: host.id, message } : null);
+    },
+    [host.id],
+  );
   const [copyStatus, setCopyStatus] = useState<CopyStatusState | null>(null);
   const [createdFileNotice, setCreatedFileNotice] = useState<CreatedFileNoticeState | null>(null);
   const [dragHoverCount, setDragHoverCount] = useState<number | null>(null);
@@ -761,6 +773,7 @@ function FilesWorkspaceInner({
     setConflictPolicy,
     setReplanningConflict,
     setError,
+    setAuditWarning,
     setBlockedByMonacoEditor,
     setSelected,
     setCreatedFileNotice,
@@ -795,6 +808,7 @@ function FilesWorkspaceInner({
         if (!active || !mounted.current) return;
         setApproval(null);
         setRefreshError(null);
+        setAuditWarningState(null);
       });
       return () => {
         active = false;
@@ -1185,6 +1199,7 @@ function FilesWorkspaceInner({
       ((stale || (!!listing && !ownsConnection)) && connected) ||
       displayedError ||
       refreshError ||
+      auditWarning ||
       binaryOpenPrompt ||
       createdFileNotice ||
       copyStatus,
@@ -1381,6 +1396,7 @@ function FilesWorkspaceInner({
               editorHoisted={editorHoisted}
               canMutate={canMutate}
               refreshError={refreshError}
+              auditWarning={auditWarning}
               binaryOpenPrompt={binaryOpenPrompt}
               copyStatus={copyStatus}
               createdFileNotice={createdFileNotice}
@@ -1402,6 +1418,7 @@ function FilesWorkspaceInner({
                 if (sftp) triggerCoalescedRefresh(sftp, path, 0, { force: true });
               }}
               onDismissRefreshError={() => setRefreshError(null)}
+              onDismissAuditWarning={() => setAuditWarningState(null)}
               onDownloadBinaryPrompt={(target) => {
                 void download([target.path]);
               }}

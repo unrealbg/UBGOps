@@ -86,6 +86,19 @@ pub struct DiskCounters {
     entries: BTreeMap<String, DiskCounterEntry>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggedInUsersSummary {
+    pub users: Vec<LoggedInUserCount>,
+    pub total_users: u32,
+    pub total_sessions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveConnectionsSummary {
+    pub buckets: Vec<ActiveConnectionBucket>,
+    pub total_connections: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct MonitorReading {
     pub observed_at: String,
@@ -101,6 +114,9 @@ pub struct MonitorReading {
     pub filesystems: Option<Vec<FilesystemMountSample>>,
     pub logged_in_users: Option<Vec<LoggedInUserCount>>,
     pub active_connections: Option<Vec<ActiveConnectionBucket>>,
+    pub total_logged_in_users: Option<u32>,
+    pub total_logged_in_sessions: Option<u32>,
+    pub total_active_connections: Option<u32>,
     pub warnings: Vec<AppError>,
 }
 
@@ -704,6 +720,9 @@ pub async fn observe_monitor(
         filesystems: None,
         logged_in_users: None,
         active_connections: None,
+        total_logged_in_users: None,
+        total_logged_in_sessions: None,
+        total_active_connections: None,
         warnings: Vec::new(),
     };
     let mut raw_diskstats = None;
@@ -830,13 +849,16 @@ pub async fn observe_monitor(
                     }
                 }
                 ReadOnlyCommand::LoggedInUsers => {
-                    if let Ok(users) = parse_logged_in_users(&output) {
-                        reading.logged_in_users = Some(users);
+                    if let Ok(summary) = parse_logged_in_users_summary(&output) {
+                        reading.logged_in_users = Some(summary.users);
+                        reading.total_logged_in_users = Some(summary.total_users);
+                        reading.total_logged_in_sessions = Some(summary.total_sessions);
                     }
                 }
                 ReadOnlyCommand::EstablishedConnections => {
-                    if let Ok(buckets) = parse_established_connections(&output) {
-                        reading.active_connections = Some(buckets);
+                    if let Ok(summary) = parse_established_connections_summary(&output) {
+                        reading.active_connections = Some(summary.buckets);
+                        reading.total_active_connections = Some(summary.total_connections);
                     }
                 }
                 _ => unreachable!(),
@@ -863,8 +885,10 @@ pub async fn observe_monitor(
             .await
         {
             Ok(output) => {
-                if let Ok(users) = parse_loginctl_sessions(&output) {
-                    reading.logged_in_users = Some(users);
+                if let Ok(summary) = parse_loginctl_sessions_summary(&output) {
+                    reading.logged_in_users = Some(summary.users);
+                    reading.total_logged_in_users = Some(summary.total_users);
+                    reading.total_logged_in_sessions = Some(summary.total_sessions);
                 }
             }
             Err(error) if error.code == ErrorCode::Cancelled || cancellation.is_cancelled() => {
@@ -874,6 +898,8 @@ pub async fn observe_monitor(
             Err(_) => {
                 if reading.logged_in_users.is_none() {
                     reading.logged_in_users = Some(Vec::new());
+                    reading.total_logged_in_users = Some(0);
+                    reading.total_logged_in_sessions = Some(0);
                 }
             }
         }
@@ -991,8 +1017,8 @@ pub fn parse_mounted_filesystems(output: &str) -> Result<Vec<FilesystemMountSamp
     Ok(mounts)
 }
 
-/// Parses `LC_ALL=C who` output into bounded per-user session counts.
-pub fn parse_logged_in_users(output: &str) -> Result<Vec<LoggedInUserCount>, AppError> {
+/// Parses `LC_ALL=C who` output into bounded per-user session counts with pre-truncation totals.
+pub fn parse_logged_in_users_summary(output: &str) -> Result<LoggedInUsersSummary, AppError> {
     let mut counts: BTreeMap<String, u32> = BTreeMap::new();
     for raw_line in output.lines() {
         let line = raw_line.trim();
@@ -1013,6 +1039,8 @@ pub fn parse_logged_in_users(output: &str) -> Result<Vec<LoggedInUserCount>, App
         let entry = counts.entry(username.to_owned()).or_insert(0);
         *entry = entry.saturating_add(1);
     }
+    let total_users = u32::try_from(counts.len()).unwrap_or(u32::MAX);
+    let total_sessions = counts.values().copied().fold(0_u32, u32::saturating_add);
     let mut users: Vec<LoggedInUserCount> = counts
         .into_iter()
         .map(|(username, sessions)| LoggedInUserCount { username, sessions })
@@ -1023,12 +1051,22 @@ pub fn parse_logged_in_users(output: &str) -> Result<Vec<LoggedInUserCount>, App
             .then_with(|| a.username.cmp(&b.username))
     });
     users.truncate(MAX_USER_BUCKETS);
-    Ok(users)
+    Ok(LoggedInUsersSummary {
+        users,
+        total_users,
+        total_sessions,
+    })
 }
 
-/// Parses `LC_ALL=C loginctl list-sessions --no-legend` output into bounded per-user session counts.
+/// Parses `LC_ALL=C who` output into bounded per-user session counts.
+#[cfg(test)]
+pub fn parse_logged_in_users(output: &str) -> Result<Vec<LoggedInUserCount>, AppError> {
+    parse_logged_in_users_summary(output).map(|summary| summary.users)
+}
+
+/// Parses `LC_ALL=C loginctl list-sessions --no-legend` output into bounded per-user session counts with pre-truncation totals.
 /// Expected columns: `SESSION UID USER SEAT TTY ...`
-pub fn parse_loginctl_sessions(output: &str) -> Result<Vec<LoggedInUserCount>, AppError> {
+pub fn parse_loginctl_sessions_summary(output: &str) -> Result<LoggedInUsersSummary, AppError> {
     let mut counts: BTreeMap<String, u32> = BTreeMap::new();
     for raw_line in output.lines() {
         let line = raw_line.trim();
@@ -1054,6 +1092,8 @@ pub fn parse_loginctl_sessions(output: &str) -> Result<Vec<LoggedInUserCount>, A
         let entry = counts.entry(username.to_owned()).or_insert(0);
         *entry = entry.saturating_add(1);
     }
+    let total_users = u32::try_from(counts.len()).unwrap_or(u32::MAX);
+    let total_sessions = counts.values().copied().fold(0_u32, u32::saturating_add);
     let mut users: Vec<LoggedInUserCount> = counts
         .into_iter()
         .map(|(username, sessions)| LoggedInUserCount { username, sessions })
@@ -1064,7 +1104,18 @@ pub fn parse_loginctl_sessions(output: &str) -> Result<Vec<LoggedInUserCount>, A
             .then_with(|| a.username.cmp(&b.username))
     });
     users.truncate(MAX_USER_BUCKETS);
-    Ok(users)
+    Ok(LoggedInUsersSummary {
+        users,
+        total_users,
+        total_sessions,
+    })
+}
+
+/// Parses `LC_ALL=C loginctl list-sessions --no-legend` output into bounded per-user session counts.
+/// Expected columns: `SESSION UID USER SEAT TTY ...`
+#[cfg(test)]
+pub fn parse_loginctl_sessions(output: &str) -> Result<Vec<LoggedInUserCount>, AppError> {
+    parse_loginctl_sessions_summary(output).map(|summary| summary.users)
 }
 
 fn parse_socket_port(addr: &str) -> Option<u16> {
@@ -1073,10 +1124,10 @@ fn parse_socket_port(addr: &str) -> Option<u16> {
     port_clean.parse::<u16>().ok()
 }
 
-/// Parses `LC_ALL=C ss -H -ntu state established` into bounded top local-port buckets.
-pub fn parse_established_connections(
+/// Parses `LC_ALL=C ss -H -ntu state established` into bounded top local-port buckets with pre-truncation totals.
+pub fn parse_established_connections_summary(
     output: &str,
-) -> Result<Vec<ActiveConnectionBucket>, AppError> {
+) -> Result<ActiveConnectionsSummary, AppError> {
     let mut counts: BTreeMap<u16, u32> = BTreeMap::new();
     for raw_line in output.lines() {
         let line = raw_line.trim();
@@ -1105,13 +1156,25 @@ pub fn parse_established_connections(
             *entry = entry.saturating_add(1);
         }
     }
+    let total_connections = counts.values().copied().fold(0_u32, u32::saturating_add);
     let mut buckets: Vec<ActiveConnectionBucket> = counts
         .into_iter()
         .map(|(port, count)| ActiveConnectionBucket { port, count })
         .collect();
     buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.port.cmp(&b.port)));
     buckets.truncate(MAX_CONNECTION_BUCKETS);
-    Ok(buckets)
+    Ok(ActiveConnectionsSummary {
+        buckets,
+        total_connections,
+    })
+}
+
+/// Parses `LC_ALL=C ss -H -ntu state established` into bounded top local-port buckets.
+#[cfg(test)]
+pub fn parse_established_connections(
+    output: &str,
+) -> Result<Vec<ActiveConnectionBucket>, AppError> {
+    parse_established_connections_summary(output).map(|summary| summary.buckets)
 }
 
 fn metric_warning(metric: &str, code: ErrorCode) -> AppError {
@@ -1194,6 +1257,9 @@ pub fn derive_sample(
         filesystems: reading.filesystems,
         logged_in_users: reading.logged_in_users,
         active_connections: reading.active_connections,
+        total_logged_in_users: reading.total_logged_in_users,
+        total_logged_in_sessions: reading.total_logged_in_sessions,
+        total_active_connections: reading.total_active_connections,
         warnings: reading.warnings,
     };
     (sample, baseline)
@@ -1228,6 +1294,9 @@ mod tests {
             filesystems: None,
             logged_in_users: None,
             active_connections: None,
+            total_logged_in_users: None,
+            total_logged_in_sessions: None,
+            total_active_connections: None,
             warnings: vec![],
         }
     }
@@ -1798,5 +1867,75 @@ tcp ESTAB 0 0 10.0.0.5:9004 10.0.0.9:40004
             .expect("missing loginctl degrades gracefully");
         assert_eq!(absent.loginctl_calls.load(Ordering::Relaxed), 1);
         assert_eq!(reading.logged_in_users.unwrap(), Vec::new());
+        assert_eq!(reading.total_logged_in_users, Some(0));
+        assert_eq!(reading.total_logged_in_sessions, Some(0));
+    }
+
+    #[test]
+    fn preserves_pre_truncation_totals_for_users_sessions_and_connections() {
+        // 1 account with 3 sessions (both who and loginctl)
+        let who_single = "ops pts/0 2026-12-27 10:00 (10.0.0.1)\n\
+                          ops pts/1 2026-12-27 10:01 (10.0.0.2)\n\
+                          ops pts/2 2026-12-27 10:02 (10.0.0.3)\n";
+        let single_who = parse_logged_in_users_summary(who_single).unwrap();
+        assert_eq!(single_who.users.len(), 1);
+        assert_eq!(single_who.total_users, 1);
+        assert_eq!(single_who.total_sessions, 3);
+
+        let loginctl_single = "1 1000 ops - pts/0\n2 1000 ops - pts/1\n3 1000 ops - pts/2\n";
+        let single_lc = parse_loginctl_sessions_summary(loginctl_single).unwrap();
+        assert_eq!(single_lc.users.len(), 1);
+        assert_eq!(single_lc.total_users, 1);
+        assert_eq!(single_lc.total_sessions, 3);
+
+        // 9 unique accounts (> 8 cap) with 12 total sessions
+        let who_nine = "\
+alice pts/0 2026-12-27 10:00 (10.0.0.1)
+alice pts/1 2026-12-27 10:01 (10.0.0.1)
+bob pts/2 2026-12-27 10:02 (10.0.0.2)
+bob pts/3 2026-12-27 10:03 (10.0.0.2)
+bob pts/4 2026-12-27 10:04 (10.0.0.2)
+u3 pts/5 2026-12-27 10:05 (10.0.0.3)
+u4 pts/6 2026-12-27 10:06 (10.0.0.4)
+u5 pts/7 2026-12-27 10:07 (10.0.0.5)
+u6 pts/8 2026-12-27 10:08 (10.0.0.6)
+u7 pts/9 2026-12-27 10:09 (10.0.0.7)
+u8 pts/10 2026-12-27 10:10 (10.0.0.8)
+u9 pts/11 2026-12-27 10:11 (10.0.0.9)
+";
+        let nine = parse_logged_in_users_summary(who_nine).unwrap();
+        assert_eq!(nine.users.len(), MAX_USER_BUCKETS);
+        assert_eq!(nine.total_users, 9);
+        assert_eq!(nine.total_sessions, 12);
+
+        // 7 local port groups (> 6 cap) with 10 total connections
+        let ss_seven = "\
+tcp ESTAB 0 0 10.0.0.5:22 10.0.0.1:50001
+tcp ESTAB 0 0 10.0.0.5:22 10.0.0.1:50002
+tcp ESTAB 0 0 10.0.0.5:22 10.0.0.1:50003
+tcp ESTAB 0 0 10.0.0.5:443 10.0.0.1:50004
+tcp ESTAB 0 0 10.0.0.5:443 10.0.0.1:50005
+tcp ESTAB 0 0 10.0.0.5:8080 10.0.0.1:50006
+tcp ESTAB 0 0 10.0.0.5:9001 10.0.0.1:50007
+tcp ESTAB 0 0 10.0.0.5:9002 10.0.0.1:50008
+tcp ESTAB 0 0 10.0.0.5:9003 10.0.0.1:50009
+tcp ESTAB 0 0 10.0.0.5:9004 10.0.0.1:50010
+";
+        let seven = parse_established_connections_summary(ss_seven).unwrap();
+        assert_eq!(seven.buckets.len(), MAX_CONNECTION_BUCKETS);
+        assert_eq!(seven.total_connections, 10);
+
+        let mut r = reading("cpu 100 0 50 850 10 0 0 0\n", NET_A);
+        r.logged_in_users = Some(nine.users);
+        r.total_logged_in_users = Some(nine.total_users);
+        r.total_logged_in_sessions = Some(nine.total_sessions);
+        r.active_connections = Some(seven.buckets);
+        r.total_active_connections = Some(seven.total_connections);
+        let (sample, _) = derive_sample(HostId::new(), HostSessionId::new(), r, None, None);
+        assert_eq!(sample.logged_in_users.as_ref().unwrap().len(), 8);
+        assert_eq!(sample.total_logged_in_users, Some(9));
+        assert_eq!(sample.total_logged_in_sessions, Some(12));
+        assert_eq!(sample.active_connections.as_ref().unwrap().len(), 6);
+        assert_eq!(sample.total_active_connections, Some(10));
     }
 }

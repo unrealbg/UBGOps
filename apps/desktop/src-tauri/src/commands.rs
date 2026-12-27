@@ -13,19 +13,20 @@ use tauri::{Emitter, Manager, State};
 use ubgops_core::Application;
 use ubgops_model::{
     AppError, AuthenticationMethod, ContainerSnapshot, DnsConfigurationSnapshot, ErrorCode, Host,
-    HostId, HostInput, HostKeyChallenge, HostKeyRotationPlan, HostKeyRotationPlanId,
-    HostMonitorSample, HostSession, HostSessionId, ListeningPortSnapshot, NetworkRouteSnapshot,
-    NetworkSnapshot, RemoteOperationPlanId, ServiceObservationId, ServiceReloadPlan,
-    ServiceReloadResult, ServiceResetFailedPlan, ServiceResetFailedResult, ServiceSnapshot,
-    ServiceStartPlan, ServiceStartResult, ServiceTryRestartPlan, ServiceTryRestartResult,
-    SshEndpointTrust, SystemJournalSnapshot, TerminalOutputBatch, TerminalSession,
-    TerminalSessionId, TerminalSize, UpdateAnnouncementId, UpdateOperationSnapshot,
-    VerifiedArtifactId,
+    HostDeleteResult, HostId, HostInput, HostKeyChallenge, HostKeyRotationPlan,
+    HostKeyRotationPlanId, HostMonitorSample, HostSaveResult, HostSession, HostSessionId,
+    ListeningPortSnapshot, NetworkRouteSnapshot, NetworkSnapshot, RemoteOperationPlanId,
+    ServiceObservationId, ServiceReloadPlan, ServiceReloadResult, ServiceResetFailedPlan,
+    ServiceResetFailedResult, ServiceSnapshot, ServiceStartPlan, ServiceStartResult,
+    ServiceTryRestartPlan, ServiceTryRestartResult, SshEndpointTrust, SystemJournalSnapshot,
+    TerminalOutputBatch, TerminalSession, TerminalSessionId, TerminalSize, UpdateAnnouncementId,
+    UpdateOperationSnapshot, VerifiedArtifactId,
 };
 use ubgops_model::{
-    ConflictPolicy, DirectoryListing, FileOperationPlan, FilePlanId, LocalGrantId,
-    LocalSelectionGrant, PendingDropId, PrivateKeyImportGrant, ReadOnlyDocumentId, RemoteEntry,
-    RemoteReadOnlyDocument, SftpSessionId, SftpSessionInfo, TransferJob, TransferJobId,
+    ConflictPolicy, DirectoryListing, FileOperationPlan, FilePlanExecutionResult, FilePlanId,
+    LocalGrantId, LocalSelectionGrant, PendingDropId, PrivateKeyImportGrant, ReadOnlyDocumentId,
+    RemoteEntry, RemoteReadOnlyDocument, SftpSessionId, SftpSessionInfo, TransferJob,
+    TransferJobId,
 };
 use ubgops_secrets::CredentialInput;
 
@@ -204,7 +205,7 @@ pub async fn save_host(
     input: HostInput,
     credential: Option<CredentialInput>,
     key_import_grant_id: Option<LocalGrantId>,
-) -> Result<Host, AppError> {
+) -> Result<HostSaveResult, AppError> {
     let _permit = lifecycle.admit()?;
     let merged_credential = merge_save_host_credential(
         local.inner(),
@@ -237,7 +238,7 @@ pub async fn delete_host(
     app: State<'_, Application>,
     local: State<'_, LocalAccessService>,
     host_id: HostId,
-) -> Result<(), AppError> {
+) -> Result<HostDeleteResult, AppError> {
     let _permit = lifecycle.admit()?;
     local.revoke_host(host_id);
     app.delete_host(host_id).await
@@ -1086,7 +1087,7 @@ pub async fn execute_file_plan(
     host_session_id: HostSessionId,
     sftp_session_id: SftpSessionId,
     plan_id: FilePlanId,
-) -> Result<Vec<TransferJob>, AppError> {
+) -> Result<FilePlanExecutionResult, AppError> {
     let _permit = lifecycle.admit()?;
     local.revoke_plan_grant(plan_id);
     app.execute_file_plan(host_id, host_session_id, sftp_session_id, plan_id)

@@ -62,15 +62,16 @@ export function useHostMonitoring({ hostId, hostSessionId, connected, visible }:
       try {
         const sample = await sampleOnce(hostId, hostSessionId);
         if (stopped || generation.current !== activeGeneration) return;
-        if (sample.hostId !== hostId || sample.hostSessionId !== hostSessionId) return;
-        setTimeline((current) => ({
-          owner,
-          samples: [...(current.owner === owner ? current.samples : []), sample].slice(
-            -MONITOR_HISTORY_LIMIT,
-          ),
-        }));
-        setRequestError(null);
-        setNow(Date.now());
+        if (sample.hostId === hostId && sample.hostSessionId === hostSessionId) {
+          setTimeline((current) => ({
+            owner,
+            samples: [...(current.owner === owner ? current.samples : []), sample].slice(
+              -MONITOR_HISTORY_LIMIT,
+            ),
+          }));
+          setRequestError(null);
+          setNow(Date.now());
+        }
       } catch (reason) {
         if (stopped || generation.current !== activeGeneration) return;
         setRequestError({ owner, message: applicationError(reason).message });

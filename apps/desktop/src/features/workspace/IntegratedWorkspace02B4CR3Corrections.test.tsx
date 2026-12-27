@@ -434,9 +434,9 @@ describe('02B.4C R3 Targeted Protection and Capacity Regressions (B1b, B2b, Rest
       });
 
       vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(savePlan);
-      vi.mocked(filesApi.execute).mockResolvedValueOnce([
+      vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
         { ...unknownJob, state: 'transferring', error: null },
-      ]);
+      ], auditStatus: 'persisted' });
       vi.mocked(filesApi.openReadOnly).mockImplementation(async (session, _req, path) =>
         makeRoDoc(session, path, 'ro-view=1\n', `ro-${path}`),
       );
@@ -1126,7 +1126,9 @@ describe('02B.4C R3 Targeted Protection and Capacity Regressions (B1b, B2b, Rest
       const jobA: TransferJob = makeUploadJob(sftpA, 'job-a-mon', '/host-a/mon.conf', 'transferring');
       const jobB: TransferJob = makeUploadJob(sftpB, 'job-b-mon', '/host-b/app.conf', 'transferring');
       vi.mocked(filesApi.execute).mockImplementation(async (session) =>
-        session.hostId === hostA.id ? [jobA] : [jobB],
+        session.hostId === hostA.id
+          ? { jobs: [jobA], auditStatus: 'persisted' }
+          : { jobs: [jobB], auditStatus: 'persisted' },
       );
 
       let reg!: ReturnType<typeof useReadOnlyEditor>;
@@ -1408,9 +1410,9 @@ describe('02B.4C R3 Targeted Protection and Capacity Regressions (B1b, B2b, Rest
       await act(async () => {
         await reg.prepareSave(tab32!.id, s32);
       });
-      vi.mocked(filesApi.execute).mockResolvedValueOnce([
+      vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
         makeUploadJob(s32, 'job-mh-32', '/mh-32/app.conf', 'transferring'),
-      ]);
+      ], auditStatus: 'persisted' });
       await act(async () => {
         await reg.executeSave(tab32!.id, s32);
       });

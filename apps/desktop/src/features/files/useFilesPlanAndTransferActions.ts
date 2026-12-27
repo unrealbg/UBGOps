@@ -75,6 +75,7 @@ export interface UseFilesPlanAndTransferActionsParams {
   setConflictPolicy: Dispatch<SetStateAction<ConflictPolicy>>;
   setReplanningConflict: Dispatch<SetStateAction<boolean>>;
   setError: Dispatch<SetStateAction<string | null>>;
+  setAuditWarning: (message: string | null) => void;
   setBlockedByMonacoEditor: Dispatch<SetStateAction<boolean>>;
   setSelected: Dispatch<SetStateAction<Set<string>>>;
   setCreatedFileNotice: Dispatch<SetStateAction<CreatedFileNoticeState | null>>;
@@ -131,6 +132,7 @@ export function useFilesPlanAndTransferActions({
   setConflictPolicy,
   setReplanningConflict,
   setError,
+  setAuditWarning,
   setBlockedByMonacoEditor,
   setSelected,
   setCreatedFileNotice,
@@ -364,7 +366,12 @@ export function useFilesPlanAndTransferActions({
     }
     if (canAutoExecuteTransferPlan(plan)) {
       // Zero-conflict fast-path: Rust already consumed the grant when no conflict existed.
-      await filesApi.execute(session, plan.id);
+      const execution = await filesApi.execute(session, plan.id);
+      if (isCurrent(session, generation) && execution?.auditStatus === 'failed') {
+        setAuditWarning(
+          'Transfer was accepted, but the local audit record could not be persisted.',
+        );
+      }
       if (isCurrent(session, generation)) {
         const refreshed = await filesApi.transfers(hostId).catch(() => null);
         if (refreshed && isCurrent(session, generation)) {
@@ -665,7 +672,12 @@ export function useFilesPlanAndTransferActions({
           discardStale(session, [plan]);
           return;
         }
-        await filesApi.execute(session, plan.id);
+        const execution = await filesApi.execute(session, plan.id);
+        if (isCurrent(session, generation) && execution?.auditStatus === 'failed') {
+          setAuditWarning(
+            `Created file "${targetName}", but the local audit record could not be persisted.`,
+          );
+        }
         if (isCurrent(session, generation)) {
           const createdPath =
             targetDir === '/' ? `/${targetName}` : `${targetDir.replace(/\/+$/, '')}/${targetName}`;
@@ -783,7 +795,12 @@ export function useFilesPlanAndTransferActions({
           }
           activeDispatchedFileMutationRef.current = reservation.reservationId;
           try {
-            await filesApi.execute(liveSession, plan.id);
+            const execution = await filesApi.execute(liveSession, plan.id);
+            if (isCurrent(pending.session, pending.generation) && execution?.auditStatus === 'failed') {
+              setAuditWarning(
+                `Operation on "${canonicalDisplayPath(targetForReservation.sourcePath)}" completed, but the local audit record could not be persisted.`,
+              );
+            }
             registryRef.current.settleFileMutationExecution(
               reservation.reservationId,
               liveSession,
@@ -832,7 +849,12 @@ export function useFilesPlanAndTransferActions({
           }
         } else {
           try {
-            await filesApi.execute(liveSession, plan.id);
+            const execution = await filesApi.execute(liveSession, plan.id);
+            if (isCurrent(pending.session, pending.generation) && execution?.auditStatus === 'failed') {
+              setAuditWarning(
+                'Operation was accepted, but the local audit record could not be persisted.',
+              );
+            }
             completedTargets.push(plan.id);
           } catch (reason) {
             discardStale(pending.session, pending.plans.slice(index + 1));
@@ -995,8 +1017,13 @@ export function useFilesPlanAndTransferActions({
         discardStale(targetSession, [plan]);
         return;
       }
-      await filesApi.execute(targetSession, plan.id);
+      const execution = await filesApi.execute(targetSession, plan.id);
       if (!isCurrent(targetSession, generation)) return;
+      if (execution?.auditStatus === 'failed') {
+        setAuditWarning(
+          `Updated permissions on "${canonicalDisplayPath(targetPath)}", but the local audit record could not be persisted.`,
+        );
+      }
       const refreshed = await filesApi.properties(targetSession, targetPath);
       if (isCurrent(targetSession, generation)) {
         setProperties(refreshed);

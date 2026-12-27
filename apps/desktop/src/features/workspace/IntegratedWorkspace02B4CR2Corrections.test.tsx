@@ -808,9 +808,9 @@ describe('02B.4C Second Corrective Regressions (R2: A1, A2, B1, B2, C2, D2)', ()
         vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
           makePlan(sftp1, planId, 'editText', path, 'Edited text'),
         );
-        vi.mocked(filesApi.execute).mockResolvedValueOnce([
+        vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
           makeUploadJob(sftp1, jobId, path, 'transferring'),
-        ]);
+        ], auditStatus: 'persisted' });
         const tab = await act(async () => reg.openEditableDocument(sftp1, path));
         act(() => {
           reg.updateEditableBuffer(tab!.id, 'v=2\n');
@@ -1173,7 +1173,7 @@ describe('02B.4C Second Corrective Regressions (R2: A1, A2, B1, B2, C2, D2)', ()
       vi.mocked(filesApi.planRename).mockImplementation(async (session, path, newName) =>
         makePlan(session, `plan-ren-${newName}`, 'rename', `/host-a/${newName}`, path),
       );
-      const execDef = createDeferred<TransferJob[]>();
+      const execDef = createDeferred<{ jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }>();
       vi.mocked(filesApi.execute).mockImplementation(async () => execDef.promise);
 
       const client = new QueryClient({
@@ -1338,7 +1338,7 @@ describe('02B.4C Second Corrective Regressions (R2: A1, A2, B1, B2, C2, D2)', ()
       vi.mocked(filesApi.planDelete).mockResolvedValueOnce(
         makePlan(sftp1, 'plan-del-unmount', 'delete', '/host-a/unmount.conf'),
       );
-      const execDef = createDeferred<TransferJob[]>();
+      const execDef = createDeferred<{ jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }>();
       vi.mocked(filesApi.execute).mockImplementationOnce(() => execDef.promise);
 
       const client = new QueryClient({
@@ -1389,7 +1389,7 @@ describe('02B.4C Second Corrective Regressions (R2: A1, A2, B1, B2, C2, D2)', ()
 
       // Late confirmed settlement clears provisional entry
       await act(async () => {
-        execDef.resolve([]);
+        execDef.resolve({ jobs: [], auditStatus: 'persisted' });
       });
       expect(reg.getSessionProtectionSnapshot(sftp2).retainedHostUnresolvedMutations).toEqual([]);
     });

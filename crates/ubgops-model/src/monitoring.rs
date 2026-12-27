@@ -110,5 +110,14 @@ pub struct HostMonitorSample {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub active_connections: Option<Vec<ActiveConnectionBucket>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub total_logged_in_users: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub total_logged_in_sessions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub total_active_connections: Option<u32>,
     pub warnings: Vec<AppError>,
 }

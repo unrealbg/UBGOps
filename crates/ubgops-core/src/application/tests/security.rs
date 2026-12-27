@@ -198,10 +198,18 @@ async fn ssh_trust_is_offline_metadata_without_secrets_transport_audit_or_pin_mu
 #[tokio::test]
 async fn ssh_trust_pin_is_shared_by_endpoint_not_host_id_and_survives_delete_recreate() {
     let (_dir, app, _) = setup(false);
-    let first = app.save_host(input(), Some(credential())).await.unwrap();
+    let first = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.known_hosts.trust(&pin("LOCALHOST.", 22)).unwrap();
     let expected = app.get_host_ssh_trust(first.id).await.unwrap().endpoint_pin;
-    let same = app.save_host(input(), Some(credential())).await.unwrap();
+    let same = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     assert_ne!(same.id, first.id);
     assert_eq!(
         app.get_host_ssh_trust(same.id).await.unwrap().endpoint_pin,
@@ -211,7 +219,7 @@ async fn ssh_trust_pin_is_shared_by_endpoint_not_host_id_and_survives_delete_rec
         let mut other = input();
         other.connection.hostname = hostname.into();
         other.connection.port = port;
-        let other = app.save_host(other, Some(credential())).await.unwrap();
+        let other = app.save_host(other, Some(credential())).await.unwrap().host;
         assert_eq!(
             app.get_host_ssh_trust(other.id).await.unwrap().endpoint_pin,
             None
@@ -222,7 +230,11 @@ async fn ssh_trust_pin_is_shared_by_endpoint_not_host_id_and_survives_delete_rec
         app.get_host_ssh_trust(first.id).await.unwrap_err().code,
         ErrorCode::NotFound
     );
-    let replacement = app.save_host(input(), Some(credential())).await.unwrap();
+    let replacement = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     assert_eq!(
         app.get_host_ssh_trust(replacement.id)
             .await
@@ -246,7 +258,11 @@ async fn ssh_trust_pin_is_shared_by_endpoint_not_host_id_and_survives_delete_rec
 #[tokio::test]
 async fn ssh_trust_rejects_corrupt_host_and_pin_storage_without_echoing_values() {
     let (dir, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     let db = rusqlite::Connection::open(dir.path().join("hosts.db")).unwrap();
     db.execute("UPDATE hosts SET hostname=?1", ["bad\n\u{202e}host"])
         .unwrap();
@@ -295,7 +311,11 @@ async fn assert_pending<F: Future>(mut future: std::pin::Pin<&mut F>) {
 #[tokio::test]
 async fn ssh_trust_reads_serialize_with_edit_trust_and_delete() {
     let (_dir, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.known_hosts.trust(&pin("localhost", 22)).unwrap();
     let mut edit = input();
     edit.id = Some(host.id);
@@ -307,7 +327,7 @@ async fn ssh_trust_reads_serialize_with_edit_trust_and_delete() {
     assert_pending(read.as_mut()).await;
     drop(gate);
     let (edited, read) = tokio::join!(edit, read);
-    let edited = edited.unwrap();
+    let edited = edited.unwrap().host;
     let read = read.unwrap();
     assert_eq!(read.hostname, edited.connection.hostname);
     assert_eq!(read.endpoint_pin, None);

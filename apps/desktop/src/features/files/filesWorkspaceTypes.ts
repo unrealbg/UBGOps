@@ -228,7 +228,8 @@ export function transferDisplayName(job: TransferJob): string {
 
 export function transferStatusVerb(job: TransferJob): string {
   if (job.state === 'completed') return job.direction === 'upload' ? 'Uploaded' : 'Downloaded';
-  if (job.state === 'failed' || job.state === 'outcomeUnknown') return 'Failed';
+  if (job.state === 'outcomeUnknown') return 'Outcome unknown';
+  if (job.state === 'failed') return 'Failed';
   if (job.state === 'cancelled') return 'Cancelled';
   if (job.state === 'queued') return 'Queued';
   if (job.state === 'preparing') return 'Preparing';

@@ -103,6 +103,19 @@ pub struct Host {
     pub connection: HostConnectionConfig,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSaveResult {
+    pub host: Host,
+    pub audit_status: crate::AuditWriteStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HostDeleteResult {
+    pub audit_status: crate::AuditWriteStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct HostInput {

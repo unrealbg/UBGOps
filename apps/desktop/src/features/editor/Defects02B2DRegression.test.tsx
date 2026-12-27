@@ -616,7 +616,7 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
       .mockResolvedValueOnce(makePlan('plan-unk-2', '/etc/extra.conf', '4'));
     vi.mocked(filesApi.execute)
       .mockRejectedValueOnce(new Error('socket dropped mid-commit'))
-      .mockResolvedValueOnce([makeJob('job-settle-1', 'transferring', '/etc/extra.conf')]);
+      .mockResolvedValueOnce({ jobs: [makeJob('job-settle-1', 'transferring', '/etc/extra.conf')], auditStatus: 'persisted' });
 
     render(
       <ReadOnlyEditorProvider>
@@ -870,7 +870,7 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
 
   it('DEF-08 & DEF-09: Save-and-Close cancels even when edited and undone back to baseline during save, and Monaco stays editable during save & post-save refresh returning T1', async () => {
     const user = userEvent.setup();
-    let resolveExecute!: (jobs: TransferJob[]) => void;
+    let resolveExecute!: (res: { jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }) => void;
     let openCalls = 0;
     vi.mocked(filesApi.openText).mockImplementation(async () => {
       openCalls += 1;
@@ -883,7 +883,7 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
     );
     vi.mocked(filesApi.execute).mockImplementation(
       () =>
-        new Promise<TransferJob[]>((resolve) => {
+        new Promise<{ jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }>((resolve) => {
           resolveExecute = resolve;
         }),
     );
@@ -919,7 +919,7 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
     fireEvent.change(buffer(), { target: { value: 'k=2\n' } });
 
     await act(async () => {
-      resolveExecute([makeJob('job-t1', 'completed', '/etc/app.conf')]);
+      resolveExecute({ jobs: [makeJob('job-t1', 'completed', '/etc/app.conf')], auditStatus: 'persisted' });
     });
 
     // Wait for post-save refresh (openCalls=2 -> text 'k=2\n') to settle; tab MUST STILL remain open!
@@ -927,10 +927,10 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
     expect(screen.getByRole('tab', { name: /app\.conf/i })).toBeInTheDocument();
 
     // Now test DEF-09: edit to T2 during active T1-follow-up save & post-save refresh returning T1 ('k=2\n')
-    let resolveExecuteSecond!: (jobs: TransferJob[]) => void;
+    let resolveExecuteSecond!: (res: { jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }) => void;
     vi.mocked(filesApi.execute).mockImplementationOnce(
       () =>
-        new Promise<TransferJob[]>((resolve) => {
+        new Promise<{ jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }>((resolve) => {
           resolveExecuteSecond = resolve;
         }),
     );
@@ -944,7 +944,7 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
     fireEvent.change(buffer(), { target: { value: 'k=2-local\n' } });
     vi.mocked(filesApi.openText).mockResolvedValueOnce(makeEd('ed-def089-t1-readback', '/etc/app.conf', 'k=2b\n'));
     await act(async () => {
-      resolveExecuteSecond([makeJob('job-t1b', 'completed', '/etc/app.conf')]);
+      resolveExecuteSecond({ jobs: [makeJob('job-t1b', 'completed', '/etc/app.conf')], auditStatus: 'persisted' });
     });
 
     // Wait for save + post-save refresh settlement -> T2 retained, Modified shown, Save enabled for T2
@@ -953,7 +953,7 @@ describe('02B.2D DEF-01 through DEF-09 and Task 10 regressions', () => {
     expect(screen.getByLabelText('Modified')).toBeInTheDocument();
 
     // Now Save and close T2 cleanly with NO concurrent edits -> closes cleanly on settled save!
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-t2', 'completed', '/etc/app.conf')]);
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [makeJob('job-t2', 'completed', '/etc/app.conf')], auditStatus: 'persisted' });
     await user.click(screen.getByRole('button', { name: 'Close app.conf' }));
     await user.click(screen.getByRole('button', { name: 'Save and close…' }));
     await user.click(await screen.findByRole('button', { name: 'Approve and Save' }));

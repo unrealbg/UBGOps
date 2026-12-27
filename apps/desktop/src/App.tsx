@@ -1250,6 +1250,7 @@ function AppShellContent({
   const documentsRef = useRef(documents);
   const terminalHandlersByHostRef = useRef<Record<string, () => void>>({});
   const [navigationBlockedNotice, setNavigationBlockedNotice] = useState<string | null>(null);
+  const [auditWarningNotice, setAuditWarningNotice] = useState<string | null>(null);
   const detachedBridge = useDetachedEditorBridge({
     onClearHostEditorNotice: () => setNavigationBlockedNotice(null),
   });
@@ -1935,9 +1936,14 @@ function AppShellContent({
     credential: CredentialInput | null,
     keyImportGrantId?: string | null,
   ) {
-    const saved = keyImportGrantId
+    const { host: saved, auditStatus } = keyImportGrantId
       ? await hostApi.save(input, credential, keyImportGrantId)
       : await hostApi.save(input, credential);
+    setAuditWarningNotice(
+      auditStatus === 'failed'
+        ? `Saved host "${saved.displayName}", but the local audit record could not be persisted.`
+        : null,
+    );
     registerHost(saved.id);
     await queryClient.invalidateQueries({ queryKey: hostKeys.all });
     await queryClient.invalidateQueries({ queryKey: hostKeys.session(saved.id) });
@@ -1973,7 +1979,12 @@ function AppShellContent({
     setDeleting(true);
     setDeleteError(null);
     try {
-      await hostApi.delete(host.id);
+      const { auditStatus } = await hostApi.delete(host.id);
+      setAuditWarningNotice(
+        auditStatus === 'failed'
+          ? `Deleted host "${host.displayName}", but the local audit record could not be persisted.`
+          : null,
+      );
       await detachedBridge.closeIfBoundToDeletedHost(host.id);
       purgeHost(host.id);
       if (hostId === host.id) {
@@ -2089,6 +2100,14 @@ function AppShellContent({
               {navigationBlockedNotice}
               <div className="notice-action">
                 <Button onClick={() => setNavigationBlockedNotice(null)}>Dismiss</Button>
+              </div>
+            </Notice>
+          )}
+          {auditWarningNotice && (
+            <Notice tone="warning" data-testid="app-audit-warning-notice">
+              {auditWarningNotice}
+              <div className="notice-action">
+                <Button onClick={() => setAuditWarningNotice(null)}>Dismiss</Button>
               </div>
             </Notice>
           )}

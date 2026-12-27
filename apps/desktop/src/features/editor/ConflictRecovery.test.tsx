@@ -731,9 +731,9 @@ describe('02B.3C Conflict Recovery Coordinator & UI Matrix (Items 10-24)', () =>
       });
     });
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(makeSavePlan(session, '/srv/ubgops/app.conf', 'plan-3'));
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
       makeTransferJob(session, '/srv/ubgops/app.conf', 'completed', 'job-3'),
-    ]);
+    ], auditStatus: 'persisted' });
     vi.mocked(filesApi.openText).mockResolvedValueOnce(
       makeRemoteDoc({
         id: 'doc-rev-4',
@@ -1142,9 +1142,9 @@ describe('02B.3C Conflict Recovery Coordinator & UI Matrix (Items 10-24)', () =>
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
       makeSavePlan(session, '/srv/ubgops/small.conf', 'plan-def09'),
     );
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
       makeTransferJob(session, '/srv/ubgops/small.conf', 'transferring', 'job-def09'),
-    ]);
+    ], auditStatus: 'persisted' });
     await act(async () => {
       await apiRef.current!.prepareSave(smallTabId, session);
       await apiRef.current!.executeSave(smallTabId, session);
