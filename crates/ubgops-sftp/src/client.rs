@@ -180,6 +180,8 @@ pub trait SftpClient: Send + Sync {
     async fn download(
         &self,
         remote: &str,
+        expected: Option<&EntryIdentity>,
+        max_bytes: u64,
         writer: &mut (dyn AsyncWrite + Unpin + Send),
         cancel: CancellationToken,
         progress: Progress,
@@ -446,13 +448,27 @@ impl SftpClient for RawSftpClient {
     async fn stat(&self, path: &str) -> Result<RemoteEntry, AppError> {
         validate_remote_path(path)?;
         let attrs = self.raw.lstat(path).await.map_err(map_error)?.attrs;
-        let name = path
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or(path)
-            .to_owned();
-        remote_entry(path.rsplit_once('/').map_or("", |v| v.0), name, attrs)
+        if path == "/" {
+            let kind = identity(&attrs).kind;
+            let modified_at = attrs
+                .mtime
+                .and_then(|value| DateTime::<Utc>::from_timestamp(value as i64, 0))
+                .map(|value| value.to_rfc3339());
+            return Ok(RemoteEntry {
+                display_name: "/".into(),
+                name: "/".into(),
+                path: "/".into(),
+                kind,
+                size_bytes: attrs.size.map(|v| v.to_string()),
+                modified_at,
+                permissions: attrs.permissions.map(format_posix_permissions),
+                uid: attrs.uid,
+                gid: attrs.gid,
+            });
+        }
+        let parent = crate::path::parent_remote(path)?;
+        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+        remote_entry(&parent, name, attrs)
     }
 
     async fn identity(&self, path: &str) -> Result<Option<EntryIdentity>, AppError> {
@@ -955,6 +971,13 @@ impl SftpClient for RawSftpClient {
     ) -> Result<(), AppError> {
         validate_remote_path(staging)?;
         validate_remote_path(destination)?;
+        let staging_attrs = self.raw.lstat(staging).await.map_err(map_error)?.attrs;
+        if staging_attrs.file_type() != FileType::File {
+            return Err(AppError::new(
+                ErrorCode::FilePolicy,
+                "The remote staging path must be a regular non-symlink file.",
+            ));
+        }
         let target_mode = if replace {
             let existing = self.raw.lstat(destination).await.map_err(map_error)?.attrs;
             if existing.file_type() != FileType::File {
@@ -963,9 +986,18 @@ impl SftpClient for RawSftpClient {
                     "Replace is limited to an existing regular file.",
                 ));
             }
+            if existing
+                .permissions
+                .is_some_and(|mode| (mode & 0o7000) != 0)
+            {
+                return Err(AppError::new(
+                    ErrorCode::FilePolicy,
+                    "Replacing a file with setuid, setgid, or sticky bits is not permitted.",
+                ));
+            }
             existing
                 .permissions
-                .map(|mode| mode & 0o7777)
+                .map(|mode| mode & 0o0777)
                 .unwrap_or(0o644)
         } else {
             0o644
@@ -1116,15 +1148,33 @@ impl SftpClient for RawSftpClient {
     async fn download(
         &self,
         remote: &str,
+        expected: Option<&EntryIdentity>,
+        max_bytes: u64,
         writer: &mut (dyn AsyncWrite + Unpin + Send),
         cancel: CancellationToken,
         progress: Progress,
     ) -> Result<u64, AppError> {
         validate_remote_path(remote)?;
-        if self.stat(remote).await?.kind != RemoteEntryKind::File {
+        let before = self.raw.lstat(remote).await.map_err(map_error)?.attrs;
+        if before.file_type() != FileType::File {
             return Err(AppError::new(
                 ErrorCode::FilePolicy,
                 "Only regular files can be downloaded.",
+            ));
+        }
+        let before_id = identity(&before);
+        if let Some(exp) = expected
+            && &before_id != exp
+        {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "The remote source changed before download.",
+            ));
+        }
+        if before_id.size.is_some_and(|size| size > max_bytes) {
+            return Err(AppError::new(
+                ErrorCode::FilePolicy,
+                "The remote file exceeds the bounded download size limit.",
             ));
         }
         let handle = self
@@ -1135,15 +1185,36 @@ impl SftpClient for RawSftpClient {
             .handle;
         let mut confirmed = 0u64;
         let stream_result = async {
+            let opened = self
+                .raw
+                .fstat(handle.clone())
+                .await
+                .map_err(map_error)?
+                .attrs;
+            if opened.file_type() != FileType::File {
+                return Err(AppError::new(
+                    ErrorCode::FilePolicy,
+                    "The opened remote file is not a regular file.",
+                ));
+            }
+            if identity(&opened) != before_id {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "The remote source changed while opening for download.",
+                ));
+            }
+            if opened.size.is_some_and(|size| size > max_bytes) {
+                return Err(AppError::new(
+                    ErrorCode::FilePolicy,
+                    "The opened remote file exceeds the bounded download size limit.",
+                ));
+            }
             loop {
                 let response = tokio::select! { biased; _ = cancel.cancelled() => break Err(AppError::new(ErrorCode::Cancelled, "The transfer was cancelled.")), value = self.raw.read(handle.clone(), confirmed, self.read_chunk) => value };
                 match response {
                     Ok(data) if data.data.is_empty() => break Ok(confirmed),
                     Ok(data) => {
-                        tokio::io::AsyncWriteExt::write_all(writer, &data.data)
-                            .await
-                            .map_err(local_io)?;
-                        confirmed = confirmed
+                        let next = confirmed
                             .checked_add(data.data.len() as u64)
                             .ok_or_else(|| {
                                 AppError::new(
@@ -1151,6 +1222,16 @@ impl SftpClient for RawSftpClient {
                                     "The transfer offset overflowed.",
                                 )
                             })?;
+                        if next > max_bytes {
+                            break Err(AppError::new(
+                                ErrorCode::FilePolicy,
+                                "The remote file exceeded the bounded download size limit.",
+                            ));
+                        }
+                        tokio::io::AsyncWriteExt::write_all(writer, &data.data)
+                            .await
+                            .map_err(local_io)?;
+                        confirmed = next;
                         progress(confirmed);
                     }
                     Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
@@ -1460,6 +1541,10 @@ mod fault_tests {
             })
         }
 
+        async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+            self.lstat(id, handle).await
+        }
+
         async fn open(
             &mut self,
             id: u32,
@@ -1546,6 +1631,8 @@ mod fault_tests {
             std::time::Duration::from_secs(5),
             client.download(
                 "/fixture/source",
+                None,
+                1024,
                 &mut writer,
                 CancellationToken::new(),
                 Arc::new(move |bytes| progress_clone.lock().unwrap().push(bytes)),
@@ -1594,6 +1681,8 @@ mod fault_tests {
             std::time::Duration::from_secs(5),
             client.download(
                 "/fixture/source",
+                None,
+                1024,
                 &mut writer,
                 CancellationToken::new(),
                 Arc::new(|_| {}),
@@ -2257,6 +2346,8 @@ mod fault_tests {
         let result = client
             .download(
                 "/fixture/source",
+                None,
+                1024,
                 &mut writer,
                 CancellationToken::new(),
                 Arc::new(move |bytes| progress_clone.lock().unwrap().push(bytes)),
@@ -2989,10 +3080,15 @@ mod fault_tests {
             }
 
             async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+                let resolved = if path == "." {
+                    "/var/www".to_owned()
+                } else {
+                    path
+                };
                 Ok(Name {
                     id,
                     files: vec![russh_sftp::protocol::File::new(
-                        path,
+                        resolved,
                         FileAttributes::default(),
                     )],
                 })
@@ -3000,11 +3096,12 @@ mod fault_tests {
         }
 
         let state = Arc::new(Mutex::new(PermState::default()));
-        state
-            .lock()
-            .unwrap()
-            .existing
-            .insert("/var/www/script.sh".into(), 0o100755);
+        {
+            let mut init = state.lock().unwrap();
+            init.existing.insert("/var/www/script.sh".into(), 0o100755);
+            init.existing.insert("/var/www/.part1".into(), 0o100600);
+            init.existing.insert("/var/www/.part2".into(), 0o100600);
+        }
         let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
         server::run(
             server_stream,
@@ -3055,6 +3152,354 @@ mod fault_tests {
                 ("/var/www/.part2".to_owned(), 0o755),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn download_enforces_streaming_cap_and_fstat_checks_and_prepare_upload_guards_staging() {
+        use russh_sftp::protocol::{Attrs, Data, Handle, Name, Status, Version};
+
+        struct HostileDownloadHandler {
+            trace: Arc<Mutex<Trace>>,
+            lstat_attrs: FileAttributes,
+            fstat_attrs: FileAttributes,
+            chunk_size: usize,
+        }
+
+        impl server::Handler for HostileDownloadHandler {
+            type Error = StatusCode;
+
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+
+            async fn init(
+                &mut self,
+                _: u32,
+                _: HashMap<String, String>,
+            ) -> Result<Version, Self::Error> {
+                Ok(Version::new())
+            }
+
+            async fn realpath(&mut self, id: u32, _: String) -> Result<Name, Self::Error> {
+                Ok(Name {
+                    id,
+                    files: vec![russh_sftp::protocol::File::dummy("/fixture")],
+                })
+            }
+
+            async fn lstat(&mut self, id: u32, _: String) -> Result<Attrs, Self::Error> {
+                Ok(Attrs {
+                    id,
+                    attrs: self.lstat_attrs.clone(),
+                })
+            }
+
+            async fn fstat(&mut self, id: u32, _: String) -> Result<Attrs, Self::Error> {
+                Ok(Attrs {
+                    id,
+                    attrs: self.fstat_attrs.clone(),
+                })
+            }
+
+            async fn open(
+                &mut self,
+                id: u32,
+                _: String,
+                _: OpenFlags,
+                _: FileAttributes,
+            ) -> Result<Handle, Self::Error> {
+                Ok(Handle {
+                    id,
+                    handle: "h".into(),
+                })
+            }
+
+            async fn read(
+                &mut self,
+                id: u32,
+                _: String,
+                _: u64,
+                _: u32,
+            ) -> Result<Data, Self::Error> {
+                self.trace.lock().unwrap().reads += 1;
+                Ok(Data {
+                    id,
+                    data: vec![b'A'; self.chunk_size],
+                })
+            }
+
+            async fn close(&mut self, id: u32, _: String) -> Result<Status, Self::Error> {
+                self.trace.lock().unwrap().close += 1;
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+        }
+
+        // Case 1: Declared size = 16, server streams 64 KiB chunks -> aborts before writing excess.
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let (cs, ss) = tokio::io::duplex(256 * 1024);
+        let declared = FileAttributes {
+            permissions: Some(0o100600),
+            size: Some(16),
+            ..FileAttributes::default()
+        };
+        server::run(
+            ss,
+            HostileDownloadHandler {
+                trace: trace.clone(),
+                lstat_attrs: declared.clone(),
+                fstat_attrs: declared,
+                chunk_size: 64 * 1024,
+            },
+        )
+        .await;
+        let client = RawSftpClient::connect(cs, HostId::new(), HostSessionId::new())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let err = client
+            .download(
+                "/fixture/small",
+                None,
+                16,
+                &mut out,
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FilePolicy);
+        assert!(out.is_empty());
+        assert_eq!(trace.lock().unwrap().close, 1);
+
+        // Case 2: Declared size = None, server streams beyond max_bytes -> aborts and closes.
+        let trace_none = Arc::new(Mutex::new(Trace::default()));
+        let (cs, ss) = tokio::io::duplex(256 * 1024);
+        let no_size_attrs = FileAttributes {
+            permissions: Some(0o100600),
+            size: None,
+            ..FileAttributes::default()
+        };
+        server::run(
+            ss,
+            HostileDownloadHandler {
+                trace: trace_none.clone(),
+                lstat_attrs: no_size_attrs.clone(),
+                fstat_attrs: no_size_attrs,
+                chunk_size: 32,
+            },
+        )
+        .await;
+        let client = RawSftpClient::connect(cs, HostId::new(), HostSessionId::new())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let err = client
+            .download(
+                "/fixture/unsized",
+                None,
+                48,
+                &mut out,
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FilePolicy);
+        assert_eq!(out.len(), 32);
+        assert_eq!(trace_none.lock().unwrap().close, 1);
+
+        // Case 3: lstat=File -> fstat=Symlink -> rejected before any read().
+        let trace_sym = Arc::new(Mutex::new(Trace::default()));
+        let (cs, ss) = tokio::io::duplex(64 * 1024);
+        server::run(
+            ss,
+            HostileDownloadHandler {
+                trace: trace_sym.clone(),
+                lstat_attrs: FileAttributes {
+                    permissions: Some(0o100600),
+                    size: Some(10),
+                    ..FileAttributes::default()
+                },
+                fstat_attrs: FileAttributes {
+                    permissions: Some(0o120777),
+                    size: Some(10),
+                    ..FileAttributes::default()
+                },
+                chunk_size: 10,
+            },
+        )
+        .await;
+        let client = RawSftpClient::connect(cs, HostId::new(), HostSessionId::new())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let err = client
+            .download(
+                "/fixture/swapped",
+                None,
+                100,
+                &mut out,
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FilePolicy);
+        assert_eq!(trace_sym.lock().unwrap().reads, 0);
+        assert_eq!(trace_sym.lock().unwrap().close, 1);
+
+        // Case 4: lstat=File(10) -> fstat=File(99) -> rejected before any read().
+        let trace_size = Arc::new(Mutex::new(Trace::default()));
+        let (cs, ss) = tokio::io::duplex(64 * 1024);
+        server::run(
+            ss,
+            HostileDownloadHandler {
+                trace: trace_size.clone(),
+                lstat_attrs: FileAttributes {
+                    permissions: Some(0o100600),
+                    size: Some(10),
+                    ..FileAttributes::default()
+                },
+                fstat_attrs: FileAttributes {
+                    permissions: Some(0o100600),
+                    size: Some(99),
+                    ..FileAttributes::default()
+                },
+                chunk_size: 10,
+            },
+        )
+        .await;
+        let client = RawSftpClient::connect(cs, HostId::new(), HostSessionId::new())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let err = client
+            .download(
+                "/fixture/changed",
+                None,
+                100,
+                &mut out,
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert_eq!(trace_size.lock().unwrap().reads, 0);
+        assert_eq!(trace_size.lock().unwrap().close, 1);
+
+        // Case 5: stat("/file.txt") preserves leading slash; stat("/") returns "/".
+        let (cs, ss) = tokio::io::duplex(64 * 1024);
+        server::run(
+            ss,
+            HostileDownloadHandler {
+                trace: Arc::new(Mutex::new(Trace::default())),
+                lstat_attrs: FileAttributes {
+                    permissions: Some(0o040755),
+                    size: Some(0),
+                    ..FileAttributes::default()
+                },
+                fstat_attrs: FileAttributes::default(),
+                chunk_size: 0,
+            },
+        )
+        .await;
+        let client = RawSftpClient::connect(cs, HostId::new(), HostSessionId::new())
+            .await
+            .unwrap();
+        assert_eq!(client.stat("/").await.unwrap().path, "/");
+        assert_eq!(client.stat("/file.txt").await.unwrap().path, "/file.txt");
+
+        // Case 6: prepare_upload_permissions rejects symlink staging and 0o7000 replace target.
+        struct GuardedPermHandler {
+            entries: HashMap<String, u32>,
+            setstat_calls: Arc<Mutex<usize>>,
+        }
+        impl server::Handler for GuardedPermHandler {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+            async fn init(
+                &mut self,
+                _: u32,
+                _: HashMap<String, String>,
+            ) -> Result<Version, Self::Error> {
+                Ok(Version::new())
+            }
+            async fn realpath(&mut self, id: u32, _: String) -> Result<Name, Self::Error> {
+                Ok(Name {
+                    id,
+                    files: vec![russh_sftp::protocol::File::dummy("/fixture")],
+                })
+            }
+            async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                let Some(mode) = self.entries.get(&path).copied() else {
+                    return Err(StatusCode::NoSuchFile);
+                };
+                Ok(Attrs {
+                    id,
+                    attrs: FileAttributes {
+                        permissions: Some(mode),
+                        size: Some(0),
+                        ..FileAttributes::default()
+                    },
+                })
+            }
+            async fn setstat(
+                &mut self,
+                id: u32,
+                _: String,
+                _: FileAttributes,
+            ) -> Result<Status, Self::Error> {
+                *self.setstat_calls.lock().unwrap() += 1;
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+        }
+        let setstat_calls = Arc::new(Mutex::new(0usize));
+        let (cs, ss) = tokio::io::duplex(64 * 1024);
+        server::run(
+            ss,
+            GuardedPermHandler {
+                entries: HashMap::from([
+                    ("/fixture/.sympart".into(), 0o120777),
+                    ("/fixture/.regpart".into(), 0o100600),
+                    ("/fixture/suid".into(), 0o104755),
+                ]),
+                setstat_calls: setstat_calls.clone(),
+            },
+        )
+        .await;
+        let client = RawSftpClient::connect(cs, HostId::new(), HostSessionId::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .prepare_upload_permissions("/fixture/.sympart", "/fixture/dst", false)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
+        );
+        assert_eq!(
+            client
+                .prepare_upload_permissions("/fixture/.regpart", "/fixture/suid", true)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
+        );
+        assert_eq!(*setstat_calls.lock().unwrap(), 0);
     }
 
     #[tokio::test]
@@ -3127,10 +3572,15 @@ mod fault_tests {
             }
 
             async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+                let resolved = if path == "." {
+                    "/srv/test".to_owned()
+                } else {
+                    path
+                };
                 Ok(Name {
                     id,
                     files: vec![russh_sftp::protocol::File::new(
-                        path,
+                        resolved,
                         FileAttributes::default(),
                     )],
                 })

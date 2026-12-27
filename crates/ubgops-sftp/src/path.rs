@@ -3,10 +3,28 @@ use ubgops_model::{AppError, ErrorCode};
 pub const MAX_REMOTE_PATH_BYTES: usize = 4096;
 
 pub fn validate_remote_path(path: &str) -> Result<(), AppError> {
-    if path.is_empty() || path.len() > MAX_REMOTE_PATH_BYTES || path.contains('\0') {
+    if path.is_empty()
+        || path.len() > MAX_REMOTE_PATH_BYTES
+        || path.contains('\0')
+        || !path.starts_with('/')
+    {
         return Err(policy(
-            "The remote path is empty, contains NUL, or exceeds 4096 bytes.",
+            "The remote path must be absolute, non-empty, contain no NUL, and be at most 4096 bytes.",
         ));
+    }
+    if path != "/" {
+        if path.ends_with('/') {
+            return Err(policy(
+                "The remote path must be canonical without a trailing slash.",
+            ));
+        }
+        for segment in path[1..].split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err(policy(
+                    "The remote path contains an invalid empty, '.', or '..' segment.",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -30,7 +48,7 @@ pub fn join_remote(parent: &str, child: &str) -> Result<String, AppError> {
     let joined = if parent == "/" {
         format!("/{child}")
     } else {
-        format!("{}/{child}", parent.trim_end_matches('/'))
+        format!("{parent}/{child}")
     };
     validate_remote_path(&joined)?;
     Ok(joined)
@@ -41,14 +59,10 @@ pub fn parent_remote(path: &str) -> Result<String, AppError> {
     if path == "/" {
         return Ok("/".into());
     }
-    let trimmed = path.trim_end_matches('/');
-    Ok(trimmed
-        .rsplit_once('/')
-        .map_or(
-            ".",
-            |(parent, _)| if parent.is_empty() { "/" } else { parent },
-        )
-        .into())
+    Ok(match path.rsplit_once('/') {
+        Some(("", _)) | None => "/".into(),
+        Some((parent, _)) => parent.into(),
+    })
 }
 
 pub fn display_name(value: &str) -> String {
@@ -64,27 +78,49 @@ pub fn display_name(value: &str) -> String {
     output
 }
 
-pub fn validate_windows_file_name(name: &str) -> Result<(), AppError> {
-    validate_child_name(name)?;
-    if name.ends_with(['.', ' '])
-        || name.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
-        || name.chars().any(char::is_control)
-    {
-        return Err(policy(
-            "The remote name is not a valid Windows file name. Rename it explicitly before download.",
-        ));
-    }
+pub(crate) fn is_reserved_windows_device_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
         .unwrap_or(name)
         .trim_end_matches(['.', ' ']);
     let upper = stem.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (upper.len() == 4
-            && (upper.starts_with("COM") || upper.starts_with("LPT"))
-            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let (Some(a), Some(b), Some(c), Some(d), None) = (
+        chars.next(),
+        chars.next(),
+        chars.next(),
+        chars.next(),
+        chars.next(),
+    ) else {
+        return false;
+    };
+    let prefix = [
+        a.to_ascii_uppercase(),
+        b.to_ascii_uppercase(),
+        c.to_ascii_uppercase(),
+    ];
+    matches!(prefix, ['C', 'O', 'M'] | ['L', 'P', 'T'])
+        && matches!(d, '0'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}')
+}
+
+pub fn validate_windows_file_name(name: &str) -> Result<(), AppError> {
+    validate_child_name(name)?;
+    if name.ends_with(['.', ' '])
+        || name.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(|c| c.is_control() || is_bidi_control(c))
     {
+        return Err(policy(
+            "The remote name is not a valid Windows file name. Rename it explicitly before download.",
+        ));
+    }
+    if is_reserved_windows_device_name(name) {
         return Err(policy(
             "The remote name is reserved by Windows. Rename it explicitly before download.",
         ));
@@ -109,13 +145,54 @@ mod tests {
         for name in ["", ".", "..", "a/b", "a\0b"] {
             assert!(validate_child_name(name).is_err());
         }
-        for name in ["CON", "nul.txt", "name.", "a:b", "dir\\file"] {
-            assert!(validate_windows_file_name(name).is_err());
+        for name in [
+            "CON",
+            "nul.txt",
+            "name.",
+            "a:b",
+            "dir\\file",
+            "report_\u{202E}fdp.exe",
+            "a\u{2066}b.txt",
+            "a\u{200F}b.txt",
+            "a\u{061C}b.txt",
+            "COM0",
+            "LPT0.txt",
+            "COM\u{00B9}.txt",
+            "LPT\u{00B3}",
+            "CONIN$",
+            "CONOUT$",
+            "conin$.txt",
+        ] {
+            assert!(
+                validate_windows_file_name(name).is_err(),
+                "expected rejection for {name:?}"
+            );
         }
         assert_eq!(
             join_remote("/home/test", "кирилица ' -$.txt").unwrap(),
             "/home/test/кирилица ' -$.txt"
         );
+    }
+
+    #[test]
+    fn rejects_non_canonical_remote_paths_and_fixes_root_parent() {
+        for bad in [
+            "", "rel/path", "/a/../b", "../a", "/a/..", "/a/./b", "/a//b", "//", "/a/b/", "/a\0b",
+        ] {
+            assert!(
+                validate_remote_path(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        for good in ["/", "/file.txt", "/a/b/c"] {
+            assert!(
+                validate_remote_path(good).is_ok(),
+                "expected ok for {good:?}"
+            );
+        }
+        assert_eq!(parent_remote("/").unwrap(), "/");
+        assert_eq!(parent_remote("/file.txt").unwrap(), "/");
+        assert_eq!(parent_remote("/a/b/c").unwrap(), "/a/b");
     }
 
     #[test]

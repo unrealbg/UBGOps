@@ -19,7 +19,8 @@ pub use policy::{
     MAX_TREE_FILES, MAX_TREE_SCAN_TIMEOUT, MAX_TREE_TOTAL_BYTES, MutationSpec, PlanPayload,
     PlannedDownload, PlannedDownloadTree, PlannedTreeDownloadFile, PlannedTreeUploadFile,
     PlannedUpload, PlannedUploadTree, RemoteSource, content_sha256_hex, open_local_directory,
-    open_local_source, validate_local_directory, validate_local_directory_handle,
+    open_local_source, open_verified_local_file, validate_local_directory,
+    validate_local_directory_handle, validate_local_path_syntax,
 };
 pub use transfer::TransferManager;
 

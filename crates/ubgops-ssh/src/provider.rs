@@ -34,54 +34,70 @@ pub fn inspect_private_key(material: &str) -> Result<(PrivateKeyFormat, bool), A
             "The selected file is not a valid SSH private key (must be non-empty UTF-8 text up to 64 KiB).",
         ));
     }
-    let mut header_kind: Option<(PrivateKeyFormat, bool)> = None;
-    let mut has_body_line = false;
+    let mut header_kind: Option<(PrivateKeyFormat, bool, &str)> = None;
+    let mut has_matching_footer = false;
+    let mut body = String::new();
+    let mut saw_body_line = false;
     let mut proc_type_encrypted = false;
     for raw_line in material.lines() {
         let line = raw_line.trim();
-        if header_kind.is_none() {
-            if let Some(inner) = line
-                .strip_prefix("-----BEGIN ")
+        if let Some((_, _, label)) = header_kind {
+            if let Some(end_label) = line
+                .strip_prefix("-----END ")
                 .and_then(|rest| rest.strip_suffix("-----"))
             {
-                if inner == "OPENSSH PRIVATE KEY" {
-                    header_kind = Some((PrivateKeyFormat::Openssh, false));
-                } else if inner == "ENCRYPTED PRIVATE KEY" {
-                    header_kind = Some((PrivateKeyFormat::Pem, true));
-                } else if inner == "PRIVATE KEY"
-                    || inner == "EC PRIVATE KEY"
-                    || inner == "RSA PRIVATE KEY"
-                    || inner == "DSA PRIVATE KEY"
-                {
-                    header_kind = Some((PrivateKeyFormat::Pem, false));
+                if end_label == label {
+                    has_matching_footer = true;
                 }
+                break;
             }
-            continue;
-        }
-        if line.starts_with("-----END ") && line.ends_with("-----") {
-            break;
-        }
-        if line.starts_with("Proc-Type:") && line.contains("ENCRYPTED") {
-            proc_type_encrypted = true;
-            continue;
-        }
-        if !line.is_empty() && !line.contains(':') {
-            has_body_line = true;
+            if !saw_body_line && line.starts_with("Proc-Type:") && line.contains("ENCRYPTED") {
+                proc_type_encrypted = true;
+                continue;
+            }
+            if !saw_body_line && line.contains(':') {
+                continue;
+            }
+            if !line.is_empty() {
+                saw_body_line = true;
+                body.push_str(line);
+            }
+        } else if let Some(inner) = line
+            .strip_prefix("-----BEGIN ")
+            .and_then(|rest| rest.strip_suffix("-----"))
+        {
+            if inner == "OPENSSH PRIVATE KEY" {
+                header_kind = Some((PrivateKeyFormat::Openssh, false, inner));
+            } else if inner == "ENCRYPTED PRIVATE KEY" {
+                header_kind = Some((PrivateKeyFormat::Pem, true, inner));
+            } else if inner == "PRIVATE KEY"
+                || inner == "EC PRIVATE KEY"
+                || inner == "RSA PRIVATE KEY"
+                || inner == "DSA PRIVATE KEY"
+            {
+                header_kind = Some((PrivateKeyFormat::Pem, false, inner));
+            }
         }
     }
-    let Some((format, header_encrypted)) = header_kind else {
+    let Some((format, header_encrypted, _)) = header_kind else {
         return Err(AppError::new(
             ErrorCode::Validation,
             "The selected file is not a supported OpenSSH or PEM private key.",
         ));
     };
-    if !has_body_line {
+    if !has_matching_footer || !saw_body_line {
         return Err(AppError::new(
             ErrorCode::Validation,
             "The selected private key file is empty or incomplete.",
         ));
     }
     if header_encrypted || proc_type_encrypted {
+        if !is_valid_strict_base64(&body) {
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "The selected encrypted private key file has invalid PEM encoding.",
+            ));
+        }
         return Ok((format, true));
     }
     match decode_secret_key(material, None) {
@@ -92,6 +108,55 @@ pub fn inspect_private_key(material: &str) -> Result<(PrivateKeyFormat, bool), A
             "The selected file is not a supported OpenSSH or PEM private key.",
         )),
     }
+}
+
+fn is_valid_strict_base64(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let Some(a) = val(chunk[0]) else {
+            return false;
+        };
+        let Some(b) = val(chunk[1]) else {
+            return false;
+        };
+        let _ = (a, b);
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') if is_last => {
+                if (b & 0x0f) != 0 {
+                    return false;
+                }
+            }
+            (c2, b'=') if is_last => {
+                let Some(c) = val(c2) else {
+                    return false;
+                };
+                if (c & 0x03) != 0 {
+                    return false;
+                }
+            }
+            (c2, c3) => {
+                if val(c2).is_none() || val(c3).is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 /// Creates independent SSH sessions; only immutable configuration and host pins are shared.
 pub struct SshProvider {
@@ -229,6 +294,36 @@ mod key_import_tests {
         assert_eq!(
             inspect_private_key(&enc_pem).unwrap(),
             (PrivateKeyFormat::Pem, true)
+        );
+
+        // Missing END footer must fail closed.
+        let no_footer = format!(
+            "{}ENCRYPTED {}{}\nMIIFDjBABgkqhkiG9w0BBQ0w\n",
+            "-----BEGIN ", "PRIVATE KEY", "-----",
+        );
+        assert_eq!(
+            inspect_private_key(&no_footer).unwrap_err().code,
+            ErrorCode::Validation
+        );
+
+        // Mismatched END footer label must fail closed.
+        let mismatched_footer = format!(
+            "{}ENCRYPTED {}{}\nMIIFDjBABgkqhkiG9w0BBQ0w\n{}RSA {}{}\n",
+            "-----BEGIN ", "PRIVATE KEY", "-----", "-----END ", "PRIVATE KEY", "-----",
+        );
+        assert_eq!(
+            inspect_private_key(&mismatched_footer).unwrap_err().code,
+            ErrorCode::Validation
+        );
+
+        // Invalid Base64 body must fail closed.
+        let bad_b64 = format!(
+            "{}ENCRYPTED {}{}\nnot!base64\n{}ENCRYPTED {}{}\n",
+            "-----BEGIN ", "PRIVATE KEY", "-----", "-----END ", "PRIVATE KEY", "-----",
+        );
+        assert_eq!(
+            inspect_private_key(&bad_b64).unwrap_err().code,
+            ErrorCode::Validation
         );
     }
 }

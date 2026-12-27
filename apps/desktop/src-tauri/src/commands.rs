@@ -111,6 +111,53 @@ pub fn list_hosts(
     let _permit = lifecycle.admit()?;
     app.list_hosts()
 }
+fn merge_save_host_credential(
+    local: &LocalAccessService,
+    authentication: AuthenticationMethod,
+    credential: Option<CredentialInput>,
+    key_import_grant_id: Option<LocalGrantId>,
+) -> Result<Option<CredentialInput>, AppError> {
+    let Some(grant_id) = key_import_grant_id else {
+        return Ok(credential);
+    };
+    if authentication != AuthenticationMethod::PrivateKey {
+        let _ = local.discard_private_key_import(grant_id);
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "An imported private key can only be used with SSH private key authentication.",
+        ));
+    }
+    if credential
+        .as_ref()
+        .and_then(|c| c.password.as_ref())
+        .is_some()
+    {
+        let _ = local.discard_private_key_import(grant_id);
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "Provide either a password or an imported key file, not both.",
+        ));
+    }
+    if credential
+        .as_ref()
+        .and_then(|c| c.private_key.as_ref())
+        .is_some_and(|key| !key.is_empty())
+    {
+        let _ = local.discard_private_key_import(grant_id);
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "Provide either a pasted private key or an imported key file, not both.",
+        ));
+    }
+    let mut imported_key = local.consume_private_key_import(grant_id)?;
+    let passphrase = credential.and_then(|mut c| c.passphrase.take());
+    Ok(Some(CredentialInput {
+        password: None,
+        private_key: Some(std::mem::take(&mut *imported_key)),
+        passphrase,
+    }))
+}
+
 #[tauri::command]
 pub async fn save_host(
     lifecycle: State<'_, LifecycleCoordinator>,
@@ -121,34 +168,12 @@ pub async fn save_host(
     key_import_grant_id: Option<LocalGrantId>,
 ) -> Result<Host, AppError> {
     let _permit = lifecycle.admit()?;
-    let merged_credential = if let Some(grant_id) = key_import_grant_id {
-        if input.connection.authentication != AuthenticationMethod::PrivateKey {
-            let _ = local.discard_private_key_import(grant_id);
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "An imported private key can only be used with SSH private key authentication.",
-            ));
-        }
-        if credential
-            .as_ref()
-            .and_then(|c| c.private_key.as_ref())
-            .is_some_and(|key| !key.is_empty())
-        {
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "Provide either a pasted private key or an imported key file, not both.",
-            ));
-        }
-        let imported_key = local.consume_private_key_import(grant_id)?;
-        let passphrase = credential.and_then(|mut c| c.passphrase.take());
-        Some(CredentialInput {
-            password: None,
-            private_key: Some(imported_key.as_str().to_owned()),
-            passphrase,
-        })
-    } else {
-        credential
-    };
+    let merged_credential = merge_save_host_credential(
+        local.inner(),
+        input.connection.authentication,
+        credential,
+        key_import_grant_id,
+    )?;
     app.save_host(input, merged_credential).await
 }
 #[tauri::command]
@@ -1228,4 +1253,110 @@ pub fn dispatch_detached_editor_intent(
             )
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_key_grant(local: &LocalAccessService) -> LocalGrantId {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let enc_pem = format!(
+            "{}ENCRYPTED {}{}\nMIIFDjBABgkqhkiG9w0BBQ0w\n{}ENCRYPTED {}{}\n",
+            "-----BEGIN ", "PRIVATE KEY", "-----", "-----END ", "PRIVATE KEY", "-----",
+        );
+        let key_path = root.join("id_ed25519");
+        std::fs::write(&key_path, &enc_pem).unwrap();
+        local.import_private_key_from_path(&key_path).unwrap().id
+    }
+
+    #[test]
+    fn merge_save_host_credential_discards_grant_on_every_error_and_rejects_password() {
+        let local = LocalAccessService::default();
+
+        // Wrong authentication method discards grant.
+        let g1 = sample_key_grant(&local);
+        assert_eq!(
+            merge_save_host_credential(&local, AuthenticationMethod::Password, None, Some(g1))
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::Validation
+        );
+        assert_eq!(
+            local.consume_private_key_import(g1).unwrap_err().code,
+            ErrorCode::LocalAccess
+        );
+
+        // Password + key import grant fails closed and discards grant.
+        let g2 = sample_key_grant(&local);
+        let cred_with_pw = CredentialInput {
+            password: Some("secret".into()),
+            private_key: None,
+            passphrase: None,
+        };
+        assert_eq!(
+            merge_save_host_credential(
+                &local,
+                AuthenticationMethod::PrivateKey,
+                Some(cred_with_pw),
+                Some(g2),
+            )
+            .err()
+            .unwrap()
+            .code,
+            ErrorCode::Validation
+        );
+        assert_eq!(
+            local.consume_private_key_import(g2).unwrap_err().code,
+            ErrorCode::LocalAccess
+        );
+
+        // Pasted private key + key import grant fails closed and discards grant.
+        let g3 = sample_key_grant(&local);
+        let cred_with_key = CredentialInput {
+            password: None,
+            private_key: Some("pasted".into()),
+            passphrase: None,
+        };
+        assert_eq!(
+            merge_save_host_credential(
+                &local,
+                AuthenticationMethod::PrivateKey,
+                Some(cred_with_key),
+                Some(g3),
+            )
+            .err()
+            .unwrap()
+            .code,
+            ErrorCode::Validation
+        );
+        assert_eq!(
+            local.consume_private_key_import(g3).unwrap_err().code,
+            ErrorCode::LocalAccess
+        );
+
+        // Valid merge consumes grant and preserves passphrase.
+        let g4 = sample_key_grant(&local);
+        let merged = merge_save_host_credential(
+            &local,
+            AuthenticationMethod::PrivateKey,
+            Some(CredentialInput {
+                password: None,
+                private_key: None,
+                passphrase: Some("pw".into()),
+            }),
+            Some(g4),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(merged.password.is_none());
+        assert!(merged.private_key.as_ref().is_some_and(|k| !k.is_empty()));
+        assert_eq!(merged.passphrase.as_deref(), Some("pw"));
+        assert_eq!(
+            local.consume_private_key_import(g4).unwrap_err().code,
+            ErrorCode::LocalAccess
+        );
+    }
 }

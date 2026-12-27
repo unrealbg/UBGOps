@@ -3002,6 +3002,8 @@ impl ubgops_sftp::SftpClient for LifecycleSftpClient {
     async fn download(
         &self,
         _: &str,
+        _: Option<&ubgops_sftp::EntryIdentity>,
+        _: u64,
         _: &mut (dyn AsyncWrite + Unpin + Send),
         _: CancellationToken,
         _: ubgops_sftp::Progress,
@@ -4664,6 +4666,8 @@ async fn readonly_supervisor_holds_permits_through_cleanup_protects_reused_reque
         async fn download(
             &self,
             _: &str,
+            _: Option<&ubgops_sftp::EntryIdentity>,
+            _: u64,
             _: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
             _: CancellationToken,
             _: ubgops_sftp::Progress,
@@ -5467,6 +5471,8 @@ async fn plan_and_execute_tree_transfers_record_moderate_risk_audit_events() {
         async fn download(
             &self,
             remote: &str,
+            _: Option<&ubgops_sftp::EntryIdentity>,
+            _: u64,
             writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
             _: CancellationToken,
             progress: ubgops_sftp::Progress,
@@ -5715,6 +5721,8 @@ async fn plan_and_execute_set_permissions_records_moderate_audit_and_fails_close
         async fn download(
             &self,
             _: &str,
+            _: Option<&ubgops_sftp::EntryIdentity>,
+            _: u64,
             _: &mut (dyn AsyncWrite + Unpin + Send),
             _: CancellationToken,
             _: ubgops_sftp::Progress,

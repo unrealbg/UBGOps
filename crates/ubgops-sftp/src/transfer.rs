@@ -1244,6 +1244,7 @@ where
         ));
     }
     validate_local_directory_handle(directory)?;
+    validate_windows_file_name(file_name)?;
     let destination = directory.path.join(file_name);
     let named = create_staging(&directory.path).map_err(|_| {
         AppError::new(
@@ -1254,9 +1255,12 @@ where
     let (staging_file, temp) = named.into_parts();
     let mut file = tokio::fs::File::from_std(staging_file);
     set_state(state, id, TransferState::Transferring);
+    let max_bytes = source.size.unwrap_or(crate::MAX_TREE_TOTAL_BYTES);
     let bytes = match client
         .download(
             &source.path,
+            Some(&source.identity),
+            max_bytes,
             &mut file,
             cancel.clone(),
             progress(state.clone(), id),
@@ -1351,9 +1355,10 @@ async fn ensure_remote_dir(client: &Arc<dyn SftpClient>, path: &str) -> Result<(
 fn ensure_local_subdir(
     root: &crate::LocalDirectory,
     segments: &[String],
-) -> Result<std::path::PathBuf, AppError> {
+) -> Result<(std::path::PathBuf, Vec<std::fs::File>), AppError> {
     validate_local_directory_handle(root)?;
     let mut current = root.path.clone();
+    let mut pinned = Vec::with_capacity(segments.len());
     for segment in segments {
         validate_windows_file_name(segment)?;
         current.push(segment);
@@ -1405,8 +1410,22 @@ fn ensure_local_subdir(
             }
         }
         validate_local_directory(&current)?;
+        let handle = crate::policy::open_directory_handle(&current)?;
+        let handle_meta = handle.metadata().map_err(|_| {
+            AppError::new(
+                ErrorCode::LocalAccess,
+                "A local destination directory handle metadata is unavailable.",
+            )
+        })?;
+        if !handle_meta.file_type().is_dir() || is_reparse_pub(&handle_meta) {
+            return Err(AppError::new(
+                ErrorCode::FilePolicy,
+                "A local destination directory is a symlink, reparse point, or not a directory.",
+            ));
+        }
+        pinned.push(handle);
     }
-    Ok(current)
+    Ok((current, pinned))
 }
 
 fn progress_with_offset(
@@ -1676,7 +1695,8 @@ async fn run_download_tree(
             base_confirmed,
             Some(entry.relative_display.clone()),
         );
-        let local_parent = ensure_local_subdir(&tree.local_root, &entry.relative_dir_segments)?;
+        let (local_parent, pinned_handles) =
+            ensure_local_subdir(&tree.local_root, &entry.relative_dir_segments)?;
         validate_windows_file_name(&entry.file_name)?;
         if client.identity(&entry.remote.path).await? != Some(entry.remote.identity.clone()) {
             return Err(AppError::new(
@@ -1697,9 +1717,17 @@ async fn run_download_tree(
             })?;
         let (staging_file, temp) = named.into_parts();
         let mut file = tokio::fs::File::from_std(staging_file);
+        let remaining_budget = crate::MAX_TREE_TOTAL_BYTES.saturating_sub(base_confirmed);
+        let file_cap = entry
+            .remote
+            .size
+            .unwrap_or(remaining_budget)
+            .min(remaining_budget);
         let bytes = match client
             .download(
                 &entry.remote.path,
+                Some(&entry.remote.identity),
+                file_cap,
                 &mut file,
                 cancel.clone(),
                 progress_with_offset(state.clone(), id, base_confirmed),
@@ -1738,6 +1766,20 @@ async fn run_download_tree(
         }
         validate_local_directory_handle(&tree.local_root)?;
         validate_local_directory(&local_parent)?;
+        for handle in &pinned_handles {
+            let meta = handle.metadata().map_err(|_| {
+                AppError::new(
+                    ErrorCode::LocalAccess,
+                    "A pinned local directory handle is no longer readable.",
+                )
+            })?;
+            if !meta.file_type().is_dir() || is_reparse_pub(&meta) {
+                return Err(AppError::new(
+                    ErrorCode::FilePolicy,
+                    "A pinned local directory changed to a symlink, reparse point, or non-directory.",
+                ));
+            }
+        }
         let current = local_identity(&destination)?;
         let matches_dest = match &entry.action {
             DestinationAction::CreateNew => current.is_none(),
@@ -1769,6 +1811,7 @@ async fn run_download_tree(
             }
             DestinationAction::Skip => continue,
         }
+        drop(pinned_handles);
         base_confirmed = base_confirmed.saturating_add(bytes);
         completed_files = completed_files.saturating_add(1);
         update_tree_progress(state, id, completed_files, base_confirmed, None);
@@ -2141,6 +2184,8 @@ mod tests {
         async fn download(
             &self,
             _: &str,
+            _: Option<&crate::EntryIdentity>,
+            _: u64,
             writer: &mut (dyn AsyncWrite + Unpin + Send),
             cancel: CancellationToken,
             progress: Progress,
@@ -4226,6 +4271,8 @@ mod tests {
         async fn download(
             &self,
             remote: &str,
+            _: Option<&crate::EntryIdentity>,
+            _: u64,
             writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
             _: CancellationToken,
             progress: Progress,
@@ -4535,6 +4582,8 @@ mod tests {
             async fn download(
                 &self,
                 _: &str,
+                _: Option<&crate::EntryIdentity>,
+                _: u64,
                 _: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
                 _: CancellationToken,
                 _: crate::Progress,
@@ -4642,5 +4691,63 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::Conflict);
         assert!(mode_drift_client.applied.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ensure_local_subdir_pins_intermediate_handles_and_rejects_reparse() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().canonicalize().unwrap();
+        let local_root = crate::open_local_directory(root_path.clone()).unwrap();
+
+        let (sub_path, handles) =
+            ensure_local_subdir(&local_root, &["alpha".into(), "beta".into()]).unwrap();
+        assert_eq!(handles.len(), 2);
+        assert_eq!(sub_path, root_path.join("alpha").join("beta"));
+
+        #[cfg(windows)]
+        {
+            // Held intermediate handle must block renaming the subdir on Windows.
+            assert!(
+                std::fs::rename(root_path.join("alpha"), root_path.join("alpha-moved")).is_err()
+            );
+            drop(handles);
+            std::fs::rename(root_path.join("alpha"), root_path.join("alpha-moved")).unwrap();
+
+            // Junction inside local_root must be rejected with zero writes outside.
+            let outside = tempfile::tempdir().unwrap();
+            let outside_root = outside.path().canonicalize().unwrap();
+            let link = root_path.join("evil");
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside_root)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "mklink /J failed");
+            assert_eq!(
+                ensure_local_subdir(&local_root, &["evil".into(), "sub".into()])
+                    .unwrap_err()
+                    .code,
+                ErrorCode::FilePolicy
+            );
+            assert!(!outside_root.join("sub").exists());
+        }
+
+        #[cfg(unix)]
+        {
+            drop(handles);
+            let outside = tempfile::tempdir().unwrap();
+            let outside_root = outside.path().canonicalize().unwrap();
+            let link = root_path.join("evil");
+            std::os::unix::fs::symlink(&outside_root, &link).unwrap();
+            assert_eq!(
+                ensure_local_subdir(&local_root, &["evil".into(), "sub".into()])
+                    .unwrap_err()
+                    .code,
+                ErrorCode::FilePolicy
+            );
+            assert!(!outside_root.join("sub").exists());
+        }
     }
 }
