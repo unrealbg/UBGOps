@@ -349,6 +349,7 @@ export interface ReadOnlyDocumentTab {
   readonly savePlan: SavePlanState | null;
   readonly activeTransferJobId: string | null;
   readonly editError: string | null;
+  readonly auditWarning?: string | null;
   readonly staleRevision: boolean;
   readonly authorityExpired?: boolean;
   readonly baselineContentSha256?: string | null;
@@ -630,6 +631,7 @@ export interface RegistryApi {
   readonly closeDocument: (documentId: string, options?: { confirmDiscard?: boolean }) => boolean;
   readonly closeHostDocuments: (hostId: string, options?: { confirmDiscard?: boolean }) => boolean;
   readonly clearHostError: (hostId: string) => void;
+  readonly dismissAuditWarning: (documentId: string) => void;
   readonly syncHostConnection: {
     (observation: HostConnectionObservation): void;
     (

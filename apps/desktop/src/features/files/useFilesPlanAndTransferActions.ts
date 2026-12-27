@@ -24,9 +24,13 @@ import {
   KNOWN_FILE_MUTATION_NON_EXECUTION_CODES,
   canAutoExecuteTransferPlan,
   isActiveTransferState,
+  jobSessionKey,
   normalizeRemoteDirPath,
   ownsPlan,
   safeParseBigInt,
+  selectHighestSeverityTerminalJob,
+  terminalTransferSeverity,
+  transferSessionKey,
   type Approval,
   type CreatedFileNoticeState,
   type DirectoryListing,
@@ -57,7 +61,8 @@ export interface UseFilesPlanAndTransferActionsParams {
   transfersRef: MutableRefObject<TransferJob[]>;
   activeDispatchedFileMutationRef: MutableRefObject<string | null>;
   transferSpeedSampleRef: MutableRefObject<Map<string, { bytes: bigint; timeMs: number; bps: number }>>;
-  seenActiveTransferIdsRef: MutableRefObject<Set<string>>;
+  trackedTransferIdsBySessionRef: MutableRefObject<Map<string, Set<string>>>;
+  recentTerminalStripRef: MutableRefObject<RecentTerminalStripState | null>;
   recentTerminalTimerRef: MutableRefObject<number | null>;
   uploadRefreshBaselineInitializedRef: MutableRefObject<boolean>;
   autoRefreshedUploadJobIdsRef: MutableRefObject<Set<string>>;
@@ -121,7 +126,8 @@ export function useFilesPlanAndTransferActions({
   transfersRef,
   activeDispatchedFileMutationRef,
   transferSpeedSampleRef,
-  seenActiveTransferIdsRef,
+  trackedTransferIdsBySessionRef,
+  recentTerminalStripRef,
   recentTerminalTimerRef,
   uploadRefreshBaselineInitializedRef,
   autoRefreshedUploadJobIdsRef,
@@ -255,20 +261,88 @@ export function useFilesPlanAndTransferActions({
     ],
   );
 
+  const registerAcceptedTransferJobs = useCallback(
+    (session: SftpSessionInfo, jobs: readonly TransferJob[] | undefined) => {
+      if (!jobs || jobs.length === 0) return;
+      const sessionKey = transferSessionKey(session);
+      for (const job of jobs) {
+        if (
+          job.hostId !== session.hostId ||
+          job.hostSessionId !== session.hostSessionId ||
+          job.sftpSessionId !== session.id
+        ) {
+          continue;
+        }
+        let bucket = trackedTransferIdsBySessionRef.current.get(sessionKey);
+        if (!bucket) {
+          bucket = new Set();
+          trackedTransferIdsBySessionRef.current.set(sessionKey, bucket);
+        }
+        bucket.add(job.id);
+      }
+    },
+    [trackedTransferIdsBySessionRef],
+  );
+
+  const publishRecentTerminal = useCallback(
+    (winner: TransferJob, nowMs: number) => {
+      const current = recentTerminalStripRef.current;
+      if (
+        current &&
+        current.expiresAt > nowMs &&
+        jobSessionKey(current.job) === jobSessionKey(winner) &&
+        terminalTransferSeverity(current.job.state) > terminalTransferSeverity(winner.state)
+      ) {
+        return;
+      }
+      const ttlMs =
+        winner.state === 'failed' || winner.state === 'outcomeUnknown' ? 8_000 : 4_000;
+      const nextState: RecentTerminalStripState = { job: winner, expiresAt: nowMs + ttlMs };
+      recentTerminalStripRef.current = nextState;
+      setRecentTerminalStrip(nextState);
+      if (recentTerminalTimerRef.current !== null) {
+        window.clearTimeout(recentTerminalTimerRef.current);
+      }
+      recentTerminalTimerRef.current = window.setTimeout(() => {
+        recentTerminalTimerRef.current = null;
+        const ts = Date.now();
+        if (recentTerminalStripRef.current && recentTerminalStripRef.current.expiresAt <= ts) {
+          recentTerminalStripRef.current = null;
+        }
+        setRecentTerminalStrip((prev) => (prev && prev.expiresAt <= ts ? null : prev));
+      }, ttlMs);
+    },
+    [recentTerminalStripRef, recentTerminalTimerRef, setRecentTerminalStrip],
+  );
+
   const ingestTransferSnapshot = useCallback(
     (value: TransferJob[]) => {
       const nowMs = Date.now();
       const nextSpeeds: Record<string, number> = {};
       const nextActiveIds = new Set<string>();
-      let newlyTerminated: TransferJob | null = null;
+      const newlyTerminated: TransferJob[] = [];
+      const liveSession = activeSession.current;
       const baselineReady = uploadRefreshBaselineInitializedRef.current;
       if (!baselineReady) {
         uploadRefreshBaselineInitializedRef.current = true;
       }
       for (const job of value) {
+        const jobKey = jobSessionKey(job);
+        const matchesLiveOwner =
+          job.hostId === hostId &&
+          (!liveSession ||
+            (job.hostSessionId === liveSession.hostSessionId &&
+              job.sftpSessionId === liveSession.id));
         if (isActiveTransferState(job.state)) {
           nextActiveIds.add(job.id);
-          seenActiveTransferIdsRef.current.add(job.id);
+          if (matchesLiveOwner) {
+            let bucket = trackedTransferIdsBySessionRef.current.get(jobKey);
+            if (!bucket) {
+              bucket = new Set();
+              trackedTransferIdsBySessionRef.current.set(jobKey, bucket);
+            }
+            bucket.add(job.id);
+          }
           const currBytes = safeParseBigInt(job.confirmedBytes);
           const prev = transferSpeedSampleRef.current.get(job.id);
           if (prev && nowMs > prev.timeMs && currBytes >= prev.bytes) {
@@ -288,9 +362,15 @@ export function useFilesPlanAndTransferActions({
           }
         } else {
           transferSpeedSampleRef.current.delete(job.id);
-          if (seenActiveTransferIdsRef.current.has(job.id)) {
-            seenActiveTransferIdsRef.current.delete(job.id);
-            newlyTerminated = job;
+          const tracked = trackedTransferIdsBySessionRef.current.get(jobKey);
+          if (tracked?.has(job.id)) {
+            tracked.delete(job.id);
+            if (tracked.size === 0) {
+              trackedTransferIdsBySessionRef.current.delete(jobKey);
+            }
+            if (matchesLiveOwner) {
+              newlyTerminated.push(job);
+            }
           }
           if (job.direction === 'upload' && job.state === 'completed') {
             if (!baselineReady) {
@@ -320,33 +400,21 @@ export function useFilesPlanAndTransferActions({
       transfersRef.current = value;
       setTransfers(value);
       setTransferSpeeds(nextSpeeds);
-      if (newlyTerminated) {
-        const ttlMs =
-          newlyTerminated.state === 'failed' || newlyTerminated.state === 'outcomeUnknown'
-            ? 8_000
-            : 4_000;
-        const expiresAt = nowMs + ttlMs;
-        setRecentTerminalStrip({ job: newlyTerminated, expiresAt });
-        if (recentTerminalTimerRef.current !== null) {
-          window.clearTimeout(recentTerminalTimerRef.current);
-        }
-        recentTerminalTimerRef.current = window.setTimeout(() => {
-          recentTerminalTimerRef.current = null;
-          setRecentTerminalStrip((current) =>
-            current && current.expiresAt <= Date.now() ? null : current,
-          );
-        }, ttlMs);
+      const winner = selectHighestSeverityTerminalJob(newlyTerminated);
+      if (winner) {
+        publishRecentTerminal(winner, nowMs);
       }
     },
     [
+      activeSession,
       autoRefreshedUploadJobIdsRef,
+      hostId,
       listingPathRef,
-      recentTerminalTimerRef,
+      publishRecentTerminal,
       scheduleUploadDirectoryRefresh,
-      seenActiveTransferIdsRef,
-      setRecentTerminalStrip,
       setTransferSpeeds,
       setTransfers,
+      trackedTransferIdsBySessionRef,
       transferSpeedSampleRef,
       transfersRef,
       uploadRefreshBaselineInitializedRef,
@@ -373,9 +441,24 @@ export function useFilesPlanAndTransferActions({
         );
       }
       if (isCurrent(session, generation)) {
+        const acceptedJobs = Array.isArray(execution?.jobs) ? execution.jobs : [];
+        registerAcceptedTransferJobs(session, acceptedJobs);
         const refreshed = await filesApi.transfers(hostId).catch(() => null);
         if (refreshed && isCurrent(session, generation)) {
           ingestTransferSnapshot(refreshed);
+        } else if (!refreshed && acceptedJobs.length > 0 && isCurrent(session, generation)) {
+          const terminalWinner = selectHighestSeverityTerminalJob(
+            acceptedJobs.filter((job) => !isActiveTransferState(job.state)),
+          );
+          if (terminalWinner) {
+            const key = jobSessionKey(terminalWinner);
+            const bucket = trackedTransferIdsBySessionRef.current.get(key);
+            bucket?.delete(terminalWinner.id);
+            if (bucket && bucket.size === 0) {
+              trackedTransferIdsBySessionRef.current.delete(key);
+            }
+            publishRecentTerminal(terminalWinner, Date.now());
+          }
         }
       }
       return;
@@ -710,6 +793,7 @@ export function useFilesPlanAndTransferActions({
     setBlockedByMonacoEditor(false);
     discardHeldGrant(pending.session, pending.heldGrant);
     const completedTargets: string[] = [];
+    const acceptedTransferJobs: TransferJob[] = [];
     const formatCompletedPrefix = () =>
       completedTargets.length > 0 ? `Completed ${completedTargets.join(', ')}; ` : '';
     try {
@@ -850,10 +934,15 @@ export function useFilesPlanAndTransferActions({
         } else {
           try {
             const execution = await filesApi.execute(liveSession, plan.id);
-            if (isCurrent(pending.session, pending.generation) && execution?.auditStatus === 'failed') {
-              setAuditWarning(
-                'Operation was accepted, but the local audit record could not be persisted.',
-              );
+            if (isCurrent(pending.session, pending.generation)) {
+              if (execution?.auditStatus === 'failed') {
+                setAuditWarning(
+                  'Operation was accepted, but the local audit record could not be persisted.',
+                );
+              }
+              const jobs = Array.isArray(execution?.jobs) ? execution.jobs : [];
+              registerAcceptedTransferJobs(liveSession, jobs);
+              acceptedTransferJobs.push(...jobs);
             }
             completedTargets.push(plan.id);
           } catch (reason) {
@@ -866,6 +955,25 @@ export function useFilesPlanAndTransferActions({
               await loadDirectory(liveSession, listing.path, { type: 'history', preserveError: true });
             }
             return;
+          }
+        }
+      }
+      if (acceptedTransferJobs.length > 0 && isCurrent(pending.session, pending.generation)) {
+        const refreshed = await filesApi.transfers(hostId).catch(() => null);
+        if (refreshed && isCurrent(pending.session, pending.generation)) {
+          ingestTransferSnapshot(refreshed);
+        } else if (!refreshed && isCurrent(pending.session, pending.generation)) {
+          const terminalWinner = selectHighestSeverityTerminalJob(
+            acceptedTransferJobs.filter((job) => !isActiveTransferState(job.state)),
+          );
+          if (terminalWinner) {
+            const key = jobSessionKey(terminalWinner);
+            const bucket = trackedTransferIdsBySessionRef.current.get(key);
+            bucket?.delete(terminalWinner.id);
+            if (bucket && bucket.size === 0) {
+              trackedTransferIdsBySessionRef.current.delete(key);
+            }
+            publishRecentTerminal(terminalWinner, Date.now());
           }
         }
       }

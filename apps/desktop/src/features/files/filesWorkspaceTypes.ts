@@ -194,6 +194,48 @@ export function isActiveTransferState(state: TransferJob['state']): boolean {
   );
 }
 
+export function transferSessionKey(
+  session: Pick<SftpSessionInfo, 'hostId' | 'hostSessionId' | 'id'>,
+): string {
+  return `${session.hostId}:${session.hostSessionId}:${session.id}`;
+}
+
+export function jobSessionKey(
+  job: Pick<TransferJob, 'hostId' | 'hostSessionId' | 'sftpSessionId'>,
+): string {
+  return `${job.hostId}:${job.hostSessionId}:${job.sftpSessionId}`;
+}
+
+export function terminalTransferSeverity(state: TransferJob['state']): number {
+  switch (state) {
+    case 'outcomeUnknown':
+      return 4;
+    case 'failed':
+      return 3;
+    case 'cancelled':
+      return 2;
+    case 'completed':
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+export function selectHighestSeverityTerminalJob(
+  jobs: readonly TransferJob[],
+): TransferJob | null {
+  let best: TransferJob | null = null;
+  let bestSeverity = 0;
+  for (const job of jobs) {
+    const severity = terminalTransferSeverity(job.state);
+    if (severity > bestSeverity) {
+      bestSeverity = severity;
+      best = job;
+    }
+  }
+  return best;
+}
+
 export function safeParseBigInt(raw: string): bigint {
   try {
     return BigInt(raw);

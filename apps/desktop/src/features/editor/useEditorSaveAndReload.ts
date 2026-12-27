@@ -1084,7 +1084,7 @@ export function useEditorSaveAndReload({ core, mutationProtection, settleSaveAtt
             activeTransferJobId: job.id,
             editDocumentId: null,
             retainedAuthority: null,
-            ...(auditWarningMessage ? { editError: auditWarningMessage } : {}),
+            ...(auditWarningMessage ? { auditWarning: auditWarningMessage } : {}),
           };
         });
 
@@ -1095,12 +1095,6 @@ export function useEditorSaveAndReload({ core, mutationProtection, settleSaveAtt
           job.state === 'outcomeUnknown'
         ) {
           await settleTransferJobRecord(attempt, job);
-          if (auditWarningMessage) {
-            updateTab(documentId, (doc) => ({
-              ...doc,
-              editError: doc.editError ? `${doc.editError} ${auditWarningMessage}` : auditWarningMessage,
-            }));
-          }
         }
         return job;
       } catch (reason) {

@@ -311,6 +311,7 @@ export function ReadOnlyEditorPanel({
   onCanCloseTab,
   onCancelPending,
   onDismissError,
+  onDismissAuditWarning,
   onBrowseFiles,
   onConfirmDialogChange,
   onChangeLanguage,
@@ -372,6 +373,7 @@ export function ReadOnlyEditorPanel({
   onCanCloseTab?: (documentId: string) => { allowed: boolean; reason: string | null };
   onCancelPending: (requestId: string) => void;
   onDismissError: () => void;
+  onDismissAuditWarning?: (documentId: string) => void;
   onBrowseFiles: () => void;
   onConfirmDialogChange?: (open: boolean) => void;
   onChangeLanguage?: (documentId: string, languageId: string) => void;
@@ -439,6 +441,7 @@ export function ReadOnlyEditorPanel({
   panelActionsRef?: Ref<ReadOnlyEditorPanelHandle>;
 }) {
   const registry = useOptionalReadOnlyEditor();
+  const dismissAuditWarningHandler = onDismissAuditWarning ?? registry?.dismissAuditWarning ?? null;
   const closeFrozen = Boolean(
     (closeAdmissionFrozenProp ?? registry?.closeAdmissionFrozen) || editingFrozen,
   );
@@ -1806,6 +1809,19 @@ export function ReadOnlyEditorPanel({
               )}
             </span>
           </div>
+
+          {activeTab.auditWarning && (
+            <Notice tone="warning" data-testid="editor-audit-warning-notice">
+              <span>{activeTab.auditWarning}</span>
+              {dismissAuditWarningHandler && (
+                <div className="notice-action">
+                  <Button onClick={() => dismissAuditWarningHandler(activeTab.id)}>
+                    Dismiss
+                  </Button>
+                </div>
+              )}
+            </Notice>
+          )}
 
           {activeTab.editError && (
             <Notice>

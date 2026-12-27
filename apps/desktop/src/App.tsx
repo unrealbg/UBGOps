@@ -1019,6 +1019,7 @@ function SshWorkspace({
               onDismissError={() => {
                 editorRegistry.clearHostError(host.id);
               }}
+              onDismissAuditWarning={editorRegistry.dismissAuditWarning}
               onBrowseFiles={revealFiles}
               onConfirmDialogChange={handleEditorConfirmChange}
               maximized={layoutState.maximizedPane === 'editor'}

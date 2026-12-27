@@ -15,6 +15,7 @@ import {
   EDITOR_WINDOW_INTENT_EVENT,
   EDITOR_WINDOW_LIFECYCLE_EVENT,
   type DetachedDocumentFlushEntry,
+  type DetachedDocumentTabWire,
   type DetachedEditorIntentEnvelope,
   type DetachedEditorStateEnvelope,
   type EditorWindowLifecycleEvent,
@@ -26,6 +27,12 @@ import { disposeReadOnlyModelIfLoaded, seedRetainedViewState } from './monacoVie
 const DETACH_READY_TIMEOUT_MS = 8_000;
 const REATTACH_FLUSH_TIMEOUT_MS = 2_000;
 const WINDOW_CLOSE_FLUSH_TIMEOUT_MS = 1_500;
+
+function projectTabForDetachedWire(doc: ReadOnlyDocumentTab): DetachedDocumentTabWire {
+  const wireTab = { ...doc };
+  delete wireTab.auditWarning;
+  return wireTab;
+}
 
 export const DETACHED_UNDO_RESET_NOTICE =
   'Native typing Undo/Redo history resets when moving between windows. Your exact text and a pre-transfer Session History checkpoint were preserved.';
@@ -230,7 +237,7 @@ export function useDetachedEditorBridge({
         totalOpenCount: reg.documents.length,
         activeTabId,
         error: reg.errorsByHost[session.hostId] ?? null,
-        tabs: hostTabs,
+        tabs: hostTabs.map(projectTabForDetachedWire),
         pendingOpens: hostPending,
         historyByDocId,
         historyBudget: reg.getHistoryBudgetStats(),

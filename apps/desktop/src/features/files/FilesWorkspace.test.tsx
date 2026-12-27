@@ -2402,4 +2402,169 @@ describe('Files workspace boundaries', () => {
     );
     expect(await screen.findByTestId('files-created-notice')).toHaveTextContent('notes.txt');
   });
+
+  it.each([true, false])(
+    'surfaces outcomeUnknown in compact transfer strip without retry (fast=%s)',
+    async (fast) => {
+      const queuedJob = {
+        id: 'job-fast-unknown',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload' as const,
+        sourceDisplay: 'payload.bin',
+        destinationDisplay: '/home/test/payload.bin',
+        state: 'queued' as const,
+        confirmedBytes: '0',
+        totalBytes: '128',
+        error: null,
+        retryable: false,
+      };
+      const unknownJob = {
+        ...queuedJob,
+        state: 'outcomeUnknown' as const,
+        error: {
+          code: 'outcomeUnknown' as const,
+          message: 'Remote commit status could not be confirmed.',
+          hostKey: null,
+        },
+      };
+
+      vi.mocked(filesApi.chooseUploadFiles).mockResolvedValueOnce({
+        id: 'grant-fast',
+        kind: 'uploadFiles',
+        items: [{ displayName: 'payload.bin', sizeBytes: '128' }],
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      vi.mocked(filesApi.planUpload).mockResolvedValueOnce({
+        id: 'plan-fast',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        kind: 'upload',
+        risk: 'moderate',
+        conflictPolicy: 'skip',
+        items: [
+          {
+            sourceDisplay: 'payload.bin',
+            destinationDisplay: '/home/test/payload.bin',
+            sizeBytes: '128',
+            action: 'createNew',
+            hasConflict: false,
+          },
+        ],
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+
+      let executed = false;
+      let postExecutePolls = 0;
+      vi.mocked(filesApi.execute).mockImplementationOnce(async () => {
+        executed = true;
+        return { jobs: [queuedJob], auditStatus: 'persisted' };
+      });
+      vi.mocked(filesApi.transfers).mockImplementation(async () => {
+        if (!executed) return [];
+        postExecutePolls += 1;
+        if (!fast && postExecutePolls === 1) return [queuedJob];
+        return [unknownJob];
+      });
+
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+      render(
+        <QueryClientProvider client={client}>
+          <FilesWorkspace
+            host={host}
+            visible
+            presentation="compact"
+            editorHoisted
+            onShowOverview={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+      await screen.findByDisplayValue('/home/test');
+      await userEvent.click(screen.getByRole('button', { name: 'Upload files…' }));
+
+      await waitFor(() => {
+        const strip = screen.getByTestId('files-transfer-strip');
+        expect(strip).toBeVisible();
+        expect(strip).toHaveClass('files-transfer-strip--unknown');
+        expect(strip).toHaveTextContent(/outcome unknown/i);
+      });
+      expect(filesApi.execute).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('prefers outcomeUnknown over completed when both jobs terminate in the same poll', async () => {
+    const unknownJob = {
+      id: 'job-race-unknown',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      direction: 'upload' as const,
+      sourceDisplay: 'a-unknown.bin',
+      destinationDisplay: '/home/test/a-unknown.bin',
+      state: 'outcomeUnknown' as const,
+      confirmedBytes: '100',
+      totalBytes: '200',
+      error: {
+        code: 'outcomeUnknown' as const,
+        message: 'Upload outcome could not be confirmed.',
+        hostKey: null,
+      },
+      retryable: false,
+    };
+    const completedJob = {
+      id: 'job-race-complete',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      direction: 'upload' as const,
+      sourceDisplay: 'z-complete.bin',
+      destinationDisplay: '/home/test/z-complete.bin',
+      state: 'completed' as const,
+      confirmedBytes: '200',
+      totalBytes: '200',
+      error: null,
+      retryable: false,
+    };
+
+    let pollCount = 0;
+    vi.mocked(filesApi.transfers).mockImplementation(async () => {
+      pollCount += 1;
+      if (pollCount === 1) {
+        return [
+          { ...unknownJob, state: 'transferring', error: null },
+          { ...completedJob, state: 'transferring' },
+        ];
+      }
+      // Put completedJob AFTER unknownJob so iteration order would overwrite unknown if unprioritized.
+      return [unknownJob, completedJob];
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          presentation="compact"
+          editorHoisted
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue('/home/test');
+
+    await waitFor(
+      () => {
+        const strip = screen.getByTestId('files-transfer-strip');
+        expect(strip).toBeVisible();
+        expect(strip).toHaveClass('files-transfer-strip--unknown');
+        expect(strip).toHaveTextContent(/outcome unknown/i);
+        expect(strip).not.toHaveTextContent(/\bUploaded\b/i);
+        expect(strip).not.toHaveTextContent(/\bCompleted\b/i);
+      },
+      { timeout: 2500 },
+    );
+  });
 });

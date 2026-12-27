@@ -542,6 +542,13 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
     setErrorsByHost((current) => (current[hostId] ? { ...current, [hostId]: null } : current));
   }, []);
 
+  const dismissAuditWarning = useCallback(
+    (documentId: string) => {
+      updateTab(documentId, (doc) => (doc.auditWarning ? { ...doc, auditWarning: null } : doc));
+    },
+    [updateTab],
+  );
+
   const refs = useMemo<EditorRegistryRefs>(
     () => ({
       confirmedSaveSeqRef,
@@ -827,6 +834,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       closeDocument,
       closeHostDocuments,
       clearHostError,
+      dismissAuditWarning,
       syncHostConnection: syncHostConnection as RegistryApi['syncHostConnection'],
       registerHost,
       syncRegisteredHosts,
@@ -903,6 +911,7 @@ export function ReadOnlyEditorProvider({ children }: { children: ReactNode }) {
       closeDocument,
       closeHostDocuments,
       clearHostError,
+      dismissAuditWarning,
       syncHostConnection,
       registerHost,
       syncRegisteredHosts,
