@@ -63,6 +63,10 @@ impl InstallerContext for RetainedTauriUpdate {
     }
 }
 
+#[cfg(any(
+    test,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 fn validate_windows_installer_bytes(bytes: &[u8]) -> Result<(), AppError> {
     if !bytes.starts_with(b"MZ") {
         return Err(AppError::new(ErrorCode::UpdateVerification, INSTALL_FAILED));
