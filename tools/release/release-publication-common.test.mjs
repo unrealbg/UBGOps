@@ -330,7 +330,7 @@ function signatureMap() {
       'windows-x86_64': 'UBGOps_0.1.1_x64-setup.exe',
     }[target];
     const signed = Buffer.alloc(74, 3);
-    signed.write('Ed', 0, 'ascii');
+    signed.write('ED', 0, 'ascii');
     const global = Buffer.alloc(64, 5);
     result[target] = Buffer.from([
       'untrusted comment: signature from tauri secret key', signed.toString('base64'),

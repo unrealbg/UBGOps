@@ -6,8 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 use ubgops_model::{
-    AppError, ErrorCode, HostId, HostSessionId, LocalGrantId, LocalGrantKind, LocalSelectionGrant,
-    LocalSelectionItem, PendingDropId, PrivateKeyImportGrant, SftpSessionId,
+    AppError, ErrorCode, FilePlanId, HostId, HostSessionId, LocalGrantId, LocalGrantKind,
+    LocalSelectionGrant, LocalSelectionItem, PendingDropId, PrivateKeyImportGrant, SftpSessionId,
 };
 use ubgops_secrets::Zeroizing;
 use ubgops_sftp::{LocalDirectory, LocalItem, LocalUploadRoot};
@@ -41,6 +41,10 @@ struct StoredGrant {
     value: GrantValue,
     scope: GrantScope,
     expires: Instant,
+    in_use: bool,
+    conflict_replan_count: u8,
+    conflict_target: Option<String>,
+    bound_plan_id: Option<FilePlanId>,
 }
 
 struct StoredPrivateKey {
@@ -424,15 +428,17 @@ impl LocalAccessService {
         Ok(())
     }
 
-    pub fn peek_upload_any(
+    pub fn begin_upload_plan_lease(
         &self,
         id: LocalGrantId,
         scope: GrantScope,
+        target_key: &str,
     ) -> Result<UploadGrant, AppError> {
-        match self.peek(id, scope)? {
+        match self.begin_lease(id, scope, target_key)? {
             GrantValue::Upload(items) => Ok(UploadGrant::Files(items)),
             GrantValue::UploadTree(roots) => Ok(UploadGrant::Tree(roots)),
             GrantValue::DownloadDirectory(_) => {
+                self.finish_plan_lease(id, scope, target_key, None);
                 Err(local_error("The local grant has the wrong scope."))
             }
         }
@@ -452,26 +458,51 @@ impl LocalAccessService {
         }
     }
 
-    #[cfg(test)]
-    pub fn peek_upload(
+    pub fn begin_download_plan_lease(
         &self,
         id: LocalGrantId,
         scope: GrantScope,
-    ) -> Result<Vec<LocalItem>, AppError> {
-        match self.peek(id, scope)? {
-            GrantValue::Upload(items) => Ok(items),
-            _ => Err(local_error("The local grant has the wrong scope.")),
+        target_key: &str,
+    ) -> Result<LocalDirectory, AppError> {
+        match self.begin_lease(id, scope, target_key)? {
+            GrantValue::DownloadDirectory(directory) => Ok(directory),
+            _ => {
+                self.finish_plan_lease(id, scope, target_key, None);
+                Err(local_error("The local grant has the wrong scope."))
+            }
         }
     }
 
-    pub fn peek_download_directory(
+    pub fn finish_plan_lease(
         &self,
         id: LocalGrantId,
         scope: GrantScope,
-    ) -> Result<LocalDirectory, AppError> {
-        match self.peek(id, scope)? {
-            GrantValue::DownloadDirectory(directory) => Ok(directory),
-            _ => Err(local_error("The local grant has the wrong scope.")),
+        target_key: &str,
+        retained_plan_id: Option<FilePlanId>,
+    ) {
+        let Ok(mut grants) = self.grants.lock() else {
+            return;
+        };
+        let keep = matches!(
+            (grants.get(&id), retained_plan_id),
+            (Some(grant), Some(_))
+                if grant.scope == scope
+                    && Instant::now() <= grant.expires
+                    && grant.conflict_replan_count == 0
+        );
+        if keep && let (Some(grant), Some(plan_id)) = (grants.get_mut(&id), retained_plan_id) {
+            grant.in_use = false;
+            grant.conflict_replan_count = 1;
+            grant.conflict_target = Some(target_key.to_owned());
+            grant.bound_plan_id = Some(plan_id);
+        } else {
+            grants.remove(&id);
+        }
+    }
+
+    pub fn revoke_plan_grant(&self, plan_id: FilePlanId) {
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.retain(|_, grant| grant.bound_plan_id != Some(plan_id));
         }
     }
 
@@ -567,6 +598,10 @@ impl LocalAccessService {
                 value,
                 scope,
                 expires: Instant::now() + self.lifetime,
+                in_use: false,
+                conflict_replan_count: 0,
+                conflict_target: None,
+                bound_plan_id: None,
             },
         );
         let expires = grants.get(&id).expect("inserted grant").expires;
@@ -581,15 +616,21 @@ impl LocalAccessService {
             .to_rfc3339(),
         }))
     }
-    fn peek(&self, id: LocalGrantId, scope: GrantScope) -> Result<GrantValue, AppError> {
-        let grants = self
+    fn begin_lease(
+        &self,
+        id: LocalGrantId,
+        scope: GrantScope,
+        target_key: &str,
+    ) -> Result<GrantValue, AppError> {
+        let mut grants = self
             .grants
             .lock()
             .map_err(|_| local_error("Local access grants are unavailable."))?;
-        let grant = grants.get(&id).ok_or_else(|| {
+        let grant = grants.get_mut(&id).ok_or_else(|| {
             local_error("The local selection grant is missing or was already used.")
         })?;
         if Instant::now() > grant.expires {
+            grants.remove(&id);
             return Err(local_error("The local selection grant expired."));
         }
         if grant.scope != scope {
@@ -597,6 +638,20 @@ impl LocalAccessService {
                 "The local selection grant belongs to a different SFTP session.",
             ));
         }
+        if grant.in_use {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "The local selection grant is already being planned.",
+            ));
+        }
+        if grant.conflict_replan_count >= 1 && grant.conflict_target.as_deref() != Some(target_key)
+        {
+            return Err(AppError::new(
+                ErrorCode::Policy,
+                "A retained conflict grant cannot be reused for a different target.",
+            ));
+        }
+        grant.in_use = true;
         Ok(match &grant.value {
             GrantValue::Upload(items) => GrantValue::Upload(items.clone()),
             GrantValue::UploadTree(roots) => GrantValue::UploadTree(roots.clone()),
@@ -1107,13 +1162,42 @@ mod tests {
         let dir_grant = service.claim_drag_drop_upload(dir_drop, scope).unwrap();
         assert_eq!(dir_grant.kind, LocalGrantKind::UploadTree);
         assert!(matches!(
-            service.peek_upload_any(dir_grant.id, scope).unwrap(),
+            service
+                .begin_upload_plan_lease(dir_grant.id, scope, "/remote")
+                .unwrap(),
             UploadGrant::Tree(roots) if roots.len() == 1
         ));
-        assert!(matches!(
-            service.consume_upload_any(dir_grant.id, scope).unwrap(),
-            UploadGrant::Tree(roots) if roots.len() == 1
-        ));
+        // Concurrent second lease rejected while in use
+        assert_eq!(
+            service
+                .begin_upload_plan_lease(dir_grant.id, scope, "/remote")
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::Conflict
+        );
+        // Retaining once binds to target + plan id
+        let retained_plan_id = FilePlanId::new();
+        service.finish_plan_lease(dir_grant.id, scope, "/remote", Some(retained_plan_id));
+        // Different target rejected
+        assert_eq!(
+            service
+                .begin_upload_plan_lease(dir_grant.id, scope, "/other")
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::Policy
+        );
+        // Executing bound plan revokes retained grant immediately
+        service.revoke_plan_grant(retained_plan_id);
+        assert_eq!(
+            service
+                .consume_upload_any(dir_grant.id, scope)
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::LocalAccess
+        );
 
         // Multiple folders + file (mixed drop) yields UploadTree grant.
         let (mixed_drop, names) = service
@@ -1142,8 +1226,22 @@ mod tests {
                 .code,
             ErrorCode::LocalAccess
         );
-        assert_eq!(service.peek_upload(grant.id, scope).unwrap().len(), 1);
-        assert_eq!(service.consume_upload(grant.id, scope).unwrap().len(), 1);
+        assert!(matches!(
+            service
+                .begin_upload_plan_lease(grant.id, scope, "/remote")
+                .unwrap(),
+            UploadGrant::Files(items) if items.len() == 1
+        ));
+        let p1 = FilePlanId::new();
+        service.finish_plan_lease(grant.id, scope, "/remote", Some(p1));
+        // Re-plan on same target consumes after finishing (max 1 re-plan)
+        assert!(matches!(
+            service
+                .begin_upload_plan_lease(grant.id, scope, "/remote")
+                .unwrap(),
+            UploadGrant::Files(items) if items.len() == 1
+        ));
+        service.finish_plan_lease(grant.id, scope, "/remote", Some(FilePlanId::new()));
         assert_eq!(
             service.consume_upload(grant.id, scope).unwrap_err().code,
             ErrorCode::LocalAccess

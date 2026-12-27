@@ -12,7 +12,7 @@ const TAG = 'v0.1.1';
 
 function signature(artifact) {
   const signed = Buffer.alloc(74, 3);
-  signed.write('Ed', 0, 'ascii');
+  signed.write('ED', 0, 'ascii');
   const global = Buffer.alloc(64, 5);
   return Buffer.from([
     'untrusted comment: signature from tauri secret key', signed.toString('base64'),
@@ -122,5 +122,114 @@ test('post-publication verifier fails unless the exact release reports immutable
       { fetcher: fetcher(stage, mutableRelease) },
     ),
     /does not report immutable state/,
+  );
+});
+
+test('post-publication verifier rejects bad expectedVersion before calling fetcher', async (t) => {
+  const { stage } = await fixture(t);
+  let called = 0;
+  await assert.rejects(
+    verifyPublishedRelease(
+      { stage, releaseId: 42, expectedTag: 'v../../issues', expectedSourceSha: SHA, expectedVersion: '../../issues' },
+      { fetcher: async () => { called += 1; throw new Error('must not be called'); } },
+    ),
+    /not exact SemVer/,
+  );
+  assert.equal(called, 0);
+});
+
+test('post-publication verifier rejects HTTP redirect, untrusted bounce, excessive hops, off-origin asset URL, and oversized latest.json', async (t) => {
+  const { stage, release } = await fixture(t);
+  const base = fetcher(stage, release);
+  const redirectResponse = (location) => ({
+    ok: false,
+    status: 302,
+    headers: new Headers({ location }),
+  });
+
+  // HTTP downgrade redirect rejected
+  await assert.rejects(
+    verifyPublishedRelease(
+      { stage, releaseId: 42, expectedTag: TAG, expectedSourceSha: SHA, expectedVersion: VERSION },
+      {
+        fetcher: async (url, opts) =>
+          url.endsWith('/releases/latest/download/latest.json')
+            ? redirectResponse('http://objects.githubusercontent.com/latest.json')
+            : base(url, opts),
+      },
+    ),
+    /HTTPS\/origin policy/,
+  );
+
+  // Untrusted bounce host rejected without calling second hop
+  const seen = [];
+  await assert.rejects(
+    verifyPublishedRelease(
+      { stage, releaseId: 42, expectedTag: TAG, expectedSourceSha: SHA, expectedVersion: VERSION },
+      {
+        fetcher: async (url, opts) => {
+          seen.push(url);
+          if (url.endsWith('/releases/latest/download/latest.json'))
+            return redirectResponse('https://evil.example/bounce');
+          return base(url, opts);
+        },
+      },
+    ),
+    /HTTPS\/origin policy/,
+  );
+  assert.ok(!seen.some((u) => u.includes('evil.example')));
+
+  // >3 redirect hops rejected
+  let hops = 0;
+  await assert.rejects(
+    verifyPublishedRelease(
+      { stage, releaseId: 42, expectedTag: TAG, expectedSourceSha: SHA, expectedVersion: VERSION },
+      {
+        fetcher: async (url, opts) => {
+          if (url.includes('latest.json')) {
+            hops += 1;
+            return redirectResponse(`https://objects.githubusercontent.com/latest.json?hop=${hops}`);
+          }
+          return base(url, opts);
+        },
+      },
+    ),
+    /maximum redirect hops/,
+  );
+
+  // Off-origin browser_download_url rejected before download
+  const badAssets = release.assets.map((entry, idx) =>
+    idx === 0 ? { ...entry, browser_download_url: 'https://evil.example/payload' } : entry,
+  );
+  const badRelease = { ...release, assets: badAssets };
+  const downloaded = [];
+  await assert.rejects(
+    verifyPublishedRelease(
+      { stage, releaseId: 42, expectedTag: TAG, expectedSourceSha: SHA, expectedVersion: VERSION },
+      {
+        fetcher: async (url, opts) => {
+          downloaded.push(url);
+          if (url.endsWith('/releases/42') || url.endsWith('/releases/latest'))
+            return response(url, badRelease);
+          return base(url, opts);
+        },
+      },
+    ),
+    /download URL differs/,
+  );
+  assert.ok(!downloaded.some((u) => u.includes('evil.example')));
+
+  // Oversized latest.json rejected
+  await assert.rejects(
+    verifyPublishedRelease(
+      { stage, releaseId: 42, expectedTag: TAG, expectedSourceSha: SHA, expectedVersion: VERSION },
+      {
+        fetcher: async (url, opts) =>
+          url.endsWith('/releases/latest/download/latest.json')
+            ? response(url, Buffer.alloc(32 * 1024 + 1, 0x20), false)
+            : base(url, opts),
+      },
+    ),
+    /exceeds allowed byte bound/,
   );
 });

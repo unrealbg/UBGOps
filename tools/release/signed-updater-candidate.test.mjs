@@ -56,7 +56,7 @@ function syntheticPublicKey() {
 
 function syntheticSignature(artifact = ARTIFACT, version = '0.1.0', signatureByte = 3) {
   const signed = Buffer.alloc(74, signatureByte);
-  signed.write('Ed', 0, 'ascii');
+  signed.write('ED', 0, 'ascii');
   const global = Buffer.alloc(64, 5);
   const lines = [
     'untrusted comment: signature from tauri secret key',

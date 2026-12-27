@@ -52,25 +52,69 @@ fn ensure_private_directory(path: &std::path::Path) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+pub(crate) fn is_allowed_window_navigation(window_label: &str, url: &tauri::Url) -> bool {
+    is_allowed_window_navigation_for_mode(window_label, url, cfg!(debug_assertions))
+}
+
+fn is_allowed_window_navigation_for_mode(
+    window_label: &str,
+    url: &tauri::Url,
+    allow_dev_origin: bool,
+) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let allowed_origin = match (url.scheme(), url.host_str(), url.port()) {
+        ("tauri", Some("localhost"), None) => true,
+        ("http" | "https", Some("tauri.localhost"), None) => true,
+        ("http", Some("localhost"), Some(1420)) if allow_dev_origin => true,
+        _ => false,
+    };
+    if !allowed_origin {
+        return false;
+    }
+    match window_label {
+        editor_window::MAIN_WINDOW_LABEL => matches!(url.path(), "/" | "/index.html"),
+        editor_window::EDITOR_WINDOW_LABEL => url.path() == "/editor.html",
+        _ => false,
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "isolated-test-profile"))]
+fn read_isolated_profile_marker(
+    path: &std::path::Path,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::Read as _;
+    let marker = path.join(".ubgops-isolated-test-profile");
+    let file = std::fs::File::open(marker)?;
+    let mut text = String::new();
+    file.take(64).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn resolve_app_data_directory(
+    app: &tauri::App,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    #[cfg(any(debug_assertions, feature = "isolated-test-profile"))]
+    if let Some(value) = std::env::var_os("UBGOPS_TEST_APP_DATA_DIR") {
+        let candidate = std::path::PathBuf::from(value);
+        ubgops_sftp::validate_local_directory(&candidate)?;
+        let marker = read_isolated_profile_marker(&candidate)?;
+        if !matches!(
+            marker.as_str(),
+            "ubgops-goal-01a-isolated\n" | "ubgops-goal-02a-isolated\n"
+        ) {
+            return Err("Invalid isolated test profile directory".into());
+        }
+        return Ok(candidate);
+    }
+    Ok(app.path().app_data_dir()?)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let application = tauri::Builder::default()
         .setup(|app| {
-            let directory = match std::env::var_os("UBGOPS_TEST_APP_DATA_DIR") {
-                Some(value) => {
-                    let candidate = std::path::PathBuf::from(value);
-                    let marker = candidate.join(".ubgops-isolated-test-profile");
-                    if !candidate.is_absolute()
-                        || !matches!(
-                            std::fs::read_to_string(marker).as_deref(),
-                            Ok("ubgops-goal-01a-isolated\n" | "ubgops-goal-02a-isolated\n")
-                        )
-                    {
-                        return Err("Invalid isolated test profile directory".into());
-                    }
-                    candidate
-                }
-                None => app.path().app_data_dir()?,
-            };
+            let directory = resolve_app_data_directory(app)?;
             ensure_private_directory(&directory)?;
             let log_directory = directory.join("logs");
             ensure_private_directory(&log_directory)?;
@@ -91,6 +135,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.manage(Application::open(&directory)?);
             app.manage(local_access::LocalAccessService::default());
             app.manage(updates::UpdateService::default());
+            tauri::WebviewWindowBuilder::new(
+                app,
+                editor_window::MAIN_WINDOW_LABEL,
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("UBGOps")
+            .inner_size(1320.0, 860.0)
+            .min_inner_size(960.0, 640.0)
+            .background_color(tauri::window::Color(0x10, 0x14, 0x18, 0xff))
+            .on_navigation(|url| is_allowed_window_navigation(editor_window::MAIN_WINDOW_LABEL, url))
+            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+            .build()?;
             tracing::info!(version=env!("CARGO_PKG_VERSION"),"UBGOps application ready");
             Ok(())
         })
@@ -133,7 +189,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 let guard = window.app_handle().state::<lifecycle::WindowCloseGuard>();
-                match guard.on_window_close_requested(window.label()) {
+                let lifecycle_sealed = window
+                    .app_handle()
+                    .state::<lifecycle::LifecycleCoordinator>()
+                    .is_sealed();
+                match guard.on_window_close_requested_with_lifecycle(window.label(), lifecycle_sealed)
+                {
                     lifecycle::CloseGateDecision::AllowNonMain
                     | lifecycle::CloseGateDecision::AllowApprovedClose => {}
                     lifecycle::CloseGateDecision::PreventFailClosed
@@ -248,9 +309,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     application.run(|app, event| {
         if let tauri::RunEvent::ExitRequested { api, .. } = event {
             let main_open = app.get_webview_window("main").is_some();
+            let lifecycle_sealed = app.state::<lifecycle::LifecycleCoordinator>().is_sealed();
             match app
                 .state::<lifecycle::WindowCloseGuard>()
-                .on_app_exit_requested(main_open)
+                .on_app_exit_requested_with_lifecycle(main_open, lifecycle_sealed)
             {
                 lifecycle::AppExitDecision::ProceedToExitCoordinator => {}
                 lifecycle::AppExitDecision::PreventFailClosed => {
@@ -301,4 +363,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_policy_allows_only_bundled_entrypoints_and_blocks_external_and_cross_window() {
+        for ok_main in [
+            "tauri://localhost/",
+            "tauri://localhost/index.html",
+            "https://tauri.localhost/",
+            "http://tauri.localhost/index.html",
+        ] {
+            let parsed = tauri::Url::parse(ok_main).unwrap();
+            assert!(
+                is_allowed_window_navigation_for_mode(
+                    editor_window::MAIN_WINDOW_LABEL,
+                    &parsed,
+                    false
+                ),
+                "expected allowed main URL: {ok_main}"
+            );
+        }
+        let editor_ok = tauri::Url::parse("tauri://localhost/editor.html").unwrap();
+        assert!(is_allowed_window_navigation_for_mode(
+            editor_window::EDITOR_WINDOW_LABEL,
+            &editor_ok,
+            false
+        ));
+        assert!(is_allowed_window_navigation_for_mode(
+            editor_window::MAIN_WINDOW_LABEL,
+            &tauri::Url::parse("http://localhost:1420/index.html").unwrap(),
+            true
+        ));
+        assert!(!is_allowed_window_navigation_for_mode(
+            editor_window::MAIN_WINDOW_LABEL,
+            &tauri::Url::parse("http://localhost:1420/index.html").unwrap(),
+            false
+        ));
+
+        for bad in [
+            "https://example.com/",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "ms-msdt:id",
+            "tauri://localhost/editor.html",
+            "https://user@tauri.localhost/",
+        ] {
+            let parsed = tauri::Url::parse(bad).unwrap();
+            assert!(
+                !is_allowed_window_navigation_for_mode(
+                    editor_window::MAIN_WINDOW_LABEL,
+                    &parsed,
+                    false
+                ),
+                "expected denied main URL: {bad}"
+            );
+        }
+        assert!(!is_allowed_window_navigation_for_mode(
+            editor_window::EDITOR_WINDOW_LABEL,
+            &tauri::Url::parse("tauri://localhost/index.html").unwrap(),
+            false
+        ));
+    }
 }

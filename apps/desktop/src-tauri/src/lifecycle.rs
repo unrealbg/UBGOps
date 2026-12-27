@@ -94,6 +94,13 @@ impl Default for LifecycleCoordinator {
 }
 
 impl LifecycleCoordinator {
+    pub fn is_sealed(&self) -> bool {
+        let Ok(state) = self.shared.state.lock() else {
+            return true;
+        };
+        state.phase != LifecyclePhase::Running
+    }
+
     pub fn admit(&self) -> Result<CommandPermit, AppError> {
         let mut state = self.shared.state.lock().map_err(|_| closing_error())?;
         if state.phase != LifecyclePhase::Running {
@@ -110,12 +117,23 @@ impl LifecycleCoordinator {
         })
     }
 
+    #[cfg(test)]
     pub async fn seal_and_drain(&self) -> Result<(), AppError> {
-        self.seal_and_drain_for(COMMAND_DRAIN_TIMEOUT).await
+        self.seal()?;
+        self.drain_for(COMMAND_DRAIN_TIMEOUT).await
     }
 
+    #[cfg(test)]
     async fn seal_and_drain_for(&self, timeout: Duration) -> Result<(), AppError> {
         self.seal()?;
+        self.drain_for(timeout).await
+    }
+
+    pub(crate) async fn drain(&self) -> Result<(), AppError> {
+        self.drain_for(COMMAND_DRAIN_TIMEOUT).await
+    }
+
+    async fn drain_for(&self, timeout: Duration) -> Result<(), AppError> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.shared.changed.notified();
@@ -134,7 +152,7 @@ impl LifecycleCoordinator {
         }
     }
 
-    fn seal(&self) -> Result<(), AppError> {
+    pub(crate) fn seal(&self) -> Result<(), AppError> {
         let mut state = self.shared.state.lock().map_err(|_| closing_error())?;
         if state.phase == LifecyclePhase::Running {
             state.phase = LifecyclePhase::Sealed;
@@ -440,6 +458,17 @@ impl WindowCloseGuard {
         self.on_window_close_requested_at(window_label, Instant::now())
     }
 
+    pub fn on_window_close_requested_with_lifecycle(
+        &self,
+        window_label: &str,
+        lifecycle_sealed: bool,
+    ) -> CloseGateDecision {
+        if window_label == MAIN_WINDOW_LABEL && lifecycle_sealed {
+            return CloseGateDecision::AllowApprovedClose;
+        }
+        self.on_window_close_requested(window_label)
+    }
+
     pub fn on_window_close_requested_at(
         &self,
         window_label: &str,
@@ -669,6 +698,17 @@ impl WindowCloseGuard {
         self.on_app_exit_requested_at(main_window_open, Instant::now())
     }
 
+    pub fn on_app_exit_requested_with_lifecycle(
+        &self,
+        main_window_open: bool,
+        lifecycle_sealed: bool,
+    ) -> AppExitDecision {
+        if lifecycle_sealed {
+            return AppExitDecision::ProceedToExitCoordinator;
+        }
+        self.on_app_exit_requested(main_window_open)
+    }
+
     pub fn on_app_exit_requested_at(
         &self,
         main_window_open: bool,
@@ -805,10 +845,12 @@ struct TauriExitCleanup {
 
 impl ExitCleanupSteps for TauriExitCleanup {
     async fn seal_and_drain(&self) -> Result<(), AppError> {
+        let lifecycle = self.app.state::<LifecycleCoordinator>();
+        lifecycle.seal()?;
         self.app
-            .state::<LifecycleCoordinator>()
-            .seal_and_drain()
-            .await
+            .state::<crate::updates::UpdateService>()
+            .abort_active_download();
+        lifecycle.drain().await
     }
 
     async fn shutdown_updates(&self) -> Result<(), AppError> {
@@ -905,6 +947,9 @@ pub async fn run_tauri_exit_attempt(app: AppHandle) -> Result<(), ExitCleanupFai
     )
     .await;
     if result.is_err() {
+        let _ = app
+            .state::<crate::local_access::LocalAccessService>()
+            .revoke_all();
         app.state::<WindowCloseGuard>().mark_exit_attempt_failed();
     }
     result
@@ -1686,5 +1731,49 @@ mod tests {
             other => panic!("expected ch3 after abort, got {other:?}"),
         };
         assert!(ch3.request_id > ch2.request_id);
+    }
+
+    #[tokio::test]
+    async fn sealed_lifecycle_unblocks_close_guard_and_exit_aborts_download() {
+        let lifecycle = LifecycleCoordinator::default();
+        let guard = WindowCloseGuard::default();
+        guard
+            .update_guard_state("main", "sess-1".into(), 1, true, true, true)
+            .unwrap();
+
+        assert!(!lifecycle.is_sealed());
+        let permit = lifecycle.admit().unwrap();
+        permit.seal_and_drain_others().await.unwrap();
+        assert!(lifecycle.is_sealed());
+
+        // Even with WindowCloseGuard Idle + protected work, sealed lifecycle allows close/exit
+        assert_eq!(
+            guard.on_window_close_requested_with_lifecycle("main", lifecycle.is_sealed()),
+            CloseGateDecision::AllowApprovedClose
+        );
+        assert_eq!(
+            guard.on_app_exit_requested_with_lifecycle(true, lifecycle.is_sealed()),
+            AppExitDecision::ProceedToExitCoordinator
+        );
+        drop(permit);
+
+        // Drain after timeout path also reports sealed
+        let lifecycle2 = LifecycleCoordinator::default();
+        let _other = lifecycle2.admit().unwrap();
+        let held = lifecycle2.admit().unwrap();
+        assert_eq!(
+            held.seal_and_drain_others_for(Duration::from_millis(5))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Timeout
+        );
+        assert!(lifecycle2.is_sealed());
+        assert_eq!(
+            guard.on_window_close_requested_with_lifecycle("main", lifecycle2.is_sealed()),
+            CloseGateDecision::AllowApprovedClose
+        );
+        drop(held);
+        drop(_other);
     }
 }

@@ -16,7 +16,7 @@ const RUN_ID = 123;
 
 function signature(artifact) {
   const signed = Buffer.alloc(74, 3);
-  signed.write('Ed', 0, 'ascii');
+  signed.write('ED', 0, 'ascii');
   const global = Buffer.alloc(64, 5);
   return Buffer.from(Buffer.from([
     'untrusted comment: signature from tauri secret key', signed.toString('base64'),

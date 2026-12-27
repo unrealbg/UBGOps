@@ -1,6 +1,6 @@
 use crate::update_download::{
-    ArtifactDownloader, BoundedArtifactDownloader, DownloadFailure, PHASE_DOWNLOADING,
-    PHASE_VERIFYING, PendingAnnouncement,
+    ArtifactDownloader, BoundedArtifactDownloader, CONNECT_TIMEOUT, DownloadFailure,
+    PHASE_DOWNLOADING, PHASE_VERIFYING, PendingAnnouncement, redirect_policy,
 };
 use crate::update_install::{
     InstallerContext, RetainedTauriUpdate, installation_supported, validate_installer_identity,
@@ -66,6 +66,7 @@ enum State {
         version: String,
         installer_context: Box<dyn InstallerContext>,
         bytes: Vec<u8>,
+        install_reserved: bool,
     },
     Installing {
         generation: u64,
@@ -168,6 +169,18 @@ impl UpdateService {
         let result = async {
             let updater = app
                 .updater_builder()
+                .version_comparator(|current, remote| {
+                    remote.version.pre.is_empty()
+                        && remote.version.build.is_empty()
+                        && remote.version > current
+                })
+                .configure_client(|client| {
+                    client
+                        .https_only(true)
+                        .connect_timeout(CONNECT_TIMEOUT)
+                        .retry(reqwest::retry::never())
+                        .redirect(redirect_policy())
+                })
                 .timeout(CHECK_TIMEOUT)
                 .no_proxy()
                 .restart_after_install(false)
@@ -183,9 +196,14 @@ impl UpdateService {
                         update.signature.clone(),
                     )
                     .map_err(|_| check_unavailable())?;
+                    let installer_context = Box::new(RetainedTauriUpdate::new(update));
+                    if installation_supported() {
+                        validate_installer_identity(&installer_context.identity())
+                            .map_err(|_| check_unavailable())?;
+                    }
                     Ok::<CheckedAnnouncement, AppError>(CheckedAnnouncement {
                         announcement,
-                        installer_context: Box::new(RetainedTauriUpdate::new(update)),
+                        installer_context,
                     })
                 })
                 .transpose()
@@ -248,12 +266,22 @@ impl UpdateService {
                     version,
                     installer_context,
                     bytes,
+                    install_reserved: false,
                 };
                 Ok(snapshot_for(&inner.state, current_version))
             }
             Err(error) => {
                 inner.state = State::Idle;
                 Err(download_error(error))
+            }
+        }
+    }
+
+    pub(crate) fn abort_active_download(&self) {
+        if let Ok(mut inner) = self.lock() {
+            inner.shutting_down = true;
+            if let State::Downloading { abort, .. } = &inner.state {
+                abort.abort();
             }
         }
     }
@@ -291,7 +319,13 @@ impl UpdateService {
         }
         if matches!(
             inner.state,
-            State::Checking { .. } | State::Downloading { .. } | State::Installing { .. }
+            State::Checking { .. }
+                | State::Downloading { .. }
+                | State::Installing { .. }
+                | State::Verified {
+                    install_reserved: true,
+                    ..
+                }
         ) {
             return Err(conflict());
         }
@@ -425,14 +459,17 @@ impl UpdateService {
                 "In-app update installation is not available on this platform.",
             ));
         }
-        let inner = self.lock()?;
-        match &inner.state {
+        let mut inner = self.lock()?;
+        match &mut inner.state {
             State::Verified {
                 verified_artifact_id: Some(active_id),
                 installer_context,
+                install_reserved,
                 ..
             } if *active_id == verified_artifact_id => {
-                validate_installer_identity(&installer_context.identity())
+                validate_installer_identity(&installer_context.identity())?;
+                *install_reserved = true;
+                Ok(())
             }
             _ => Err(conflict()),
         }
@@ -451,6 +488,7 @@ impl UpdateService {
                 version,
                 installer_context,
                 bytes,
+                ..
             } if active_id == verified_artifact_id => {
                 validate_installer_identity(&installer_context.identity())?;
                 inner.state = State::Installing {
@@ -640,9 +678,10 @@ mod tests {
         PendingAnnouncement {
             version: version.into(),
             url: Url::parse(&format!(
-                "https://github.com/unrealbg/UBGOps/releases/download/v1/UBGOps_{version}_{architecture}-setup.exe"
+                "https://github.com/unrealbg/UBGOps/releases/download/v{version}/UBGOps_{version}_{architecture}-setup.exe"
             ))
             .unwrap(),
+            expected_file: format!("UBGOps_{version}_{architecture}-setup.exe"),
             signature: "test-only".into(),
         }
     }
@@ -762,6 +801,7 @@ mod tests {
                 version: "0.2.0".into(),
                 installer_context: installer("0.2.0"),
                 bytes: vec![1],
+                install_reserved: false,
             };
         }
         assert_eq!(service.begin_check().unwrap(), 4);
@@ -952,5 +992,24 @@ mod tests {
                 .code,
             ErrorCode::UpdateInstall
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn validate_install_reserves_authority_against_concurrent_check() {
+        let service = UpdateService::with_downloader(Arc::new(FixedDownloader(Ok(vec![1, 2, 3]))));
+        let id = seed(&service, 1, "0.2.0");
+        let verified = service
+            .download("0.1.0".into(), id)
+            .await
+            .unwrap()
+            .verified_artifact_id
+            .unwrap();
+        service.validate_install(verified).unwrap();
+        assert_eq!(
+            service.begin_check().unwrap_err().code,
+            ErrorCode::UpdateConflict
+        );
+        assert!(service.consume_install(verified).is_ok());
     }
 }

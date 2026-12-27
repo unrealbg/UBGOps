@@ -1896,4 +1896,49 @@ describe('02B.5 Detachable Native Secondary Monaco Windows regressions', () => {
       expect(event.defaultPrevented).toBe(true);
     }
   });
+
+  it('14. rejects off-list openQuickFile intents in the main bridge without calling SFTP open', async () => {
+    const coord = new InMemoryDetachedCoordinatorTransport();
+    const sftpDet = makeSftpSession('host-a', 'hs-host-a', 'sftp-host-a');
+    vi.mocked(filesApi.openReadOnly).mockClear();
+    let regRef!: ReturnType<typeof useReadOnlyEditor>;
+    let bridgeRef!: ReturnType<typeof useDetachedEditorBridge>;
+    render(
+      <ReadOnlyEditorProvider>
+        <DualWindowHarness
+          coord={coord}
+          hostId="host-a"
+          allowDetachedMount={true}
+          onRegistry={(r) => {
+            regRef = r;
+          }}
+          onBridge={(b) => {
+            bridgeRef = b;
+          }}
+        />
+      </ReadOnlyEditorProvider>,
+    );
+    await act(async () => {
+      await regRef.openDocument(sftpDet, '/etc/app.conf');
+    });
+    vi.mocked(filesApi.openReadOnly).mockClear();
+    let detachP!: Promise<boolean>;
+    act(() => {
+      detachP = bridgeRef.requestDetach('host-a');
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('main-pane')).toHaveAttribute('data-phase', 'detached');
+    });
+    expect(await detachP).toBe(true);
+
+    const editorTransport = coord.createEditorTransport();
+    await act(async () => {
+      await editorTransport.dispatchIntent({
+        windowEpoch: 1,
+        seq: 99,
+        intent: { kind: 'openQuickFile', path: '/etc/shadow' },
+      });
+    });
+    expect(filesApi.openReadOnly).not.toHaveBeenCalled();
+  });
 });

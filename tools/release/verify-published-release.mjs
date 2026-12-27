@@ -2,7 +2,13 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readReleaseSignatures, releaseAssetAllowlist, verifyLatestJson } from './latest-json.mjs';
+import {
+  MAX_LATEST_JSON_BYTES,
+  readReleaseSignatures,
+  releaseAssetAllowlist,
+  verifyLatestJson,
+} from './latest-json.mjs';
+import { assertSemver } from './release-common.mjs';
 import {
   REPOSITORY,
   hashPublicationDirectory,
@@ -12,9 +18,10 @@ import {
 } from './release-publication-common.mjs';
 
 const MAX_ATTEMPTS = 4;
+const MAX_REDIRECTS = 3;
 const OVERALL_TIMEOUT_MS = 300_000;
+const API_HOSTS = new Set(['api.github.com']);
 const REDIRECT_HOSTS = new Set([
-  'api.github.com',
   'github.com',
   'release-assets.githubusercontent.com',
   'objects.githubusercontent.com',
@@ -22,6 +29,52 @@ const REDIRECT_HOSTS = new Set([
 
 function fail(message) {
   throw new Error(message);
+}
+
+function assertAllowedUrl(rawUrl, allowedHosts) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    fail('verification URL is malformed');
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.port !== '' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    !allowedHosts.has(parsed.hostname)
+  ) {
+    fail('verification URL violates HTTPS/origin policy');
+  }
+  return parsed;
+}
+
+function isRedirectStatus(status) {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+async function readBoundedBytes(response, maxBytes, label) {
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = Buffer.from(value);
+      total += chunk.length;
+      if (total > maxBytes) {
+        await reader.cancel();
+        fail(`${label} exceeds allowed byte bound`);
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks, total);
+  }
+  const data = Buffer.from(await response.arrayBuffer());
+  if (data.length > maxBytes) fail(`${label} exceeds allowed byte bound`);
+  return data;
 }
 
 function parse(argv) {
@@ -35,24 +88,59 @@ function parse(argv) {
   return values;
 }
 
-async function fetchWithBound(url, options, deadline, fetcher) {
+async function fetchWithBound(url, options, deadline, fetcher, allowedHosts = REDIRECT_HOSTS) {
   let last;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
+    let currentUrl = assertAllowedUrl(url, allowedHosts).href;
+    let currentOrigin = new URL(currentUrl).origin;
+    let currentHeaders = options.headers ? { ...options.headers } : undefined;
     try {
-      const response = await fetcher(url, {
-        ...options,
-        redirect: 'follow',
-        signal: AbortSignal.timeout(Math.min(60_000, remaining)),
-      });
-      if (response.ok) {
-        const final = new URL(response.url);
-        if (!REDIRECT_HOSTS.has(final.hostname)) fail('public download redirected outside GitHub asset hosts');
-        return response;
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+        const hopRemaining = deadline - Date.now();
+        if (hopRemaining <= 0) {
+          last = new Error('timeout');
+          break;
+        }
+        const response = await fetcher(currentUrl, {
+          ...options,
+          headers: currentHeaders,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(Math.min(60_000, hopRemaining)),
+        });
+        if (isRedirectStatus(response.status)) {
+          if (hop >= MAX_REDIRECTS) {
+            fail('public download exceeded maximum redirect hops');
+          }
+          const location = response.headers?.get?.('location');
+          if (!location) fail('redirect response is missing Location header');
+          const next = assertAllowedUrl(new URL(location, currentUrl).href, REDIRECT_HOSTS);
+          if (next.origin !== currentOrigin && currentHeaders) {
+            delete currentHeaders.Authorization;
+            delete currentHeaders.authorization;
+          }
+          currentUrl = next.href;
+          currentOrigin = next.origin;
+          continue;
+        }
+        if (response.ok) {
+          const finalUrl = response.url || currentUrl;
+          assertAllowedUrl(finalUrl, allowedHosts === API_HOSTS ? new Set([...API_HOSTS, ...REDIRECT_HOSTS]) : REDIRECT_HOSTS);
+          return response;
+        }
+        last = new Error(`HTTP ${response.status}`);
+        break;
       }
-      last = new Error(`HTTP ${response.status}`);
     } catch (error) {
+      if (
+        error?.message?.includes('HTTPS/origin policy') ||
+        error?.message?.includes('maximum redirect hops') ||
+        error?.message?.includes('Location header') ||
+        error?.message?.includes('URL is malformed')
+      ) {
+        throw error;
+      }
       last = error;
     }
     if (attempt < MAX_ATTEMPTS) await new Promise((done) => setTimeout(done, 3_000));
@@ -61,7 +149,7 @@ async function fetchWithBound(url, options, deadline, fetcher) {
 }
 
 async function json(url, headers, deadline, fetcher) {
-  const response = await fetchWithBound(url, { headers }, deadline, fetcher);
+  const response = await fetchWithBound(url, { headers }, deadline, fetcher, API_HOSTS);
   return response.json();
 }
 
@@ -70,6 +158,9 @@ export async function verifyPublishedRelease(
   { fetcher = fetch, token = process.env.GH_TOKEN } = {},
 ) {
   if (!Number.isSafeInteger(releaseId) || releaseId <= 0) fail('release ID is invalid');
+  assertSemver(expectedVersion, 'expected version');
+  if (typeof expectedSourceSha !== 'string' || !/^[0-9a-f]{40}$/.test(expectedSourceSha))
+    fail('expected source SHA is invalid');
   if (expectedTag !== `v${expectedVersion}`) fail('expected tag differs from version');
   const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -96,15 +187,18 @@ export async function verifyPublishedRelease(
     deadline,
     fetcher,
   );
-  const latestBytes = Buffer.from(await latestResponse.arrayBuffer());
+  const latestBytes = await readBoundedBytes(latestResponse, MAX_LATEST_JSON_BYTES, 'public latest.json');
   verifyLatestJson(latestBytes, expectedVersion, signatures);
   if (!latestBytes.equals(await readFile(join(stage, 'latest.json'))))
     fail('public latest.json bytes differ from verified draft bytes');
 
   for (const name of releaseAssetAllowlist(expectedVersion)) {
     const asset = release.assets.find((entry) => entry.name === name);
+    const expectedDownloadUrl = `https://github.com/unrealbg/UBGOps/releases/download/${expectedTag}/${name}`;
+    if (!asset || asset.browser_download_url !== expectedDownloadUrl)
+      fail(`public ${name} download URL differs from immutable release URL`);
     const response = await fetchWithBound(asset.browser_download_url, {}, deadline, fetcher);
-    const data = Buffer.from(await response.arrayBuffer());
+    const data = await readBoundedBytes(response, local[name].bytes, `public ${name}`);
     if (data.length !== local[name].bytes) fail(`public ${name} size differs`);
     if (createHash('sha256').update(data).digest('hex') !== local[name].sha256)
       fail(`public ${name} SHA-256 differs`);

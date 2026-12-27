@@ -27,7 +27,39 @@ pub const MAX_PENDING_OPENS_PER_ENVELOPE: usize = 32;
 pub const MAX_AVAILABLE_FILES_PER_ENVELOPE: usize = 2000;
 pub const MAX_HISTORY_VERSIONS_PER_DOC: usize = 5;
 pub const MAX_VIEW_STATE_BYTES: usize = 128 * 1024;
+pub const MAX_CONFLICT_RESOLUTION_CHOICES: usize = 512;
 pub const MAX_TITLE_DISPLAY_CHARS: usize = 96;
+
+struct CountingWriter {
+    count: usize,
+    limit: usize,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .count
+            .checked_add(buf.len())
+            .filter(|&total| total <= self.limit)
+            .ok_or_else(|| std::io::Error::other("serialized size bound exceeded"))?;
+        self.count = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn ensure_serialized_size_within<T: Serialize>(
+    value: &T,
+    limit: usize,
+    message: &'static str,
+) -> Result<(), AppError> {
+    let mut writer = CountingWriter { count: 0, limit };
+    serde_json::to_writer(&mut writer, value)
+        .map_err(|_| AppError::new(ErrorCode::Validation, message))
+}
 
 pub fn sanitize_editor_window_title(host_display_name: &str) -> String {
     let cleaned: String = host_display_name
@@ -69,14 +101,12 @@ fn validate_view_state(view_state: &Option<serde_json::Value>) -> Result<(), App
                 "Editor view state must be an object.",
             ));
         }
-        let encoded = serde_json::to_vec(value)
-            .map_err(|_| AppError::new(ErrorCode::Validation, "Invalid editor view state."))?;
-        if encoded.len() > MAX_VIEW_STATE_BYTES {
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "Editor view state exceeds the safety bound.",
-            ));
-        }
+        reject_forbidden_json_keys(value, 0)?;
+        ensure_serialized_size_within(
+            value,
+            MAX_VIEW_STATE_BYTES,
+            "Editor view state exceeds the safety bound.",
+        )?;
     }
     Ok(())
 }
@@ -95,6 +125,7 @@ fn reject_forbidden_json_keys(value: &serde_json::Value, depth: usize) -> Result
                 if lower.contains("password")
                     || lower.contains("passphrase")
                     || lower.contains("privatekey")
+                    || lower.contains("private_key")
                     || lower == "credential"
                     || lower == "secret"
                 {
@@ -410,6 +441,12 @@ impl DetachedEditorStateEnvelope {
                         "Detached editor conflict recovery scope mismatch.",
                     ));
                 }
+                if recovery.resolution_draft.choices.len() > MAX_CONFLICT_RESOLUTION_CHOICES {
+                    return Err(AppError::new(
+                        ErrorCode::Validation,
+                        "Detached editor conflict resolution draft exceeds choice limit.",
+                    ));
+                }
                 if let Some(merge_result) = &recovery.merge_result {
                     reject_forbidden_json_keys(merge_result, 0)?;
                 }
@@ -445,23 +482,27 @@ impl DetachedEditorStateEnvelope {
                 }
             }
         }
-        for (doc_id, view_state) in &self.view_state_by_doc_id {
-            validate_non_empty_id(doc_id, "document")?;
-            validate_view_state(&Some(view_state.clone()))?;
-            reject_forbidden_json_keys(view_state, 0)?;
-        }
-        let encoded = serde_json::to_vec(self).map_err(|_| {
-            AppError::new(
-                ErrorCode::Validation,
-                "Cannot serialize detached editor state.",
-            )
-        })?;
-        if encoded.len() > MAX_STATE_ENVELOPE_BYTES {
+        if self.view_state_by_doc_id.len() > MAX_TABS_PER_ENVELOPE {
             return Err(AppError::new(
                 ErrorCode::Validation,
-                "Detached editor state payload exceeds safety bound.",
+                "Detached editor view state map exceeds the eight-document quota.",
             ));
         }
+        for (doc_id, view_state) in &self.view_state_by_doc_id {
+            validate_non_empty_id(doc_id, "document")?;
+            if !self.tabs.iter().any(|t| &t.id == doc_id) {
+                return Err(AppError::new(
+                    ErrorCode::Policy,
+                    "Detached editor view state must match open host documents.",
+                ));
+            }
+            validate_view_state(&Some(view_state.clone()))?;
+        }
+        ensure_serialized_size_within(
+            self,
+            MAX_STATE_ENVELOPE_BYTES,
+            "Detached editor state payload exceeds safety bound.",
+        )?;
         Ok(())
     }
 }
@@ -634,16 +675,37 @@ impl DetachedEditorIntentEnvelope {
             ));
         }
         match &self.intent {
+            DetachedEditorIntent::ActivationAck { flush_id } => {
+                if let Some(id) = flush_id {
+                    validate_non_empty_id(id, "flush")?;
+                }
+            }
             DetachedEditorIntent::SyncDraftBuffer {
                 document_id,
+                host_session_id,
+                sftp_session_id,
                 view_state,
+                flush_id,
                 ..
             } => {
                 validate_non_empty_id(document_id, "document")?;
+                validate_non_empty_id(host_session_id, "host session")?;
+                validate_non_empty_id(sftp_session_id, "SFTP session")?;
+                if let Some(id) = flush_id {
+                    validate_non_empty_id(id, "flush")?;
+                }
                 validate_view_state(view_state)?;
             }
-            DetachedEditorIntent::FlushResponse { documents, .. }
-            | DetachedEditorIntent::RequestReattach { documents, .. } => {
+            DetachedEditorIntent::FlushResponse {
+                flush_id,
+                documents,
+                active_tab_id,
+                ..
+            } => {
+                validate_non_empty_id(flush_id, "flush")?;
+                if let Some(id) = active_tab_id {
+                    validate_non_empty_id(id, "document")?;
+                }
                 if documents.len() > MAX_TABS_PER_ENVELOPE {
                     return Err(AppError::new(
                         ErrorCode::Validation,
@@ -652,10 +714,96 @@ impl DetachedEditorIntentEnvelope {
                 }
                 for doc in documents {
                     validate_non_empty_id(&doc.document_id, "document")?;
+                    validate_non_empty_id(&doc.host_session_id, "host session")?;
+                    validate_non_empty_id(&doc.sftp_session_id, "SFTP session")?;
                     validate_view_state(&doc.view_state)?;
                 }
             }
-            DetachedEditorIntent::UpdateConflictRecoveryDraft { patch, .. } => {
+            DetachedEditorIntent::RequestReattach {
+                reason,
+                flush_id,
+                documents,
+                active_tab_id,
+                ..
+            } => {
+                validate_non_empty_id(reason, "reattach reason")?;
+                validate_non_empty_id(flush_id, "flush")?;
+                if let Some(id) = active_tab_id {
+                    validate_non_empty_id(id, "document")?;
+                }
+                if documents.len() > MAX_TABS_PER_ENVELOPE {
+                    return Err(AppError::new(
+                        ErrorCode::Validation,
+                        "Flush payload exceeds document limit.",
+                    ));
+                }
+                for doc in documents {
+                    validate_non_empty_id(&doc.document_id, "document")?;
+                    validate_non_empty_id(&doc.host_session_id, "host session")?;
+                    validate_non_empty_id(&doc.sftp_session_id, "SFTP session")?;
+                    validate_view_state(&doc.view_state)?;
+                }
+            }
+            DetachedEditorIntent::SelectTab { document_id }
+            | DetachedEditorIntent::CancelSaveApproval { document_id }
+            | DetachedEditorIntent::DiscardChanges { document_id, .. }
+            | DetachedEditorIntent::CloseTab { document_id, .. }
+            | DetachedEditorIntent::CancelConflictRecovery { document_id } => {
+                validate_non_empty_id(document_id, "document")?;
+            }
+            DetachedEditorIntent::ChangeLanguage {
+                document_id,
+                language_id,
+            } => {
+                validate_non_empty_id(document_id, "document")?;
+                validate_non_empty_id(language_id, "language")?;
+            }
+            DetachedEditorIntent::PromoteToEditable {
+                document_id,
+                host_session_id,
+                sftp_session_id,
+            }
+            | DetachedEditorIntent::ApproveSave {
+                document_id,
+                host_session_id,
+                sftp_session_id,
+                ..
+            }
+            | DetachedEditorIntent::ReloadDocument {
+                document_id,
+                host_session_id,
+                sftp_session_id,
+                ..
+            }
+            | DetachedEditorIntent::StartConflictRecovery {
+                document_id,
+                host_session_id,
+                sftp_session_id,
+                ..
+            } => {
+                validate_non_empty_id(document_id, "document")?;
+                validate_non_empty_id(host_session_id, "host session")?;
+                validate_non_empty_id(sftp_session_id, "SFTP session")?;
+            }
+            DetachedEditorIntent::PrepareSave {
+                document_id,
+                host_session_id,
+                sftp_session_id,
+                flush_id,
+                ..
+            } => {
+                validate_non_empty_id(document_id, "document")?;
+                validate_non_empty_id(host_session_id, "host session")?;
+                validate_non_empty_id(sftp_session_id, "SFTP session")?;
+                validate_non_empty_id(flush_id, "flush")?;
+            }
+            DetachedEditorIntent::UpdateConflictRecoveryDraft {
+                document_id,
+                recovery_id,
+                patch,
+            } => {
+                validate_non_empty_id(document_id, "document")?;
+                validate_non_empty_id(recovery_id, "recovery")?;
                 if !patch.is_object() {
                     return Err(AppError::new(
                         ErrorCode::Validation,
@@ -664,22 +812,249 @@ impl DetachedEditorIntentEnvelope {
                 }
                 reject_forbidden_json_keys(patch, 0)?;
             }
-            _ => {}
+            DetachedEditorIntent::ApplyConflictRecovery {
+                document_id,
+                recovery_id,
+                expected_host_session_id,
+                expected_sftp_session_id,
+                expected_remote_document_id,
+                ..
+            } => {
+                validate_non_empty_id(document_id, "document")?;
+                validate_non_empty_id(recovery_id, "recovery")?;
+                if let Some(id) = expected_host_session_id {
+                    validate_non_empty_id(id, "host session")?;
+                }
+                if let Some(id) = expected_sftp_session_id {
+                    validate_non_empty_id(id, "SFTP session")?;
+                }
+                if let Some(id) = expected_remote_document_id {
+                    validate_non_empty_id(id, "remote document")?;
+                }
+            }
+            DetachedEditorIntent::RestoreHistoryVersion {
+                document_id,
+                version_id,
+                expected_host_session_id,
+                expected_sftp_session_id,
+                ..
+            } => {
+                validate_non_empty_id(document_id, "document")?;
+                validate_non_empty_id(version_id, "version")?;
+                if let Some(id) = expected_host_session_id {
+                    validate_non_empty_id(id, "host session")?;
+                }
+                if let Some(id) = expected_sftp_session_id {
+                    validate_non_empty_id(id, "SFTP session")?;
+                }
+            }
+            DetachedEditorIntent::OpenQuickFile { path } => {
+                if path.is_empty() || path.len() > 4_096 || path.contains('\0') {
+                    return Err(AppError::new(
+                        ErrorCode::Validation,
+                        "Invalid quick-open remote file path.",
+                    ));
+                }
+            }
+            DetachedEditorIntent::CancelPendingOpen { request_id } => {
+                validate_non_empty_id(request_id, "pending open request")?;
+            }
+            DetachedEditorIntent::CloseAllHostTabs { .. }
+            | DetachedEditorIntent::DismissError
+            | DetachedEditorIntent::RevealFilesInMain
+            | DetachedEditorIntent::ReportConfirmDialogOpen { .. } => {}
         }
-        let encoded = serde_json::to_vec(self).map_err(|_| {
-            AppError::new(
-                ErrorCode::Validation,
-                "Cannot serialize detached editor intent.",
-            )
-        })?;
-        if encoded.len() > MAX_INTENT_PAYLOAD_BYTES {
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "Detached editor intent payload exceeds safety bound.",
-            ));
-        }
+        ensure_serialized_size_within(
+            self,
+            MAX_INTENT_PAYLOAD_BYTES,
+            "Detached editor intent payload exceeds safety bound.",
+        )?;
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntentRequestBody {
+    envelope: DetachedEditorIntentEnvelope,
+}
+
+pub fn parse_bounded_intent_request(
+    body: &tauri::ipc::InvokeBody,
+) -> Result<DetachedEditorIntentEnvelope, AppError> {
+    match body {
+        tauri::ipc::InvokeBody::Raw(bytes) => {
+            if bytes.len() > MAX_INTENT_PAYLOAD_BYTES {
+                return Err(AppError::new(
+                    ErrorCode::Validation,
+                    "Detached editor intent payload exceeds safety bound.",
+                ));
+            }
+            let parsed: IntentRequestBody = serde_json::from_slice(bytes).map_err(|_| {
+                AppError::new(
+                    ErrorCode::Validation,
+                    "Invalid detached editor intent payload.",
+                )
+            })?;
+            Ok(parsed.envelope)
+        }
+        tauri::ipc::InvokeBody::Json(value) => {
+            ensure_serialized_size_within(
+                value,
+                MAX_INTENT_PAYLOAD_BYTES,
+                "Detached editor intent payload exceeds safety bound.",
+            )?;
+            let parsed: IntentRequestBody =
+                serde_json::from_value(value.clone()).map_err(|_| {
+                    AppError::new(
+                        ErrorCode::Validation,
+                        "Invalid detached editor intent payload.",
+                    )
+                })?;
+            Ok(parsed.envelope)
+        }
+    }
+}
+
+fn validate_intent_against_snapshot(
+    intent: &DetachedEditorIntent,
+    snapshot: &DetachedEditorStateEnvelope,
+) -> Result<(), AppError> {
+    let require_tab = |doc_id: &str| -> Result<&DetachedDocumentTabProjection, AppError> {
+        snapshot
+            .tabs
+            .iter()
+            .find(|tab| tab.id == doc_id)
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::Policy,
+                    "Detached editor intent references a document outside the active snapshot.",
+                )
+            })
+    };
+    let require_tab_session =
+        |doc_id: &str, host_session_id: &str, sftp_session_id: &str| -> Result<(), AppError> {
+            let tab = require_tab(doc_id)?;
+            if tab.host_session_id != host_session_id || tab.sftp_session_id != sftp_session_id {
+                return Err(AppError::new(
+                    ErrorCode::Policy,
+                    "Detached editor intent session tuple does not match the active document.",
+                ));
+            }
+            Ok(())
+        };
+
+    match intent {
+        DetachedEditorIntent::OpenQuickFile { path } => {
+            if !snapshot.can_open_files
+                || !snapshot
+                    .available_files
+                    .iter()
+                    .any(|file| file.path == *path)
+            {
+                return Err(AppError::new(
+                    ErrorCode::Policy,
+                    "Detached editor may only open files listed in the active quick-open snapshot.",
+                ));
+            }
+        }
+        DetachedEditorIntent::SyncDraftBuffer {
+            document_id,
+            host_session_id,
+            sftp_session_id,
+            ..
+        }
+        | DetachedEditorIntent::PromoteToEditable {
+            document_id,
+            host_session_id,
+            sftp_session_id,
+        }
+        | DetachedEditorIntent::PrepareSave {
+            document_id,
+            host_session_id,
+            sftp_session_id,
+            ..
+        }
+        | DetachedEditorIntent::ApproveSave {
+            document_id,
+            host_session_id,
+            sftp_session_id,
+            ..
+        }
+        | DetachedEditorIntent::ReloadDocument {
+            document_id,
+            host_session_id,
+            sftp_session_id,
+            ..
+        }
+        | DetachedEditorIntent::StartConflictRecovery {
+            document_id,
+            host_session_id,
+            sftp_session_id,
+            ..
+        } => {
+            require_tab_session(document_id, host_session_id, sftp_session_id)?;
+        }
+        DetachedEditorIntent::FlushResponse { documents, .. }
+        | DetachedEditorIntent::RequestReattach { documents, .. } => {
+            for doc in documents {
+                require_tab_session(&doc.document_id, &doc.host_session_id, &doc.sftp_session_id)?;
+            }
+        }
+        DetachedEditorIntent::SelectTab { document_id }
+        | DetachedEditorIntent::ChangeLanguage { document_id, .. }
+        | DetachedEditorIntent::CancelSaveApproval { document_id }
+        | DetachedEditorIntent::DiscardChanges { document_id, .. }
+        | DetachedEditorIntent::CloseTab { document_id, .. }
+        | DetachedEditorIntent::UpdateConflictRecoveryDraft { document_id, .. }
+        | DetachedEditorIntent::CancelConflictRecovery { document_id } => {
+            require_tab(document_id)?;
+        }
+        DetachedEditorIntent::ApplyConflictRecovery {
+            document_id,
+            expected_host_session_id,
+            expected_sftp_session_id,
+            ..
+        }
+        | DetachedEditorIntent::RestoreHistoryVersion {
+            document_id,
+            expected_host_session_id,
+            expected_sftp_session_id,
+            ..
+        } => {
+            let tab = require_tab(document_id)?;
+            if expected_host_session_id
+                .as_deref()
+                .is_some_and(|expected| expected != tab.host_session_id)
+                || expected_sftp_session_id
+                    .as_deref()
+                    .is_some_and(|expected| expected != tab.sftp_session_id)
+            {
+                return Err(AppError::new(
+                    ErrorCode::Policy,
+                    "Detached editor intent session tuple does not match the active document.",
+                ));
+            }
+        }
+        DetachedEditorIntent::CancelPendingOpen { request_id } => {
+            if !snapshot
+                .pending_opens
+                .iter()
+                .any(|pending| pending.request_id == *request_id)
+            {
+                return Err(AppError::new(
+                    ErrorCode::Policy,
+                    "Detached editor intent references an unknown pending open request.",
+                ));
+            }
+        }
+        DetachedEditorIntent::ActivationAck { .. }
+        | DetachedEditorIntent::CloseAllHostTabs { .. }
+        | DetachedEditorIntent::DismissError
+        | DetachedEditorIntent::RevealFilesInMain
+        | DetachedEditorIntent::ReportConfirmDialogOpen { .. } => {}
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -787,6 +1162,7 @@ struct EditorWindowState {
     close_requested_epoch: Option<u64>,
     close_authorized_epoch: Option<u64>,
     destroy_authorized: bool,
+    suppressed_destroys: u64,
     latest_snapshot: Option<DetachedEditorStateEnvelope>,
 }
 
@@ -812,6 +1188,7 @@ impl EditorWindowState {
             close_requested_epoch: None,
             close_authorized_epoch: None,
             destroy_authorized: false,
+            suppressed_destroys: 0,
             latest_snapshot: None,
         }
     }
@@ -820,6 +1197,7 @@ impl EditorWindowState {
 #[derive(Clone, Default)]
 pub struct EditorWindowCoordinator {
     state: Arc<Mutex<EditorWindowState>>,
+    window_op_lock: Arc<Mutex<()>>,
 }
 
 impl EditorWindowCoordinator {
@@ -829,6 +1207,7 @@ impl EditorWindowCoordinator {
             state: Arc::new(Mutex::new(EditorWindowState::with_reuse_policy(
                 reuse_policy,
             ))),
+            window_op_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -913,6 +1292,9 @@ impl EditorWindowCoordinator {
                 },
             ))
         } else {
+            if has_existing_window {
+                guard.suppressed_destroys = guard.suppressed_destroys.saturating_add(1);
+            }
             guard.physical_window_present = false;
             guard.window_visible = false;
             guard.renderer_booted = false;
@@ -1053,6 +1435,13 @@ impl EditorWindowCoordinator {
                 "Detached editor intent sequence is stale or duplicated.",
             ));
         }
+        let Some(snapshot) = guard.latest_snapshot.as_ref() else {
+            return Err(AppError::new(
+                ErrorCode::Policy,
+                "Detached editor intent rejected without an active snapshot.",
+            ));
+        };
+        validate_intent_against_snapshot(&envelope.intent, snapshot)?;
         guard.last_intent_seq = envelope.seq;
         Ok(envelope)
     }
@@ -1179,6 +1568,10 @@ impl EditorWindowCoordinator {
         let Ok(mut guard) = self.lock_state() else {
             return None;
         };
+        if guard.suppressed_destroys > 0 {
+            guard.suppressed_destroys -= 1;
+            return None;
+        }
         let epoch = guard.active_epoch;
         let was_logical_active = guard.logical_active;
         let expected = guard.destroy_authorized || guard.close_authorized_epoch == Some(epoch);
@@ -1205,6 +1598,12 @@ pub fn create_or_rebind_editor_window(
     caller_label: &str,
     request: OpenDetachedEditorWindowRequest,
 ) -> Result<OpenDetachedEditorWindowResult, AppError> {
+    let _op_guard = coordinator.window_op_lock.lock().map_err(|_| {
+        AppError::new(
+            ErrorCode::Conflict,
+            "Detached editor window operation lock failed.",
+        )
+    })?;
     let existing_window = app.get_webview_window(EDITOR_WINDOW_LABEL);
     let (epoch, title, action) =
         coordinator.prepare_open(caller_label, request, existing_window.is_some())?;
@@ -1276,8 +1675,11 @@ pub fn create_or_rebind_editor_window(
             })
         }
         OpenWindowAction::CreateNew => {
-            if let Some(leftover) = existing_window {
-                let _ = leftover.destroy();
+            if let Some(leftover) = existing_window
+                && leftover.destroy().is_err()
+                && let Ok(mut guard) = coordinator.lock_state()
+            {
+                guard.suppressed_destroys = guard.suppressed_destroys.saturating_sub(1);
             }
             let builder = WebviewWindowBuilder::new(
                 app,
@@ -1292,7 +1694,9 @@ pub fn create_or_rebind_editor_window(
             .maximizable(true)
             .decorations(true)
             .focused(true)
-            .disable_drag_drop_handler();
+            .disable_drag_drop_handler()
+            .on_navigation(|url| crate::is_allowed_window_navigation(EDITOR_WINDOW_LABEL, url))
+            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
 
             match builder.build() {
                 Ok(win) => {
@@ -1334,6 +1738,12 @@ pub fn close_or_hide_editor_window(
     expected_window_epoch: u64,
     focus_main: Option<bool>,
 ) -> Result<bool, AppError> {
+    let _op_guard = coordinator.window_op_lock.lock().map_err(|_| {
+        AppError::new(
+            ErrorCode::Conflict,
+            "Detached editor window operation lock failed.",
+        )
+    })?;
     let action = coordinator.authorize_close_or_retire(caller_label, expected_window_epoch)?;
     match action {
         CloseWindowAction::NoOp => return Ok(false),
@@ -2115,5 +2525,209 @@ mod tests {
             decoded.tabs[0].baseline_content_sha256.as_deref(),
             Some("a".repeat(64).as_str())
         );
+    }
+
+    #[test]
+    fn enforces_snapshot_scoped_intent_authorization_and_payload_hardening() {
+        let coord = EditorWindowCoordinator::default();
+        let mut initial = sample_envelope("host-a", 1, 1);
+        initial.available_files = vec![DetachedQuickOpenFileProjection {
+            name: "app.conf".into(),
+            display_name: "app.conf".into(),
+            path: "/etc/app.conf".into(),
+            size_bytes: Some("4".into()),
+        }];
+        let (epoch, _, _) = coord
+            .prepare_open(
+                MAIN_WINDOW_LABEL,
+                OpenDetachedEditorWindowRequest {
+                    host_id: "host-a".into(),
+                    host_display_name: "Host A".into(),
+                    initial_state: initial,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(epoch, 1);
+
+        // Off-list OpenQuickFile rejected
+        assert_eq!(
+            coord
+                .validate_and_record_intent(
+                    EDITOR_WINDOW_LABEL,
+                    DetachedEditorIntentEnvelope {
+                        window_epoch: 1,
+                        seq: 1,
+                        intent: DetachedEditorIntent::OpenQuickFile {
+                            path: "/etc/shadow".into(),
+                        },
+                    },
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Policy
+        );
+        // Listed OpenQuickFile accepted
+        assert!(
+            coord
+                .validate_and_record_intent(
+                    EDITOR_WINDOW_LABEL,
+                    DetachedEditorIntentEnvelope {
+                        window_epoch: 1,
+                        seq: 2,
+                        intent: DetachedEditorIntent::OpenQuickFile {
+                            path: "/etc/app.conf".into(),
+                        },
+                    },
+                )
+                .is_ok()
+        );
+        // Unknown document_id on PromoteToEditable rejected
+        assert_eq!(
+            coord
+                .validate_and_record_intent(
+                    EDITOR_WINDOW_LABEL,
+                    DetachedEditorIntentEnvelope {
+                        window_epoch: 1,
+                        seq: 3,
+                        intent: DetachedEditorIntent::PromoteToEditable {
+                            document_id: "doc-evil".into(),
+                            host_session_id: "hs-1".into(),
+                            sftp_session_id: "sftp-1".into(),
+                        },
+                    },
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Policy
+        );
+        // Mismatched sftp_session_id on ApproveSave rejected
+        assert_eq!(
+            coord
+                .validate_and_record_intent(
+                    EDITOR_WINDOW_LABEL,
+                    DetachedEditorIntentEnvelope {
+                        window_epoch: 1,
+                        seq: 4,
+                        intent: DetachedEditorIntent::ApproveSave {
+                            document_id: "doc-1".into(),
+                            host_session_id: "hs-1".into(),
+                            sftp_session_id: "sftp-wrong".into(),
+                            expected_buffer_generation: 2,
+                        },
+                    },
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Policy
+        );
+        // SyncDraftBuffer with private_key in view_state rejected
+        assert_eq!(
+            coord
+                .validate_and_record_intent(
+                    EDITOR_WINDOW_LABEL,
+                    DetachedEditorIntentEnvelope {
+                        window_epoch: 1,
+                        seq: 5,
+                        intent: DetachedEditorIntent::SyncDraftBuffer {
+                            document_id: "doc-1".into(),
+                            host_session_id: "hs-1".into(),
+                            sftp_session_id: "sftp-1".into(),
+                            draft_text_lf: "x".into(),
+                            base_buffer_generation: 2,
+                            can_undo: false,
+                            can_redo: false,
+                            view_state: Some(serde_json::json!({ "private_key": "nope" })),
+                            flush_id: None,
+                        },
+                    },
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Policy
+        );
+        // SyncDraftBuffer with >16-deep view_state rejected
+        let mut deep = serde_json::json!({});
+        for _ in 0..20 {
+            deep = serde_json::json!({ "a": deep });
+        }
+        assert_eq!(
+            coord
+                .validate_and_record_intent(
+                    EDITOR_WINDOW_LABEL,
+                    DetachedEditorIntentEnvelope {
+                        window_epoch: 1,
+                        seq: 6,
+                        intent: DetachedEditorIntent::SyncDraftBuffer {
+                            document_id: "doc-1".into(),
+                            host_session_id: "hs-1".into(),
+                            sftp_session_id: "sftp-1".into(),
+                            draft_text_lf: "x".into(),
+                            base_buffer_generation: 2,
+                            can_undo: false,
+                            can_redo: false,
+                            view_state: Some(deep),
+                            flush_id: None,
+                        },
+                    },
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Validation
+        );
+
+        // Raw intent body > 4 MiB rejected before JSON parsing
+        assert_eq!(
+            parse_bounded_intent_request(&tauri::ipc::InvokeBody::Raw(vec![
+                b'a';
+                MAX_INTENT_PAYLOAD_BYTES
+                    + 1
+            ]))
+            .unwrap_err()
+            .code,
+            ErrorCode::Validation
+        );
+
+        // State envelope view_state_by_doc_id with unknown doc ID rejected
+        let mut unknown_vs = sample_envelope("host-a", 1, 2);
+        unknown_vs
+            .view_state_by_doc_id
+            .insert("doc-other".into(), serde_json::json!({}));
+        assert_eq!(unknown_vs.validate().unwrap_err().code, ErrorCode::Policy);
+
+        // State envelope view_state_by_doc_id > MAX_TABS_PER_ENVELOPE rejected
+        let mut too_many_vs = sample_envelope("host-a", 1, 2);
+        for i in 0..=MAX_TABS_PER_ENVELOPE {
+            too_many_vs
+                .view_state_by_doc_id
+                .insert(format!("doc-{i}"), serde_json::json!({}));
+        }
+        assert_eq!(
+            too_many_vs.validate().unwrap_err().code,
+            ErrorCode::Validation
+        );
+    }
+
+    #[test]
+    fn leftover_window_destroy_does_not_clobber_new_epoch() {
+        let coord = EditorWindowCoordinator::with_reuse_policy(WindowReusePolicy::DestroyOnClose);
+        let (epoch, _, action) = coord
+            .prepare_open(
+                MAIN_WINDOW_LABEL,
+                OpenDetachedEditorWindowRequest {
+                    host_id: "host-a".into(),
+                    host_display_name: "Host A".into(),
+                    initial_state: sample_envelope("host-a", 1, 1),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(epoch, 1);
+        assert_eq!(action, OpenWindowAction::CreateNew);
+
+        // Suppressed destroy from leftover window must NOT wipe epoch 1 or emit DestroyedUnexpectedly
+        assert_eq!(coord.on_editor_destroyed(EDITOR_WINDOW_LABEL), None);
+        let ready = coord.mark_ready(EDITOR_WINDOW_LABEL).unwrap();
+        assert_eq!(ready.window_epoch, 1);
     }
 }

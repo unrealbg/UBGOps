@@ -36,10 +36,7 @@ export function inspectUpdaterSignature(bytes, artifactBasename, productVersion)
   if (lines.length !== 4 || lines[0] !== 'untrusted comment: signature from tauri secret key')
     fail('updater signature has malformed minisign lines');
   const signedBytes = canonicalBase64(lines[1], 'minisign signature');
-  if (
-    signedBytes.length !== 74 ||
-    !['Ed', 'ED'].includes(signedBytes.toString('ascii', 0, 2))
-  ) {
+  if (signedBytes.length !== 74 || signedBytes.toString('ascii', 0, 2) !== 'ED') {
     fail('updater signature has invalid minisign signature bytes');
   }
   const trusted = /^trusted comment: timestamp:([0-9]{1,16})\tfile:([^\t]+)\tversion:([^\t]+)$/.exec(

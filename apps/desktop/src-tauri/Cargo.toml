@@ -20,7 +20,7 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
 tracing-appender = "0.2.4"
 tokio.workspace = true
 tauri-plugin-clipboard-manager = "=2.3.2"
-tauri-plugin-updater = { version = "=2.13.1" }
+tauri-plugin-updater = { version = "=2.13.1", default-features = false, features = ["rustls-tls"] }
 base64 = { version = "=0.22.1" }
 minisign-verify = { version = "=0.2.5" }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "stream"] }
@@ -32,6 +32,9 @@ serde_json.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[features]
+isolated-test-profile = []
 
 [lints]
 workspace = true

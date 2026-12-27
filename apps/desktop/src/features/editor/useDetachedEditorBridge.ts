@@ -1025,7 +1025,11 @@ export function useDetachedEditorBridge({
           break;
         }
         case 'openQuickFile': {
-          if (ctx?.sftp && ctx.canMutateEditor) {
+          if (
+            ctx?.sftp &&
+            ctx.canMutateEditor &&
+            ctx.availableFiles.some((file) => file.path === intent.path)
+          ) {
             await reg.openDocument(ctx.sftp, intent.path);
           }
           break;

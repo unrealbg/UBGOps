@@ -36,6 +36,7 @@ pub(crate) const PHASE_VERIFYING: u8 = 1;
 pub(crate) struct PendingAnnouncement {
     pub(crate) version: String,
     pub(crate) url: Url,
+    pub(crate) expected_file: String,
     pub(crate) signature: String,
 }
 
@@ -46,11 +47,12 @@ impl PendingAnnouncement {
         signature: String,
     ) -> Result<Self, DownloadFailure> {
         validate_version(&version)?;
-        validate_initial_url(&url)?;
+        let expected_file = validate_initial_url(&url, &version)?;
         decode_signature(&signature)?;
         Ok(Self {
             version,
             url,
+            expected_file,
             signature,
         })
     }
@@ -109,7 +111,7 @@ async fn download_and_verify(
     phase: Arc<AtomicU8>,
     encoded_public_key: &str,
 ) -> Result<Vec<u8>, DownloadFailure> {
-    validate_initial_url(&announcement.url)?;
+    validate_initial_url(&announcement.url, &announcement.version)?;
     let public_key = decode_public_key(encoded_public_key)?;
     let signature = decode_signature(&announcement.signature)?;
     let verifier = public_key
@@ -141,7 +143,11 @@ async fn download_and_verify(
 
     phase.store(PHASE_VERIFYING, Ordering::Release);
     let (bytes, trusted_comment) = collector.finish(&signature)?;
-    verify_signed_version(trusted_comment, &announcement.version)?;
+    verify_signed_metadata(
+        trusted_comment,
+        &announcement.version,
+        &announcement.expected_file,
+    )?;
     Ok(bytes)
 }
 
@@ -161,7 +167,7 @@ fn validate_status(status: StatusCode) -> Result<(), DownloadFailure> {
     }
 }
 
-fn redirect_policy() -> redirect::Policy {
+pub(crate) fn redirect_policy() -> redirect::Policy {
     redirect::Policy::custom(|attempt| {
         if validate_redirect_attempt(attempt.previous().len(), attempt.url()).is_err() {
             return attempt.error("UBGOps updater redirect rejected");
@@ -189,15 +195,26 @@ fn validate_common_url(url: &Url) -> Result<&str, DownloadFailure> {
     url.host_str().ok_or(DownloadFailure::Download)
 }
 
-fn validate_initial_url(url: &Url) -> Result<(), DownloadFailure> {
+fn validate_initial_url(url: &Url, expected_version: &str) -> Result<String, DownloadFailure> {
     let host = validate_common_url(url)?;
     if host != INITIAL_HOST
-        || !url.path().starts_with(INITIAL_PATH_PREFIX)
-        || url.path().len() <= INITIAL_PATH_PREFIX.len()
+        || url.query().is_some()
+        || url.as_str().contains('%')
+        || url.as_str().contains('\\')
     {
         return Err(DownloadFailure::Download);
     }
-    Ok(())
+    let clean_version = expected_version
+        .strip_prefix('v')
+        .unwrap_or(expected_version);
+    let expected_prefix = format!("{INITIAL_PATH_PREFIX}v{clean_version}/");
+    let Some(filename) = url.path().strip_prefix(&expected_prefix) else {
+        return Err(DownloadFailure::Download);
+    };
+    if filename.is_empty() || filename.contains('/') || filename == "." || filename == ".." {
+        return Err(DownloadFailure::Download);
+    }
+    Ok(filename.to_owned())
 }
 
 fn validate_redirect_url(url: &Url) -> Result<(), DownloadFailure> {
@@ -214,10 +231,14 @@ fn validate_version(version: &str) -> Result<(), DownloadFailure> {
         || version.len() > MAX_VERSION_BYTES
         || version.chars().any(char::is_control)
     {
-        Err(DownloadFailure::Verification)
-    } else {
-        Ok(())
+        return Err(DownloadFailure::Verification);
     }
+    let parsed = Version::parse(version.strip_prefix('v').unwrap_or(version))
+        .map_err(|_| DownloadFailure::Verification)?;
+    if !parsed.pre.is_empty() || !parsed.build.is_empty() {
+        return Err(DownloadFailure::Verification);
+    }
+    Ok(())
 }
 
 fn decode_public_key(encoded: &str) -> Result<PublicKey, DownloadFailure> {
@@ -245,30 +266,46 @@ fn decode_signature(encoded: &str) -> Result<Signature, DownloadFailure> {
     Signature::decode(text).map_err(|_| DownloadFailure::Verification)
 }
 
-fn verify_signed_version(
+fn verify_signed_metadata(
     trusted_comment: &str,
     announced_version: &str,
+    expected_file: &str,
 ) -> Result<(), DownloadFailure> {
     let mut signed_version = None;
+    let mut signed_file = None;
     for field in trusted_comment.split('\t') {
         if let Some(value) = field.strip_prefix("version:")
             && (value.is_empty() || signed_version.replace(value).is_some())
         {
             return Err(DownloadFailure::Verification);
         }
+        if let Some(value) = field.strip_prefix("file:")
+            && (value.is_empty() || signed_file.replace(value).is_some())
+        {
+            return Err(DownloadFailure::Verification);
+        }
     }
     let signed_version = signed_version.ok_or(DownloadFailure::Verification)?;
-    let signed_semver = Version::parse(signed_version.strip_prefix('v').unwrap_or(signed_version));
+    let signed_file = signed_file.ok_or(DownloadFailure::Verification)?;
+    if expected_file.is_empty() || signed_file != expected_file {
+        return Err(DownloadFailure::Verification);
+    }
+    let signed_semver = Version::parse(signed_version.strip_prefix('v').unwrap_or(signed_version))
+        .map_err(|_| DownloadFailure::Verification)?;
     let announced_semver = Version::parse(
         announced_version
             .strip_prefix('v')
             .unwrap_or(announced_version),
-    );
-    let matches = match (signed_semver, announced_semver) {
-        (Ok(signed), Ok(announced)) => signed == announced,
-        _ => signed_version == announced_version,
-    };
-    if matches {
+    )
+    .map_err(|_| DownloadFailure::Verification)?;
+    if !signed_semver.pre.is_empty()
+        || !signed_semver.build.is_empty()
+        || !announced_semver.pre.is_empty()
+        || !announced_semver.build.is_empty()
+    {
+        return Err(DownloadFailure::Verification);
+    }
+    if signed_semver == announced_semver {
         Ok(())
     } else {
         Err(DownloadFailure::Verification)
@@ -355,6 +392,16 @@ mod tests {
         signature: &str,
         announced: &str,
     ) -> Result<Vec<u8>, DownloadFailure> {
+        verify_fixture_with_file(bytes, key, signature, announced, "artifact.bin")
+    }
+
+    fn verify_fixture_with_file(
+        bytes: &[u8],
+        key: &str,
+        signature: &str,
+        announced: &str,
+        expected_file: &str,
+    ) -> Result<Vec<u8>, DownloadFailure> {
         let public_key = decode_public_key(key)?;
         let signature = decode_signature(signature)?;
         let verifier = public_key
@@ -363,7 +410,7 @@ mod tests {
         let mut collector = BoundedCollector::new(verifier, None, MAX_ARTIFACT_BYTES)?;
         collector.accept(bytes)?;
         let (bytes, comment) = collector.finish(&signature)?;
-        verify_signed_version(comment, announced)?;
+        verify_signed_metadata(comment, announced, expected_file)?;
         Ok(bytes)
     }
 
@@ -418,52 +465,60 @@ mod tests {
     }
 
     #[test]
-    fn signed_version_is_required_unique_and_exact_when_not_semver() {
-        assert!(verify_signed_version("timestamp:1\tfile:a", "1.2.3").is_err());
-        assert!(verify_signed_version("version:1.2.3\tversion:1.2.3", "1.2.3").is_err());
-        assert!(verify_signed_version("version:1.2.4", "1.2.3").is_err());
-        assert!(verify_signed_version("version:v1.2.3", "1.2.3").is_ok());
-        assert!(verify_signed_version("version:vv1.2.3", "1.2.3").is_err());
-        assert!(verify_signed_version("version:release-one", "release-one").is_ok());
-        assert!(verify_signed_version("version:release-one", "release-two").is_err());
+    fn signed_version_and_file_are_required_unique_and_reject_prereleases() {
+        assert!(verify_signed_metadata("timestamp:1\tfile:a", "1.2.3", "a").is_err());
+        assert!(verify_signed_metadata("timestamp:1\tversion:1.2.3", "1.2.3", "a").is_err());
+        assert!(
+            verify_signed_metadata("version:1.2.3\tversion:1.2.3\tfile:a", "1.2.3", "a").is_err()
+        );
+        assert!(verify_signed_metadata("version:1.2.3\tfile:a\tfile:a", "1.2.3", "a").is_err());
+        assert!(verify_signed_metadata("version:1.2.3\tfile:other.exe", "1.2.3", "a").is_err());
+        assert!(verify_signed_metadata("version:1.2.4\tfile:a", "1.2.3", "a").is_err());
+        assert!(verify_signed_metadata("version:v1.2.3\tfile:a", "1.2.3", "a").is_ok());
+        assert!(verify_signed_metadata("version:vv1.2.3\tfile:a", "1.2.3", "a").is_err());
+        assert!(verify_signed_metadata("version:1.2.3-rc.1\tfile:a", "1.2.3-rc.1", "a").is_err());
+        assert!(verify_signed_metadata("version:1.2.3+meta\tfile:a", "1.2.3+meta", "a").is_err());
+        assert!(validate_version("0.2.1-rc.1").is_err());
+        assert!(validate_version("0.2.1+build.1").is_err());
+        assert!(validate_version("0.2.1").is_ok());
+        assert_eq!(
+            verify_fixture_with_file(
+                TEST_ARTIFACT,
+                TEST_PUBLIC_KEY,
+                TEST_SIGNATURE,
+                "1.2.3",
+                "other.bin"
+            ),
+            Err(DownloadFailure::Verification)
+        );
     }
 
     #[test]
     fn initial_and_redirect_url_policy_is_fixed() {
-        assert!(
-            validate_initial_url(&url(
-                "https://github.com/unrealbg/UBGOps/releases/download/v1/UBGOps.exe"
-            ))
-            .is_ok()
+        assert_eq!(
+            validate_initial_url(
+                &url("https://github.com/unrealbg/UBGOps/releases/download/v1.0.0/UBGOps.exe"),
+                "1.0.0",
+            )
+            .unwrap(),
+            "UBGOps.exe"
         );
-        assert!(
-            validate_initial_url(&url(
-                "http://github.com/unrealbg/UBGOps/releases/download/v1/a"
-            ))
-            .is_err()
-        );
-        assert!(
-            validate_initial_url(&url(
-                "https://example.com/unrealbg/UBGOps/releases/download/v1/a"
-            ))
-            .is_err()
-        );
-        assert!(
-            validate_initial_url(&url("https://github.com/other/repo/releases/download/v1/a"))
-                .is_err()
-        );
-        assert!(
-            validate_initial_url(&url(
-                "https://user@github.com/unrealbg/UBGOps/releases/download/v1/a"
-            ))
-            .is_err()
-        );
-        assert!(
-            validate_initial_url(&url(
-                "https://github.com/unrealbg/UBGOps/releases/download/v1/a#fragment"
-            ))
-            .is_err()
-        );
+        for bad in [
+            "http://github.com/unrealbg/UBGOps/releases/download/v1.0.0/a",
+            "https://example.com/unrealbg/UBGOps/releases/download/v1.0.0/a",
+            "https://github.com/other/repo/releases/download/v1.0.0/a",
+            "https://user@github.com/unrealbg/UBGOps/releases/download/v1.0.0/a",
+            "https://github.com/unrealbg/UBGOps/releases/download/v1.0.0/a#fragment",
+            "https://github.com/unrealbg/UBGOps/releases/download/v1.0.0/a?x=1",
+            "https://github.com/unrealbg/UBGOps/releases/download/v1.0.0/a%2fb",
+            "https://github.com/unrealbg/UBGOps/releases/download/v0.1.0/UBGOps.exe",
+            "https://github.com/unrealbg/UBGOps/releases/download/v1.0.0/sub/UBGOps.exe",
+        ] {
+            assert!(
+                validate_initial_url(&url(bad), "1.0.0").is_err(),
+                "expected rejection for {bad}"
+            );
+        }
         assert!(
             validate_redirect_url(&url("https://release-assets.githubusercontent.com/a")).is_ok()
         );

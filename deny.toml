@@ -2,12 +2,6 @@
 version = 2
 yanked = "deny"
 ignore = [
-  { id = "RUSTSEC-2026-0367", reason = "zip 4.6.1 transitive via pinned tauri-plugin-updater 2.13.1; updater archives are Minisign-verified before extraction" },
-  { id = "RUSTSEC-2026-0368", reason = "zip 4.6.1 transitive via pinned tauri-plugin-updater 2.13.1; updater archives are Minisign-verified before extraction" },
-  { id = "RUSTSEC-2026-0369", reason = "zip 4.6.1 transitive via pinned tauri-plugin-updater 2.13.1; updater archives are Minisign-verified before extraction" },
-  { id = "RUSTSEC-2026-0429", reason = "zip 4.6.1 transitive via pinned tauri-plugin-updater 2.13.1; updater archives are Minisign-verified before extraction" },
-  { id = "RUSTSEC-2026-0545", reason = "zip 4.6.1 transitive via pinned tauri-plugin-updater 2.13.1; updater archives are Minisign-verified before extraction" },
-  { id = "RUSTSEC-2026-0548", reason = "zip 4.6.1 transitive via pinned tauri-plugin-updater 2.13.1; updater archives are Minisign-verified before extraction" },
   { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.46 unmaintained; transitive via russh-sftp 3.0.0" },
   { id = "RUSTSEC-2026-0495", reason = "russh 0.63.3 affects SSH agent server only; UBGOps is an agentless SSH client" },
   { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys 0.38.2 via rusqlite 0.40.2; local-only SQLite vault/metadata, rusqlite 0.44 breaking bump deferred to follow-up" },
