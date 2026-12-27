@@ -1206,7 +1206,7 @@ impl FilePlanStore {
                 let stat = client.stat(remote_path).await?;
                 validate_child_name(&stat.name)?;
                 validate_windows_file_name(&stat.name)?;
-                if !top_level_lower.insert(stat.name.to_ascii_lowercase()) {
+                if !top_level_lower.insert(stat.name.to_lowercase()) {
                     return Err(AppError::new(
                         ErrorCode::Conflict,
                         "Selected entries collide case-insensitively on Windows.",
@@ -1233,7 +1233,11 @@ impl FilePlanStore {
                         let identity = client.identity(remote_path).await?.ok_or_else(|| {
                             AppError::new(ErrorCode::NotFound, "The remote file no longer exists.")
                         })?;
-                        let size = identity.size.unwrap_or(0);
+                        let size = identity.size.ok_or_else(|| {
+                            policy_error(
+                                "Remote file size is required for bounded folder downloads.",
+                            )
+                        })?;
                         total_bytes = total_bytes
                             .checked_add(size)
                             .ok_or_else(|| policy_error("The folder total size overflowed."))?;
@@ -1297,7 +1301,7 @@ impl FilePlanStore {
                                 validate_child_name(&child.name)?;
                                 validate_windows_file_name(&child.name)?;
                                 validate_remote_path(&child.path)?;
-                                if !seen_lower.insert(child.name.to_ascii_lowercase()) {
+                                if !seen_lower.insert(child.name.to_lowercase()) {
                                     return Err(AppError::new(
                                         ErrorCode::Conflict,
                                         "Remote directory contains names that collide case-insensitively on Windows.",
@@ -1336,7 +1340,11 @@ impl FilePlanStore {
                                         }
                                         let identity =
                                             remote_entry_identity(client.as_ref(), &child).await?;
-                                        let size = identity.size.unwrap_or(0);
+                                        let size = identity.size.ok_or_else(|| {
+                                            policy_error(
+                                                "Remote file size is required for bounded folder downloads.",
+                                            )
+                                        })?;
                                         total_bytes = total_bytes.checked_add(size).ok_or_else(
                                             || policy_error("The folder total size overflowed."),
                                         )?;
@@ -1470,13 +1478,27 @@ impl FilePlanStore {
         }
         let mut planned = Vec::with_capacity(sources.len());
         let mut items = Vec::with_capacity(sources.len());
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut taken_remote: HashSet<String> = HashSet::new();
         for source in sources {
             validate_local_source(&source)?;
             validate_child_name(&source.display_name)?;
+            if !seen_names.insert(source.display_name.clone()) {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "Selected files contain duplicate names in the same upload batch.",
+                ));
+            }
             let base = join_remote(remote_directory, &source.display_name)?;
             let existing = client.identity(&base).await?;
             let has_conflict = existing.is_some();
             let (destination, action, planned_action) = match (existing, policy) {
+                (None, _) if taken_remote.contains(&base) => {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "Selected files collide with a planned upload destination.",
+                    ));
+                }
                 (None, _) if supports(&client.info(), "hardlink@openssh.com", "1") => (
                     base,
                     DestinationAction::CreateNew,
@@ -1513,9 +1535,13 @@ impl FilePlanStore {
                             "Safe Keep both finalization requires hardlink@openssh.com v1.",
                         ));
                     }
-                    let candidate =
-                        keep_both_remote(client.as_ref(), remote_directory, &source.display_name)
-                            .await?;
+                    let candidate = keep_both_remote_avoiding(
+                        client.as_ref(),
+                        remote_directory,
+                        &source.display_name,
+                        &taken_remote,
+                    )
+                    .await?;
                     (
                         candidate,
                         DestinationAction::CreateNew,
@@ -1523,6 +1549,7 @@ impl FilePlanStore {
                     )
                 }
             };
+            taken_remote.insert(destination.clone());
             items.push(FilePlanItem {
                 source_display: display_name(&source.display_name),
                 destination_display: display_name(&destination),
@@ -1562,17 +1589,32 @@ impl FilePlanStore {
         }
         let mut planned = Vec::with_capacity(remote_paths.len());
         let mut items = Vec::with_capacity(remote_paths.len());
+        let mut seen_names_lower: HashSet<String> = HashSet::new();
+        let mut taken_lower: HashSet<String> = HashSet::new();
         for path in remote_paths {
             let entry = client.stat(&path).await?;
             if entry.kind != RemoteEntryKind::File {
                 return Err(policy_error("Only regular files can be downloaded."));
             }
             validate_windows_file_name(&entry.name)?;
+            let entry_name_lower = entry.name.to_lowercase();
+            if !seen_names_lower.insert(entry_name_lower.clone()) {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "Selected files collide case-insensitively on Windows.",
+                ));
+            }
             validate_local_directory_handle(&local_directory)?;
             let mut destination = local_directory.path.join(&entry.name);
             let existing = local_identity(&destination)?;
             let has_conflict = existing.is_some();
             let (action, planned_action) = match (existing, policy) {
+                (None, _) if taken_lower.contains(&entry_name_lower) => {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "Selected files collide with a planned local destination.",
+                    ));
+                }
                 (None, _) => (
                     DestinationAction::CreateNew,
                     PlannedDestinationAction::CreateNew,
@@ -1585,7 +1627,8 @@ impl FilePlanStore {
                     PlannedDestinationAction::ReplaceExisting,
                 ),
                 (Some(_), ConflictPolicy::KeepBoth) => {
-                    destination = keep_both_local(&local_directory.path, &entry.name)?;
+                    destination =
+                        keep_both_local_avoiding(&local_directory.path, &entry.name, &taken_lower)?;
                     (
                         DestinationAction::CreateNew,
                         PlannedDestinationAction::KeepBoth,
@@ -1595,6 +1638,13 @@ impl FilePlanStore {
             let identity = client.identity(&path).await?.ok_or_else(|| {
                 AppError::new(ErrorCode::NotFound, "The remote source no longer exists.")
             })?;
+            let final_name = destination
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or_else(|| policy_error("The local filename is unavailable."))?
+                .to_owned();
+            validate_windows_file_name(&final_name)?;
+            taken_lower.insert(final_name.to_lowercase());
             items.push(FilePlanItem {
                 source_display: entry.display_name,
                 destination_display: display_name(&destination.to_string_lossy()),
@@ -1610,11 +1660,7 @@ impl FilePlanStore {
                     identity,
                 },
                 destination: local_directory.clone(),
-                file_name: destination
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .ok_or_else(|| policy_error("The local filename is unavailable."))?
-                    .to_owned(),
+                file_name: final_name,
                 action,
             });
         }
@@ -2295,10 +2341,13 @@ fn check_local_download_conflicts(
     AppError,
 > {
     validate_local_directory_handle(local_root)?;
+    let lower_segs =
+        |segs: &[String]| -> Vec<String> { segs.iter().map(|s| s.to_lowercase()).collect() };
     let mut existing_local_dirs: HashSet<Vec<String>> = HashSet::new();
     for dir_segs in directories {
+        let dir_key = lower_segs(dir_segs);
         let parent_exists =
-            dir_segs.len() == 1 || existing_local_dirs.contains(&dir_segs[..dir_segs.len() - 1]);
+            dir_segs.len() == 1 || existing_local_dirs.contains(&dir_key[..dir_key.len() - 1]);
         if !parent_exists {
             continue;
         }
@@ -2316,7 +2365,7 @@ fn check_local_download_conflicts(
                         "A local file already exists where a directory is planned.",
                     ));
                 }
-                existing_local_dirs.insert(dir_segs.clone());
+                existing_local_dirs.insert(dir_key);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {
@@ -2336,7 +2385,8 @@ fn check_local_download_conflicts(
     let mut preview_conflicts: Vec<FilePlanItem> = Vec::new();
 
     for (remote, rel_dir_segs, file_name, rel_display, size) in raw_files {
-        let parent_exists = rel_dir_segs.is_empty() || existing_local_dirs.contains(&rel_dir_segs);
+        let dir_key = lower_segs(&rel_dir_segs);
+        let parent_exists = rel_dir_segs.is_empty() || existing_local_dirs.contains(&dir_key);
         let local_parent = join_local_segments(&local_root.path, &rel_dir_segs);
         let local_target = local_parent.join(&file_name);
         let existing = if parent_exists {
@@ -2365,8 +2415,14 @@ fn check_local_download_conflicts(
         } else {
             None
         };
-        let used_lower = planned_local_names.entry(rel_dir_segs.clone()).or_default();
+        let used_lower = planned_local_names.entry(dir_key).or_default();
         let (final_name, action, planned_action, has_conflict) = match (existing, policy) {
+            (None, _) if used_lower.contains(&file_name.to_lowercase()) => {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "A planned Keep both name collides with another file in the folder download.",
+                ));
+            }
             (None, _) => (
                 file_name,
                 DestinationAction::CreateNew,
@@ -2400,7 +2456,7 @@ fn check_local_download_conflicts(
                 true,
             ),
         };
-        used_lower.insert(final_name.to_ascii_lowercase());
+        used_lower.insert(final_name.to_lowercase());
         if has_conflict {
             conflict_count = conflict_count.saturating_add(1);
             if matches!(action, DestinationAction::Skip) {
@@ -2499,38 +2555,86 @@ fn keep_both_local_avoiding(
     let (stem, extension) = split_name(name);
     for number in 1..=1_000 {
         let cand_name = format!("{stem} ({number}){extension}");
+        validate_windows_file_name(&cand_name)?;
         let candidate = directory.join(&cand_name);
-        if !taken_lower.contains(&cand_name.to_ascii_lowercase()) && !candidate.exists() {
+        if !taken_lower.contains(&cand_name.to_lowercase())
+            && matches!(
+                std::fs::symlink_metadata(&candidate),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        {
             return Ok(candidate);
         }
     }
     Err(policy_error("No available Keep both name was found."))
 }
 
-async fn keep_both_remote(
-    client: &dyn SftpClient,
-    directory: &str,
-    name: &str,
-) -> Result<String, AppError> {
-    let (stem, extension) = split_name(name);
-    for number in 1..=1_000 {
-        let candidate = join_remote(directory, &format!("{stem} ({number}){extension}"))?;
-        if client.identity(&candidate).await?.is_none() {
-            return Ok(candidate);
-        }
-    }
-    Err(policy_error("No available Keep both name was found."))
-}
-
+#[cfg(test)]
 fn keep_both_local(directory: &std::path::Path, name: &str) -> Result<PathBuf, AppError> {
-    let (stem, extension) = split_name(name);
-    for number in 1..=1_000 {
-        let candidate = directory.join(format!("{stem} ({number}){extension}"));
-        if !candidate.exists() {
-            return Ok(candidate);
+    let taken = HashSet::new();
+    keep_both_local_avoiding(directory, name, &taken)
+}
+
+pub fn validate_local_path_syntax(path: &std::path::Path) -> Result<(), AppError> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(policy_error("The local path must be absolute."));
+    }
+    for component in path.components() {
+        match component {
+            Component::ParentDir | Component::CurDir => {
+                return Err(policy_error(
+                    "The local path must not contain '.' or '..' segments.",
+                ));
+            }
+            Component::Prefix(prefix) => {
+                #[cfg(windows)]
+                {
+                    use std::path::Prefix;
+                    match prefix.kind() {
+                        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                        Prefix::UNC(..)
+                        | Prefix::VerbatimUNC(..)
+                        | Prefix::DeviceNS(_)
+                        | Prefix::Verbatim(_) => {
+                            return Err(policy_error(
+                                "Network UNC, device namespace, and non-disk verbatim paths are not allowed.",
+                            ));
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = prefix;
+                }
+            }
+            Component::RootDir => {}
+            Component::Normal(segment) => {
+                if segment.as_encoded_bytes().contains(&0) {
+                    return Err(policy_error("The local path contains a NUL byte."));
+                }
+                #[cfg(windows)]
+                {
+                    let Some(text) = segment.to_str() else {
+                        return Err(policy_error(
+                            "The local path contains invalid UTF-16 characters.",
+                        ));
+                    };
+                    if text.contains(':') {
+                        return Err(policy_error(
+                            "Windows alternate data streams are not allowed in local paths.",
+                        ));
+                    }
+                    if crate::path::is_reserved_windows_device_name(text) {
+                        return Err(policy_error(
+                            "Windows reserved device names are not allowed in local paths.",
+                        ));
+                    }
+                }
+            }
         }
     }
-    Err(policy_error("No available Keep both name was found."))
+    Ok(())
 }
 
 fn split_name(name: &str) -> (&str, &str) {
@@ -2541,6 +2645,7 @@ fn split_name(name: &str) -> (&str, &str) {
 }
 
 pub fn local_identity(path: &std::path::Path) -> Result<Option<LocalIdentity>, AppError> {
+    validate_local_path_syntax(path)?;
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.file_type().is_file() || is_reparse(&metadata) {
@@ -2568,6 +2673,7 @@ pub fn local_identity(path: &std::path::Path) -> Result<Option<LocalIdentity>, A
 }
 
 pub fn validate_local_directory(path: &std::path::Path) -> Result<(), AppError> {
+    validate_local_path_syntax(path)?;
     for component in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         if component.as_os_str().is_empty() {
             continue;
@@ -2595,18 +2701,21 @@ pub fn validate_local_directory(path: &std::path::Path) -> Result<(), AppError> 
     Ok(())
 }
 
-pub fn open_local_source(path: PathBuf, display_name: String) -> Result<LocalItem, AppError> {
+pub fn open_verified_local_file(
+    path: &std::path::Path,
+) -> Result<(File, std::fs::Metadata), AppError> {
+    validate_local_path_syntax(path)?;
     if let Some(parent) = path.parent() {
         validate_local_directory(parent)?;
     }
-    let path_metadata = std::fs::symlink_metadata(&path)
+    let path_metadata = std::fs::symlink_metadata(path)
         .map_err(|_| local_access_error("A selected local file is unavailable."))?;
     if !path_metadata.file_type().is_file() || is_reparse(&path_metadata) {
         return Err(local_access_error(
             "Uploads accept only regular non-reparse files.",
         ));
     }
-    let handle = open_source_handle(&path)?;
+    let handle = open_source_handle(path)?;
     let handle_metadata = handle
         .metadata()
         .map_err(|_| local_access_error("A selected local file identity is unavailable."))?;
@@ -2616,15 +2725,24 @@ pub fn open_local_source(path: PathBuf, display_name: String) -> Result<LocalIte
         ));
     }
     let identity = handle_identity(&handle, &handle_metadata)?;
-    let path_handle = open_file_identity_handle(&path)?;
+    let path_handle = open_file_identity_handle(path)?;
     let path_handle_metadata = path_handle
         .metadata()
         .map_err(|_| local_access_error("A selected local file identity is unavailable."))?;
-    if identity != handle_identity(&path_handle, &path_handle_metadata)? {
+    if !path_handle_metadata.file_type().is_file()
+        || is_reparse(&path_handle_metadata)
+        || identity != handle_identity(&path_handle, &path_handle_metadata)?
+    {
         return Err(local_access_error(
             "The selected local file changed while it was opened.",
         ));
     }
+    Ok((handle, handle_metadata))
+}
+
+pub fn open_local_source(path: PathBuf, display_name: String) -> Result<LocalItem, AppError> {
+    let (handle, handle_metadata) = open_verified_local_file(&path)?;
+    let identity = handle_identity(&handle, &handle_metadata)?;
     Ok(LocalItem {
         path,
         display_name,
@@ -2636,16 +2754,27 @@ pub fn open_local_source(path: PathBuf, display_name: String) -> Result<LocalIte
 }
 
 pub fn open_local_directory(path: PathBuf) -> Result<LocalDirectory, AppError> {
+    validate_local_path_syntax(&path)?;
     validate_local_directory(&path)?;
     let handle = open_directory_handle(&path)?;
     let handle_metadata = handle
         .metadata()
         .map_err(|_| local_access_error("The selected directory identity is unavailable."))?;
+    if !handle_metadata.file_type().is_dir() || is_reparse(&handle_metadata) {
+        return Err(policy_error(
+            "The selected local directory is a symlink, reparse point, or not a directory.",
+        ));
+    }
     let identity = handle_identity(&handle, &handle_metadata)?;
     let path_handle = open_directory_handle(&path)?;
     let path_metadata = path_handle
         .metadata()
         .map_err(|_| local_access_error("The selected directory identity is unavailable."))?;
+    if !path_metadata.file_type().is_dir() || is_reparse(&path_metadata) {
+        return Err(policy_error(
+            "The selected local directory is a symlink, reparse point, or not a directory.",
+        ));
+    }
     let path_identity = handle_identity(&path_handle, &path_metadata)?;
     if identity != path_identity {
         return Err(local_access_error(
@@ -2699,11 +2828,21 @@ pub fn validate_local_directory_handle(directory: &LocalDirectory) -> Result<(),
     let path_metadata = path_handle
         .metadata()
         .map_err(|_| local_access_error("The selected local directory is unavailable."))?;
+    if !path_metadata.file_type().is_dir() || is_reparse(&path_metadata) {
+        return Err(policy_error(
+            "The selected local directory changed to a symlink, reparse point, or non-directory.",
+        ));
+    }
     let path_identity = handle_identity(&path_handle, &path_metadata)?;
     let selected_metadata = directory
         .handle
         .metadata()
         .map_err(|_| local_access_error("The selected directory handle is unavailable."))?;
+    if !selected_metadata.file_type().is_dir() || is_reparse(&selected_metadata) {
+        return Err(policy_error(
+            "The selected local directory handle is no longer a regular directory.",
+        ));
+    }
     let selected_identity = handle_identity(&directory.handle, &selected_metadata)?;
     if !same_local_object(&path_identity, &directory.identity)
         || !same_local_object(&selected_identity, &directory.identity)
@@ -2751,8 +2890,63 @@ fn handle_identity(
     })
 }
 
+#[cfg(unix)]
+mod unix_open_flags {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x"
+        )
+    ))]
+    pub const O_NONBLOCK: i32 = 0x800;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x"
+        )
+    ))]
+    pub const O_DIRECTORY: i32 = 0x10000;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x"
+        )
+    ))]
+    pub const O_NOFOLLOW: i32 = 0x20000;
+
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    pub const O_NONBLOCK: i32 = 0x800;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    pub const O_DIRECTORY: i32 = 0x4000;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    pub const O_NOFOLLOW: i32 = 0x8000;
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub const O_DIRECTORY: i32 = 0x0010_0000;
+
+    #[cfg(target_os = "freebsd")]
+    pub const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(target_os = "freebsd")]
+    pub const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(target_os = "freebsd")]
+    pub const O_DIRECTORY: i32 = 0x0002_0000;
+}
+
 #[cfg(windows)]
-fn open_directory_handle(path: &std::path::Path) -> Result<File, AppError> {
+pub(crate) fn open_directory_handle(path: &std::path::Path) -> Result<File, AppError> {
     use std::os::windows::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
@@ -2761,8 +2955,21 @@ fn open_directory_handle(path: &std::path::Path) -> Result<File, AppError> {
         .open(path)
         .map_err(|_| local_access_error("The selected directory could not be opened safely."))
 }
-#[cfg(not(windows))]
-fn open_directory_handle(path: &std::path::Path) -> Result<File, AppError> {
+#[cfg(unix)]
+pub(crate) fn open_directory_handle(path: &std::path::Path) -> Result<File, AppError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            unix_open_flags::O_NOFOLLOW
+                | unix_open_flags::O_NONBLOCK
+                | unix_open_flags::O_DIRECTORY,
+        )
+        .open(path)
+        .map_err(|_| local_access_error("The selected directory could not be opened safely."))
+}
+#[cfg(all(not(windows), not(unix)))]
+pub(crate) fn open_directory_handle(path: &std::path::Path) -> Result<File, AppError> {
     File::open(path)
         .map_err(|_| local_access_error("The selected directory could not be opened safely."))
 }
@@ -2788,12 +2995,30 @@ fn open_file_identity_handle(path: &std::path::Path) -> Result<File, AppError> {
         .open(path)
         .map_err(|_| local_access_error("The local filesystem object could not be identified."))
 }
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn open_file_identity_handle(path: &std::path::Path) -> Result<File, AppError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(unix_open_flags::O_NOFOLLOW | unix_open_flags::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| local_access_error("The local filesystem object could not be identified."))
+}
+#[cfg(all(not(windows), not(unix)))]
 fn open_file_identity_handle(path: &std::path::Path) -> Result<File, AppError> {
     File::open(path)
         .map_err(|_| local_access_error("The local filesystem object could not be identified."))
 }
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn open_source_handle(path: &std::path::Path) -> Result<File, AppError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(unix_open_flags::O_NOFOLLOW | unix_open_flags::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| local_access_error("The selected local file could not be opened."))
+}
+#[cfg(all(not(windows), not(unix)))]
 fn open_source_handle(path: &std::path::Path) -> Result<File, AppError> {
     File::open(path).map_err(|_| local_access_error("The selected local file could not be opened."))
 }
@@ -2959,6 +3184,8 @@ mod tests {
         async fn download(
             &self,
             _: &str,
+            _: Option<&EntryIdentity>,
+            _: u64,
             _: &mut (dyn AsyncWrite + Unpin + Send),
             _: CancellationToken,
             _: crate::Progress,
@@ -4581,6 +4808,8 @@ mod tests {
         async fn download(
             &self,
             _: &str,
+            _: Option<&EntryIdentity>,
+            _: u64,
             _: &mut (dyn AsyncWrite + Unpin + Send),
             _: CancellationToken,
             _: crate::Progress,
@@ -5038,5 +5267,224 @@ mod tests {
                 ErrorCode::FilePolicy
             );
         }
+    }
+
+    #[test]
+    fn validate_local_path_syntax_rejects_relative_traversal_unc_device_and_ads() {
+        assert_eq!(
+            validate_local_path_syntax(Path::new("relative/dir"))
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
+        );
+        #[cfg(windows)]
+        {
+            for bad in [
+                r"C:relative",
+                r"\\server\share\dir",
+                r"\\?\UNC\server\share\dir",
+                r"\\.\NUL",
+                r"C:\dir\file.txt:ads",
+                r"C:\dir\CON",
+                r"C:\a\..\b",
+            ] {
+                assert_eq!(
+                    validate_local_path_syntax(Path::new(bad)).unwrap_err().code,
+                    ErrorCode::FilePolicy,
+                    "expected rejection for {bad}"
+                );
+            }
+            assert!(validate_local_path_syntax(Path::new(r"C:\safe\dir")).is_ok());
+            assert!(validate_local_path_syntax(Path::new(r"\\?\C:\safe\dir")).is_ok());
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                validate_local_path_syntax(Path::new("/a/../b"))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::FilePolicy
+            );
+            assert!(validate_local_path_syntax(Path::new("/safe/dir")).is_ok());
+        }
+    }
+
+    #[test]
+    fn keep_both_local_enforces_windows_name_length_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_name = format!("{}.txt", "a".repeat(250));
+        assert_eq!(
+            keep_both_local(dir.path(), &long_name).unwrap_err().code,
+            ErrorCode::FilePolicy
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_open_helpers_reject_symlinks_and_keep_both_skips_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target_file = root.join("target.txt");
+        std::fs::write(&target_file, b"secret").unwrap();
+        let target_dir = root.join("target_dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        let file_link = root.join("link.txt");
+        let dir_link = root.join("dir_link");
+        let dangling = root.join("dup (1).txt");
+        std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
+        std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), &dangling).unwrap();
+
+        assert!(open_source_handle(&file_link).is_err());
+        assert!(open_file_identity_handle(&file_link).is_err());
+        assert!(open_directory_handle(&dir_link).is_err());
+        assert!(open_verified_local_file(&file_link).is_err());
+        assert!(open_local_directory(dir_link).is_err());
+
+        let kept = keep_both_local(&root, "dup.txt").unwrap();
+        assert_eq!(kept.file_name().unwrap(), "dup (2).txt");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_open_rejects_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = root.join("junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "mklink /J failed");
+        assert_eq!(
+            open_local_directory(link.clone()).unwrap_err().code,
+            ErrorCode::FilePolicy
+        );
+        let file_in_target = target.join("key.pem");
+        std::fs::write(&file_in_target, b"x").unwrap();
+        assert_eq!(
+            open_verified_local_file(&link.join("key.pem"))
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
+        );
+    }
+
+    #[tokio::test]
+    async fn download_tree_rejects_missing_size_and_unicode_case_collisions() {
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = open_local_directory(local.path().canonicalize().unwrap()).unwrap();
+        let store = FilePlanStore::default();
+
+        // Missing size fails closed.
+        let tree_client = TreeMockClient::new();
+        tree_client.add_dir(
+            "/remote",
+            vec![remote_entry(
+                "/remote",
+                "nosize.bin",
+                RemoteEntryKind::File,
+                None,
+            )],
+        );
+        tree_client.file_identities.lock().unwrap().insert(
+            "/remote/nosize.bin".into(),
+            EntryIdentity {
+                kind: RemoteEntryKind::File,
+                size: None,
+                modified: Some(1),
+            },
+        );
+        assert_eq!(
+            store
+                .plan_download_tree(
+                    tree_client,
+                    vec!["/remote".into()],
+                    local_dir.clone(),
+                    ConflictPolicy::Skip,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
+        );
+
+        // Unicode case collision (Cyrillic Ф/ф) fails closed.
+        let unicode_client = TreeMockClient::new();
+        unicode_client.add_dir(
+            "/remote",
+            vec![
+                remote_entry("/remote", "Ф.txt", RemoteEntryKind::File, Some(1)),
+                remote_entry("/remote", "ф.txt", RemoteEntryKind::File, Some(1)),
+            ],
+        );
+        unicode_client.add_file("/remote/Ф.txt", vec![1]);
+        unicode_client.add_file("/remote/ф.txt", vec![2]);
+        assert_eq!(
+            store
+                .plan_download_tree(
+                    unicode_client,
+                    vec!["/remote".into()],
+                    local_dir,
+                    ConflictPolicy::Skip,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+    }
+
+    #[tokio::test]
+    async fn single_batch_plan_download_and_upload_reject_collisions() {
+        let local = tempfile::tempdir().unwrap();
+        let root = local.path().canonicalize().unwrap();
+        let local_dir = open_local_directory(root.clone()).unwrap();
+        let store = FilePlanStore::default();
+
+        // plan_download rejects README.md + readme.md
+        let dl_client = TreeMockClient::new();
+        dl_client.add_file("/a/README.md", vec![1]);
+        dl_client.add_file("/b/readme.md", vec![2]);
+        assert_eq!(
+            store
+                .plan_download(
+                    dl_client,
+                    vec!["/a/README.md".into(), "/b/readme.md".into()],
+                    local_dir,
+                    ConflictPolicy::KeepBoth,
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+
+        // plan_upload rejects duplicate display_name in same batch
+        let f1 = root.join("same.txt");
+        std::fs::write(&f1, b"a").unwrap();
+        let src1 = open_local_source(f1.clone(), "same.txt".into()).unwrap();
+        let src2 = open_local_source(f1, "same.txt".into()).unwrap();
+        let up_client = TreeMockClient::new();
+        assert_eq!(
+            store
+                .plan_upload(
+                    up_client,
+                    vec![src1, src2],
+                    "/remote",
+                    ConflictPolicy::KeepBoth,
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
     }
 }

@@ -166,11 +166,15 @@ impl SftpClient for PausedEditorClient {
     async fn download(
         &self,
         remote: &str,
+        expected: Option<&ubgops_sftp::EntryIdentity>,
+        max_bytes: u64,
         writer: &mut (dyn AsyncWrite + Unpin + Send),
         cancel: CancellationToken,
         progress: ubgops_sftp::Progress,
     ) -> Result<u64, ubgops_model::AppError> {
-        self.inner.download(remote, writer, cancel, progress).await
+        self.inner
+            .download(remote, expected, max_bytes, writer, cancel, progress)
+            .await
     }
     async fn commit_new(
         &self,
@@ -497,6 +501,8 @@ async fn download_bytes(client: &dyn ubgops_sftp::SftpClient, path: &str) -> Vec
     client
         .download(
             path,
+            None,
+            ubgops_sftp::MAX_TREE_TOTAL_BYTES,
             &mut output,
             CancellationToken::new(),
             Arc::new(|_| {}),
@@ -792,6 +798,8 @@ async fn openssh_sftp_streaming_interoperability() {
         client
             .download(
                 &large,
+                None,
+                large_bytes,
                 &mut local_file,
                 CancellationToken::new(),
                 Arc::new(|_| {})

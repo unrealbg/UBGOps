@@ -99,12 +99,19 @@ struct SecretValue {
 }
 impl EncryptedSecretStore {
     pub fn open(path: impl AsRef<Path>, keys: Arc<dyn KeyProvider>) -> Result<Self, AppError> {
-        let db = Connection::open(path).map_err(|_| failure())?;
-        db.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;
+        let path_ref = path.as_ref();
+        let db = Connection::open(path_ref).map_err(|_| failure())?;
+        db.execute_batch("PRAGMA secure_delete=ON; PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS secrets(id TEXT PRIMARY KEY, nonce BLOB NOT NULL, ciphertext BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS vault_state(id INTEGER PRIMARY KEY CHECK(id=1), initialized INTEGER NOT NULL CHECK(initialized=1));
             INSERT OR IGNORE INTO vault_state(id, initialized) SELECT 1,1 WHERE EXISTS(SELECT 1 FROM secrets);
             COMMIT;").map_err(|_|failure())?;
+        #[cfg(unix)]
+        if path_ref != Path::new(":memory:") {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path_ref, std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| failure())?;
+        }
         Ok(Self {
             db: Mutex::new(db),
             keys,

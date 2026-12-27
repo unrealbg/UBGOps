@@ -28,6 +28,30 @@ struct SftpDragDropPayload {
     display_names: Vec<String>,
 }
 
+fn ensure_private_directory(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err("Profile directory must not be a symlink".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !path.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)?;
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let application = tauri::Builder::default()
         .setup(|app| {
@@ -47,11 +71,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 None => app.path().app_data_dir()?,
             };
-            std::fs::create_dir_all(&directory)?;
+            ensure_private_directory(&directory)?;
+            let log_directory = directory.join("logs");
+            ensure_private_directory(&log_directory)?;
             let log=tracing_appender::rolling::Builder::new()
                 .rotation(tracing_appender::rolling::Rotation::DAILY)
                 .filename_prefix("ubgops").filename_suffix("jsonl").max_log_files(7)
-                .build(directory.join("logs"))?;
+                .build(log_directory)?;
             let (writer,guard)=tracing_appender::non_blocking(log);
             // Third-party debug logging is deliberately disabled, regardless of RUST_LOG.
             tracing_subscriber::fmt().json().with_ansi(false)

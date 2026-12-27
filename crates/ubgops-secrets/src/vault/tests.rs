@@ -225,3 +225,54 @@ fn initial_aes_gcm_010_ciphertext_remains_readable_after_marker_migration() {
         .expect("migration marker");
     assert!(initialized);
 }
+
+#[test]
+fn enables_secure_delete_clears_deleted_ciphertext_and_sets_unix_mode() {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("vault.db");
+    let id = HostId::new();
+    let store = EncryptedSecretStore::open(&path, Arc::new(TestKey)).expect("vault");
+
+    let secure_delete: i64 = store
+        .db
+        .lock()
+        .expect("database")
+        .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+        .expect("secure_delete pragma");
+    assert_eq!(secure_delete, 1);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    store.put(id, &credential()).expect("put");
+    let ciphertext: Vec<u8> = store
+        .db
+        .lock()
+        .expect("database")
+        .query_row(
+            "SELECT ciphertext FROM secrets WHERE id=?1",
+            params![id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("ciphertext");
+    store.delete(id).expect("delete");
+    store
+        .db
+        .lock()
+        .expect("database")
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("checkpoint");
+    let raw = std::fs::read(&path).expect("read vault");
+    assert!(
+        !raw.windows(ciphertext.len())
+            .any(|window| window == ciphertext.as_slice()),
+        "deleted ciphertext remained in vault file"
+    );
+}

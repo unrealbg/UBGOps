@@ -189,75 +189,30 @@ impl LocalAccessService {
             return Ok(None);
         };
         let path = handle.path().to_path_buf();
-        self.import_private_key_from_path(&path).map(Some)
+        let (text, key_format, encrypted, display_name) =
+            tokio::task::spawn_blocking(move || read_verified_private_key_file(&path))
+                .await
+                .map_err(|_| local_error("The selected private key file could not be read."))??;
+        self.insert_private_key_grant(text, key_format, encrypted, display_name)
+            .map(Some)
     }
 
+    #[cfg(test)]
     pub(crate) fn import_private_key_from_path(
         &self,
         path: &Path,
     ) -> Result<PrivateKeyImportGrant, AppError> {
-        if let Some(parent) = path.parent() {
-            ubgops_sftp::validate_local_directory(parent)?;
-        }
-        let path_meta = std::fs::symlink_metadata(path)
-            .map_err(|_| local_error("The selected private key file is unavailable."))?;
-        if !path_meta.file_type().is_file() || is_reparse_point(&path_meta) {
-            return Err(local_error(
-                "SSH private key import accepts only regular non-symlink files.",
-            ));
-        }
-        if path_meta.len() == 0 || path_meta.len() > MAX_PRIVATE_KEY_BYTES {
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "The selected private key file must be non-empty and at most 64 KiB.",
-            ));
-        }
-        let file = std::fs::File::open(path)
-            .map_err(|_| local_error("The selected private key file could not be opened."))?;
-        let file_meta = file
-            .metadata()
-            .map_err(|_| local_error("The selected private key file metadata is unavailable."))?;
-        if !file_meta.file_type().is_file()
-            || is_reparse_point(&file_meta)
-            || file_meta.len() == 0
-            || file_meta.len() > MAX_PRIVATE_KEY_BYTES
-        {
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "The selected private key file must be a regular file up to 64 KiB.",
-            ));
-        }
-        let mut raw = Zeroizing::new(Vec::with_capacity(file_meta.len() as usize));
-        file.take(MAX_PRIVATE_KEY_BYTES + 1)
-            .read_to_end(&mut raw)
-            .map_err(|_| local_error("The selected private key file could not be read."))?;
-        if raw.is_empty() || raw.len() as u64 > MAX_PRIVATE_KEY_BYTES {
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "The selected private key file must be non-empty and at most 64 KiB.",
-            ));
-        }
-        if raw.contains(&0) {
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "The selected private key file contains binary NUL bytes.",
-            ));
-        }
-        let text = match std::str::from_utf8(&raw) {
-            Ok(valid) => Zeroizing::new(valid.to_owned()),
-            Err(_) => {
-                return Err(AppError::new(
-                    ErrorCode::Validation,
-                    "The selected private key file must be valid UTF-8 text.",
-                ));
-            }
-        };
-        let (key_format, encrypted) = ubgops_core::inspect_private_key(&text)?;
-        let display_name = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .map(ubgops_sftp::display_name)
-            .unwrap_or_else(|| "private-key".into());
+        let (text, key_format, encrypted, display_name) = read_verified_private_key_file(path)?;
+        self.insert_private_key_grant(text, key_format, encrypted, display_name)
+    }
+
+    fn insert_private_key_grant(
+        &self,
+        text: Zeroizing<String>,
+        key_format: ubgops_model::PrivateKeyFormat,
+        encrypted: bool,
+        display_name: String,
+    ) -> Result<PrivateKeyImportGrant, AppError> {
         let id = LocalGrantId::new();
         let expires = Instant::now() + KEY_IMPORT_LIFETIME;
         let mut keys = self
@@ -741,6 +696,79 @@ fn default_ssh_directory() -> Option<PathBuf> {
     let candidate = PathBuf::from(home).join(".ssh");
     candidate.is_dir().then_some(candidate)
 }
+fn read_verified_private_key_file(
+    path: &Path,
+) -> Result<
+    (
+        Zeroizing<String>,
+        ubgops_model::PrivateKeyFormat,
+        bool,
+        String,
+    ),
+    AppError,
+> {
+    ubgops_sftp::validate_local_path_syntax(path)?;
+    if let Some(parent) = path.parent() {
+        ubgops_sftp::validate_local_directory(parent)?;
+    }
+    let path_meta = std::fs::symlink_metadata(path)
+        .map_err(|_| local_error("The selected private key file is unavailable."))?;
+    if !path_meta.file_type().is_file() || is_reparse_point(&path_meta) {
+        return Err(local_error(
+            "SSH private key import accepts only regular non-symlink files.",
+        ));
+    }
+    if path_meta.len() == 0 || path_meta.len() > MAX_PRIVATE_KEY_BYTES {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "The selected private key file must be non-empty and at most 64 KiB.",
+        ));
+    }
+    let (file, file_meta) = ubgops_sftp::open_verified_local_file(path)?;
+    if !file_meta.file_type().is_file()
+        || is_reparse_point(&file_meta)
+        || file_meta.len() == 0
+        || file_meta.len() > MAX_PRIVATE_KEY_BYTES
+    {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "The selected private key file must be a regular file up to 64 KiB.",
+        ));
+    }
+    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_PRIVATE_KEY_BYTES as usize + 1));
+    file.take(MAX_PRIVATE_KEY_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| local_error("The selected private key file could not be read."))?;
+    if raw.is_empty() || raw.len() as u64 > MAX_PRIVATE_KEY_BYTES {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "The selected private key file must be non-empty and at most 64 KiB.",
+        ));
+    }
+    if raw.contains(&0) {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "The selected private key file contains binary NUL bytes.",
+        ));
+    }
+    let text = match std::str::from_utf8(&raw) {
+        Ok(valid) => Zeroizing::new(valid.to_owned()),
+        Err(_) => {
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "The selected private key file must be valid UTF-8 text.",
+            ));
+        }
+    };
+    let (key_format, encrypted) = ubgops_core::inspect_private_key(&text)?;
+    let display_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(ubgops_sftp::display_name)
+        .unwrap_or_else(|| "private-key".into());
+    Ok((text, key_format, encrypted, display_name))
+}
+
 #[cfg(windows)]
 fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -1162,5 +1190,79 @@ mod tests {
                 .code,
             ErrorCode::FilePolicy
         );
+    }
+
+    #[test]
+    fn private_key_import_rejects_bad_syntax_and_symlinks_or_junctions() {
+        let service = LocalAccessService::default();
+        assert_eq!(
+            service
+                .import_private_key_from_path(Path::new("relative/id_ed25519"))
+                .unwrap_err()
+                .code,
+            ErrorCode::FilePolicy
+        );
+        #[cfg(windows)]
+        {
+            for bad in [
+                r"\\attacker\share\id_ed25519",
+                r"C:\tmp\id_ed25519:ads",
+                r"C:\tmp\CON",
+            ] {
+                assert_eq!(
+                    service
+                        .import_private_key_from_path(Path::new(bad))
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::FilePolicy,
+                    "expected rejection for {bad}"
+                );
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let target = root.join("target");
+            std::fs::create_dir(&target).unwrap();
+            let enc_pem = format!(
+                "{}ENCRYPTED {}{}\nMIIFDjBABgkqhkiG9w0BBQ0w\n{}ENCRYPTED {}{}\n",
+                "-----BEGIN ", "PRIVATE KEY", "-----", "-----END ", "PRIVATE KEY", "-----",
+            );
+            std::fs::write(target.join("id_ed25519"), &enc_pem).unwrap();
+            let link = root.join("junction");
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "mklink /J failed");
+            assert_eq!(
+                service
+                    .import_private_key_from_path(&link.join("id_ed25519"))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::FilePolicy
+            );
+        }
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let enc_pem = format!(
+                "{}ENCRYPTED {}{}\nMIIFDjBABgkqhkiG9w0BBQ0w\n{}ENCRYPTED {}{}\n",
+                "-----BEGIN ", "PRIVATE KEY", "-----", "-----END ", "PRIVATE KEY", "-----",
+            );
+            let target = root.join("id_ed25519");
+            std::fs::write(&target, &enc_pem).unwrap();
+            let link = root.join("id_link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(
+                service
+                    .import_private_key_from_path(&link)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::LocalAccess
+            );
+        }
     }
 }
