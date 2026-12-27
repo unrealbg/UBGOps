@@ -14,9 +14,14 @@ import {
 
 const VERSION = '0.1.1';
 
-function signature(target, version = VERSION, artifact = releaseArtifactBasename(target, version)) {
+function signature(
+  target,
+  version = VERSION,
+  artifact = releaseArtifactBasename(target, version),
+  algo = 'ED',
+) {
   const signed = Buffer.alloc(74, 3);
-  signed.write('Ed', 0, 'ascii');
+  signed.write(algo, 0, 'ascii');
   const global = Buffer.alloc(64, 5);
   return Buffer.from(
     [
@@ -123,4 +128,15 @@ test('URL generation is immutable and tag-specific', () => {
     immutableArtifactUrl(VERSION, 'windows-x86_64'),
     'https://github.com/unrealbg/UBGOps/releases/download/v0.1.1/UBGOps_0.1.1_x64-setup.exe',
   );
+});
+
+test('manifest rejects legacy non-prehashed Ed signature', () => {
+  const manifest = validManifest();
+  manifest.platforms['windows-x86_64'].signature = signature(
+    'windows-x86_64',
+    VERSION,
+    releaseArtifactBasename('windows-x86_64', VERSION),
+    'Ed',
+  );
+  assert.throws(() => verifyLatestJson(bytes(manifest), VERSION), /signature bytes/);
 });

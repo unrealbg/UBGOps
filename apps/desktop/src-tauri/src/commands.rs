@@ -1,9 +1,8 @@
 use crate::editor_window::{
-    DetachedEditorIntentEnvelope, DetachedEditorReadyAck, DetachedEditorStateEnvelope,
-    EDITOR_WINDOW_INTENT_EVENT, EDITOR_WINDOW_LABEL, EDITOR_WINDOW_LIFECYCLE_EVENT,
-    EDITOR_WINDOW_STATE_EVENT, EditorWindowCoordinator, EditorWindowLifecycleEvent,
-    EditorWindowLifecycleKind, MAIN_WINDOW_LABEL, OpenDetachedEditorWindowRequest,
-    OpenDetachedEditorWindowResult,
+    DetachedEditorReadyAck, DetachedEditorStateEnvelope, EDITOR_WINDOW_INTENT_EVENT,
+    EDITOR_WINDOW_LABEL, EDITOR_WINDOW_LIFECYCLE_EVENT, EDITOR_WINDOW_STATE_EVENT,
+    EditorWindowCoordinator, EditorWindowLifecycleEvent, EditorWindowLifecycleKind,
+    MAIN_WINDOW_LABEL, OpenDetachedEditorWindowRequest, OpenDetachedEditorWindowResult,
 };
 use crate::lifecycle::{LifecycleCoordinator, WindowCloseGuard};
 use crate::local_access::LocalAccessService;
@@ -77,8 +76,10 @@ pub async fn install_verified_update(
     update_install::finish_install(app, authority).await
 }
 
+const MAX_DOWNLOAD_SELECTION_PATHS: usize = 32;
+
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlanUploadRequest {
     host_id: HostId,
     host_session_id: HostSessionId,
@@ -91,7 +92,7 @@ pub struct PlanUploadRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlanDownloadRequest {
     host_id: HostId,
     host_session_id: HostSessionId,
@@ -101,6 +102,43 @@ pub struct PlanDownloadRequest {
     conflict_policy: ConflictPolicy,
     #[serde(default)]
     retain_grant_on_conflict: bool,
+}
+
+fn validate_download_request_paths(paths: &[String]) -> Result<(), AppError> {
+    if paths.is_empty() || paths.len() > MAX_DOWNLOAD_SELECTION_PATHS {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "Select between 1 and 32 remote files to download.",
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    for path in paths {
+        ubgops_sftp::validate_remote_path(path)?;
+        if !seen.insert(path.as_str()) {
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "Duplicate remote paths are not allowed in a download request.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct GrantLeaseGuard<'a> {
+    local: &'a LocalAccessService,
+    grant_id: LocalGrantId,
+    scope: crate::local_access::GrantScope,
+    target_key: String,
+    active: bool,
+}
+
+impl Drop for GrantLeaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.local
+                .finish_plan_lease(self.grant_id, self.scope, &self.target_key, None);
+        }
+    }
 }
 
 #[tauri::command]
@@ -197,9 +235,11 @@ pub fn discard_private_key_import(
 pub async fn delete_host(
     lifecycle: State<'_, LifecycleCoordinator>,
     app: State<'_, Application>,
+    local: State<'_, LocalAccessService>,
     host_id: HostId,
 ) -> Result<(), AppError> {
     let _permit = lifecycle.admit()?;
+    local.revoke_host(host_id);
     app.delete_host(host_id).await
 }
 #[tauri::command]
@@ -783,10 +823,21 @@ pub async fn plan_upload(
         host_session_id: request.host_session_id,
         sftp_session_id: request.sftp_session_id,
     };
-    let upload_grant = if request.retain_grant_on_conflict {
-        local.peek_upload_any(request.grant_id, scope)?
+    let target_key = request.remote_directory.clone();
+    let (upload_grant, mut lease_guard) = if request.retain_grant_on_conflict {
+        let grant = local.begin_upload_plan_lease(request.grant_id, scope, &target_key)?;
+        (
+            grant,
+            Some(GrantLeaseGuard {
+                local: local.inner(),
+                grant_id: request.grant_id,
+                scope,
+                target_key: target_key.clone(),
+                active: true,
+            }),
+        )
     } else {
-        local.consume_upload_any(request.grant_id, scope)?
+        (local.consume_upload_any(request.grant_id, scope)?, None)
     };
     let result = match upload_grant {
         crate::local_access::UploadGrant::Files(sources) => {
@@ -812,19 +863,20 @@ pub async fn plan_upload(
             .await
         }
     };
-    if request.retain_grant_on_conflict {
-        let keep = result.as_ref().is_ok_and(|plan| {
-            plan.items
+    if let Some(guard) = lease_guard.as_mut() {
+        let retained_plan_id = result.as_ref().ok().and_then(|plan| {
+            let has_conflict = plan
+                .items
                 .iter()
                 .any(|item| item.has_conflict == Some(true))
                 || plan
                     .tree_summary
                     .as_ref()
-                    .is_some_and(|summary| summary.conflict_count > 0)
+                    .is_some_and(|summary| summary.conflict_count > 0);
+            has_conflict.then_some(plan.id)
         });
-        if !keep {
-            let _ = local.consume_upload_any(request.grant_id, scope);
-        }
+        guard.active = false;
+        local.finish_plan_lease(request.grant_id, scope, &target_key, retained_plan_id);
     }
     result
 }
@@ -836,15 +888,32 @@ pub async fn plan_download(
     request: PlanDownloadRequest,
 ) -> Result<FileOperationPlan, AppError> {
     let _permit = lifecycle.admit()?;
+    validate_download_request_paths(&request.remote_paths)?;
     let scope = crate::local_access::GrantScope {
         host_id: request.host_id,
         host_session_id: request.host_session_id,
         sftp_session_id: request.sftp_session_id,
     };
-    let directory = if request.retain_grant_on_conflict {
-        local.peek_download_directory(request.grant_id, scope)?
+    let mut sorted_paths = request.remote_paths.clone();
+    sorted_paths.sort();
+    let target_key = sorted_paths.join("\0");
+    let (directory, mut lease_guard) = if request.retain_grant_on_conflict {
+        let dir = local.begin_download_plan_lease(request.grant_id, scope, &target_key)?;
+        (
+            dir,
+            Some(GrantLeaseGuard {
+                local: local.inner(),
+                grant_id: request.grant_id,
+                scope,
+                target_key: target_key.clone(),
+                active: true,
+            }),
+        )
     } else {
-        local.consume_download_directory(request.grant_id, scope)?
+        (
+            local.consume_download_directory(request.grant_id, scope)?,
+            None,
+        )
     };
     let result = app
         .plan_download(
@@ -856,19 +925,20 @@ pub async fn plan_download(
             request.conflict_policy,
         )
         .await;
-    if request.retain_grant_on_conflict {
-        let keep = result.as_ref().is_ok_and(|plan| {
-            plan.items
+    if let Some(guard) = lease_guard.as_mut() {
+        let retained_plan_id = result.as_ref().ok().and_then(|plan| {
+            let has_conflict = plan
+                .items
                 .iter()
                 .any(|item| item.has_conflict == Some(true))
                 || plan
                     .tree_summary
                     .as_ref()
-                    .is_some_and(|summary| summary.conflict_count > 0)
+                    .is_some_and(|summary| summary.conflict_count > 0);
+            has_conflict.then_some(plan.id)
         });
-        if !keep {
-            let _ = local.consume_download_directory(request.grant_id, scope);
-        }
+        guard.active = false;
+        local.finish_plan_lease(request.grant_id, scope, &target_key, retained_plan_id);
     }
     result
 }
@@ -1011,12 +1081,14 @@ pub async fn discard_remote_text_document(
 pub async fn execute_file_plan(
     lifecycle: State<'_, LifecycleCoordinator>,
     app: State<'_, Application>,
+    local: State<'_, LocalAccessService>,
     host_id: HostId,
     host_session_id: HostSessionId,
     sftp_session_id: SftpSessionId,
     plan_id: FilePlanId,
 ) -> Result<Vec<TransferJob>, AppError> {
     let _permit = lifecycle.admit()?;
+    local.revoke_plan_grant(plan_id);
     app.execute_file_plan(host_id, host_session_id, sftp_session_id, plan_id)
         .await
 }
@@ -1241,9 +1313,10 @@ pub fn dispatch_detached_editor_intent(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     coordinator: State<'_, EditorWindowCoordinator>,
-    envelope: DetachedEditorIntentEnvelope,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<(), AppError> {
     let _permit = lifecycle.admit()?;
+    let envelope = crate::editor_window::parse_bounded_intent_request(request.body())?;
     let verified = coordinator.validate_and_record_intent(window.label(), envelope)?;
     app.emit_to(MAIN_WINDOW_LABEL, EDITOR_WINDOW_INTENT_EVENT, verified)
         .map_err(|_| {
@@ -1358,5 +1431,47 @@ mod tests {
             local.consume_private_key_import(g4).unwrap_err().code,
             ErrorCode::LocalAccess
         );
+    }
+
+    #[test]
+    fn download_request_paths_and_unknown_fields_fail_closed() {
+        assert_eq!(
+            validate_download_request_paths(&[]).unwrap_err().code,
+            ErrorCode::Validation
+        );
+        let too_many: Vec<String> = (0..=MAX_DOWNLOAD_SELECTION_PATHS)
+            .map(|i| format!("/srv/file-{i}.txt"))
+            .collect();
+        assert_eq!(
+            validate_download_request_paths(&too_many).unwrap_err().code,
+            ErrorCode::Validation
+        );
+        assert_eq!(
+            validate_download_request_paths(&["/srv/a".into(), "/srv/a".into()])
+                .unwrap_err()
+                .code,
+            ErrorCode::Validation
+        );
+        assert!(validate_download_request_paths(&["/srv/a".into(), "/srv/b".into()]).is_ok());
+        let unknown_upload = serde_json::json!({
+            "hostId": HostId::new(),
+            "hostSessionId": HostSessionId::new(),
+            "sftpSessionId": SftpSessionId::new(),
+            "grantId": LocalGrantId::new(),
+            "remoteDirectory": "/srv",
+            "conflictPolicy": "skip",
+            "extra": true
+        });
+        assert!(serde_json::from_value::<PlanUploadRequest>(unknown_upload).is_err());
+        let unknown_download = serde_json::json!({
+            "hostId": HostId::new(),
+            "hostSessionId": HostSessionId::new(),
+            "sftpSessionId": SftpSessionId::new(),
+            "grantId": LocalGrantId::new(),
+            "remotePaths": ["/srv/a"],
+            "conflictPolicy": "skip",
+            "extra": true
+        });
+        assert!(serde_json::from_value::<PlanDownloadRequest>(unknown_download).is_err());
     }
 }

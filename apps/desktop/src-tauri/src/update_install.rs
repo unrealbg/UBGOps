@@ -50,6 +50,7 @@ impl InstallerContext for RetainedTauriUpdate {
     fn invoke(self: Box<Self>, bytes: Vec<u8>) -> Result<(), AppError> {
         #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
+            validate_windows_installer_bytes(&bytes)?;
             self.0
                 .install(bytes)
                 .map_err(|_| AppError::new(ErrorCode::UpdateInstall, INSTALL_FAILED))
@@ -60,6 +61,17 @@ impl InstallerContext for RetainedTauriUpdate {
             Err(AppError::new(ErrorCode::UpdateInstall, INSTALL_UNAVAILABLE))
         }
     }
+}
+
+#[cfg(any(
+    test,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn validate_windows_installer_bytes(bytes: &[u8]) -> Result<(), AppError> {
+    if !bytes.starts_with(b"MZ") {
+        return Err(AppError::new(ErrorCode::UpdateVerification, INSTALL_FAILED));
+    }
+    Ok(())
 }
 
 pub(crate) const fn installation_supported() -> bool {
@@ -256,6 +268,21 @@ mod tests {
                 .is_err()
             );
             assert!(!calls.lock().unwrap().contains(&"installer"));
+        }
+    }
+
+    #[test]
+    fn windows_installer_bytes_must_start_with_mz_header() {
+        assert!(validate_windows_installer_bytes(b"MZ\x90\x00").is_ok());
+        for bad in [
+            &b""[..],
+            &b"PK\x03\x04fake-zip"[..],
+            &b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1fake-msi"[..],
+        ] {
+            assert_eq!(
+                validate_windows_installer_bytes(bad).unwrap_err().code,
+                ErrorCode::UpdateVerification
+            );
         }
     }
 }
