@@ -433,7 +433,8 @@ describe('Editable Diff Viewer UI & Save Approval snapshot integrity (02B.3A)', 
     expect(screen.getByTestId('save-review-encoding-meta')).toHaveTextContent('CRLF');
 
     // Mutate underlying buffer while approval modal is open: background live diff stays frozen? Verify cancel discards cleanly
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }).closest('section') ? within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve and Save' }) : screen.getByRole('button', { name: 'Approve and Save' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Approve remote text save' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve and Save' }));
 
     // T1 save is now in flight -> DEF-09 allows concurrent T2 local edit directly in live Diff view
     await waitFor(() => expect(filesApi.execute).toHaveBeenCalledTimes(1));

@@ -21,6 +21,8 @@ export interface DetachedEditorUiPreferences {
   readonly wordWrap: 'off' | 'on' | null;
 }
 
+export type DetachedDocumentTabWire = Omit<ReadOnlyDocumentTab, 'auditWarning'>;
+
 export interface DetachedEditorStateEnvelope {
   readonly windowEpoch: number;
   readonly stateSeq: number;
@@ -43,7 +45,7 @@ export interface DetachedEditorStateEnvelope {
   readonly totalOpenCount: number;
   readonly activeTabId: string | null;
   readonly error: string | null;
-  readonly tabs: readonly ReadOnlyDocumentTab[];
+  readonly tabs: readonly DetachedDocumentTabWire[];
   readonly pendingOpens: readonly PendingReadOnlyOpen[];
   readonly historyByDocId: Readonly<Record<string, readonly SessionHistoryVersion[]>>;
   readonly historyBudget: SessionHistoryBudgetStats;

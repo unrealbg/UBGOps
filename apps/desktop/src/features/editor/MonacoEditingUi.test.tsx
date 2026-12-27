@@ -543,4 +543,101 @@ describe('Milestone 02B.2C Unified Monaco Editing UI', () => {
       unmount();
     }
   });
+
+  it('displays per-document auditWarning notice only on the warned tab and dismisses cleanly', () => {
+    const tabA: ReadOnlyDocumentTab = {
+      id: 'tab-a',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      displayName: 'app.conf',
+      path: '/etc/app.conf',
+      text: 'after\n',
+      originalBytes: 6,
+      newline: 'lf',
+      bom: false,
+      maxBytes: MAX_EDITOR_PAYLOAD_BYTES,
+      modifiedAt: null,
+      permissions: null,
+      languageId: 'ini',
+      languageLabel: 'INI / Conf',
+      disconnected: false,
+      editable: true,
+      editState: 'saveConfirmed',
+      lastSaveOutcome: 'confirmed',
+      activeSaveOpId: null,
+      refreshPending: false,
+      reloadPending: false,
+      editDocumentId: 'ed-after',
+      retainedAuthority: null,
+      baselineText: 'after\n',
+      draftText: 'after\n',
+      dirty: false,
+      bufferGeneration: 1,
+      modelRevision: 1,
+      savePlan: null,
+      activeTransferJobId: null,
+      editError: null,
+      auditWarning: 'The save was accepted, but the local audit record could not be persisted.',
+      staleRevision: false,
+      canUndo: false,
+      canRedo: false,
+      lastSavedAt: null,
+      lastSettledSave: null,
+    };
+    const tabB: ReadOnlyDocumentTab = {
+      ...tabA,
+      id: 'tab-b',
+      displayName: 'other.conf',
+      path: '/etc/other.conf',
+      editDocumentId: 'ed-other',
+      auditWarning: null,
+    };
+    const onDismissAuditWarning = vi.fn();
+
+    const { rerender } = render(
+      <ReadOnlyEditorPanel
+        hostDisplayName={host.displayName}
+        tabs={[tabA, tabB]}
+        totalOpenCount={2}
+        activeTab={tabA}
+        pendingOpens={[]}
+        error={null}
+        hostConnected
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onCloseAllHostTabs={vi.fn()}
+        onCancelPending={vi.fn()}
+        onDismissError={vi.fn()}
+        onDismissAuditWarning={onDismissAuditWarning}
+        onBrowseFiles={vi.fn()}
+      />,
+    );
+
+    const notice = screen.getByTestId('editor-audit-warning-notice');
+    expect(notice).toHaveTextContent(/audit record/i);
+    fireEvent.click(within(notice).getByRole('button', { name: 'Dismiss' }));
+    expect(onDismissAuditWarning).toHaveBeenCalledExactlyOnceWith('tab-a');
+
+    // Second tab must not inherit the warning notice.
+    rerender(
+      <ReadOnlyEditorPanel
+        hostDisplayName={host.displayName}
+        tabs={[tabA, tabB]}
+        totalOpenCount={2}
+        activeTab={tabB}
+        pendingOpens={[]}
+        error={null}
+        hostConnected
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onCloseAllHostTabs={vi.fn()}
+        onCancelPending={vi.fn()}
+        onDismissError={vi.fn()}
+        onDismissAuditWarning={onDismissAuditWarning}
+        onBrowseFiles={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('editor-audit-warning-notice')).not.toBeInTheDocument();
+  });
 });

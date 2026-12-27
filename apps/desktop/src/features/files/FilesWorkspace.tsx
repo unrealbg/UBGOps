@@ -35,6 +35,8 @@ import {
   MAX_REMOTE_EDITOR_BYTES,
   compareOptionalBigInt,
   isActiveTransferState,
+  jobSessionKey,
+  transferSessionKey,
   type Approval,
   type BinaryOpenPrompt,
   type CopyStatusState,
@@ -227,7 +229,9 @@ function FilesWorkspaceInner({
   const transferSpeedSampleRef = useRef<Map<string, { bytes: bigint; timeMs: number; bps: number }>>(
     new Map(),
   );
-  const seenActiveTransferIdsRef = useRef<Set<string>>(new Set());
+  const trackedTransferIdsBySessionRef = useRef<Map<string, Set<string>>>(new Map());
+  const recentTerminalStripRef = useRef<RecentTerminalStripState | null>(null);
+  const lastSftpSessionKeyRef = useRef<string | null>(null);
   const recentTerminalTimerRef = useRef<number | null>(null);
   const uploadRefreshBaselineInitializedRef = useRef(false);
   const autoRefreshedUploadJobIdsRef = useRef<Set<string>>(new Set());
@@ -288,10 +292,27 @@ function FilesWorkspaceInner({
     uploadRefreshBaselineInitializedRef.current = false;
     autoRefreshedUploadJobIdsRef.current.clear();
     pendingUploadRefreshDirsRef.current.clear();
+    trackedTransferIdsBySessionRef.current.clear();
+    transferSpeedSampleRef.current.clear();
+    recentTerminalStripRef.current = null;
+    lastSftpSessionKeyRef.current = null;
+    if (recentTerminalTimerRef.current !== null) {
+      window.clearTimeout(recentTerminalTimerRef.current);
+      recentTerminalTimerRef.current = null;
+    }
     if (uploadAutoRefreshTimerRef.current !== null) {
       window.clearTimeout(uploadAutoRefreshTimerRef.current);
       uploadAutoRefreshTimerRef.current = null;
     }
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active && mounted.current) {
+        setRecentTerminalStrip(null);
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, [host.id]);
 
   const hostSessionId = coordinator.hostSessionId;
@@ -416,6 +437,14 @@ function FilesWorkspaceInner({
     inFlightRefreshRef.current = null;
     queuedRefreshRef.current = null;
     lastConfirmedRefreshSeqByDirRef.current = null;
+    trackedTransferIdsBySessionRef.current.clear();
+    transferSpeedSampleRef.current.clear();
+    recentTerminalStripRef.current = null;
+    lastSftpSessionKeyRef.current = null;
+    if (recentTerminalTimerRef.current !== null) {
+      window.clearTimeout(recentTerminalTimerRef.current);
+      recentTerminalTimerRef.current = null;
+    }
     reportFilesGuardNow();
   }, [connectionOwner, reportFilesGuardNow]);
 
@@ -762,7 +791,8 @@ function FilesWorkspaceInner({
     transfersRef,
     activeDispatchedFileMutationRef,
     transferSpeedSampleRef,
-    seenActiveTransferIdsRef,
+    trackedTransferIdsBySessionRef,
+    recentTerminalStripRef,
     recentTerminalTimerRef,
     uploadRefreshBaselineInitializedRef,
     autoRefreshedUploadJobIdsRef,
@@ -891,6 +921,76 @@ function FilesWorkspaceInner({
     triggerCoalescedRefresh,
     visible,
   ]);
+
+  useEffect(() => {
+    let shouldClearStrip = false;
+    if (!connected) {
+      trackedTransferIdsBySessionRef.current.clear();
+      transferSpeedSampleRef.current.clear();
+      lastSftpSessionKeyRef.current = null;
+      if (recentTerminalStripRef.current !== null) {
+        shouldClearStrip = true;
+      }
+    } else if (sftp) {
+      const liveKey = transferSessionKey(sftp);
+      lastSftpSessionKeyRef.current = liveKey;
+      for (const key of Array.from(trackedTransferIdsBySessionRef.current.keys())) {
+        if (key !== liveKey) {
+          trackedTransferIdsBySessionRef.current.delete(key);
+        }
+      }
+      if (
+        recentTerminalStripRef.current &&
+        jobSessionKey(recentTerminalStripRef.current.job) !== liveKey
+      ) {
+        shouldClearStrip = true;
+      }
+    } else if (lastSftpSessionKeyRef.current !== null) {
+      const retiredKey = lastSftpSessionKeyRef.current;
+      trackedTransferIdsBySessionRef.current.delete(retiredKey);
+      lastSftpSessionKeyRef.current = null;
+      if (
+        recentTerminalStripRef.current &&
+        jobSessionKey(recentTerminalStripRef.current.job) === retiredKey
+      ) {
+        shouldClearStrip = true;
+      }
+    }
+    if (!shouldClearStrip) return;
+    recentTerminalStripRef.current = null;
+    if (recentTerminalTimerRef.current !== null) {
+      window.clearTimeout(recentTerminalTimerRef.current);
+      recentTerminalTimerRef.current = null;
+    }
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active && mounted.current) {
+        setRecentTerminalStrip(null);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [host.id, connected, sftp]);
+
+  const visibleRecentTerminalStrip =
+    recentTerminalStrip &&
+    connected &&
+    recentTerminalStrip.job.hostId === host.id &&
+    (!sftp ||
+      (recentTerminalStrip.job.hostSessionId === sftp.hostSessionId &&
+        recentTerminalStrip.job.sftpSessionId === sftp.id))
+      ? recentTerminalStrip
+      : null;
+
+  const dismissRecentTerminalStrip = useCallback(() => {
+    if (recentTerminalTimerRef.current !== null) {
+      window.clearTimeout(recentTerminalTimerRef.current);
+      recentTerminalTimerRef.current = null;
+    }
+    recentTerminalStripRef.current = null;
+    setRecentTerminalStrip(null);
+  }, []);
 
   useEffect(() => {
     if ((!visible && !legacyTransferActive) || !connected) return;
@@ -1639,6 +1739,7 @@ function FilesWorkspaceInner({
               updateViewerOpen(false);
             }
           }}
+          onDismissAuditWarning={registry.dismissAuditWarning}
           onBrowseFiles={() => {
             updateViewerOpen(false);
           }}
@@ -1704,10 +1805,10 @@ function FilesWorkspaceInner({
       {compact && (
         <FilesTransferStrip
           transfers={transfers}
-          recentTerminalStrip={recentTerminalStrip}
+          recentTerminalStrip={visibleRecentTerminalStrip}
           transferSpeeds={transferSpeeds}
           sftp={sftp}
-          onDismissRecentTerminal={() => setRecentTerminalStrip(null)}
+          onDismissRecentTerminal={dismissRecentTerminalStrip}
         />
       )}
       <FilesTransferQueue

@@ -2339,4 +2339,87 @@ describe('textCodec & Editor Save Lifecycle (02B.2B)', () => {
       draftText: 'unsaved-work-v2\n',
     });
   });
+
+  it.each(['queued', 'completed'] as const)(
+    'preserves per-document auditWarning across save completion and post-save refresh (execute state=%s)',
+    async (state) => {
+      vi.useFakeTimers();
+      const session = makeSession(`host-audit-${state}`, `hs-audit-${state}`, `sftp-audit-${state}`);
+      vi.mocked(filesApi.openText)
+        .mockResolvedValueOnce(makeRemoteTextDoc('ed-before', '/etc/app.conf', 'before\n', session))
+        .mockResolvedValueOnce(makeRemoteTextDoc('ed-other', '/etc/other.conf', 'other\n', session))
+        .mockResolvedValueOnce(makeRemoteTextDoc('ed-after', '/etc/app.conf', 'after\n', session));
+
+      vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
+        makePlan(`plan-audit-${state}`, '/etc/app.conf', session),
+      );
+      vi.mocked(filesApi.execute).mockResolvedValueOnce({
+        jobs: [makeJob('job-a', state, session)],
+        auditStatus: 'failed',
+      });
+      if (state === 'queued') {
+        vi.mocked(filesApi.transfers).mockResolvedValue([makeJob('job-a', 'completed', session)]);
+      }
+
+      const { result } = renderHook(() => useReadOnlyEditor(), { wrapper });
+      await act(async () => {
+        await result.current.openEditableDocument(session, '/etc/app.conf');
+        await result.current.openEditableDocument(session, '/etc/other.conf');
+      });
+      const appTabId = result.current.documents[0]!.id;
+      const otherTabId = result.current.documents[1]!.id;
+
+      await act(async () => {
+        result.current.updateEditableBuffer(appTabId, 'after\n');
+      });
+      await act(async () => {
+        await result.current.prepareSave(appTabId, session);
+      });
+      await act(async () => {
+        await result.current.executeSave(appTabId, session);
+      });
+
+      if (state === 'queued') {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(400);
+        });
+      }
+
+      expect(filesApi.execute).toHaveBeenCalledTimes(1);
+      const appDoc = result.current.documents.find((doc) => doc.id === appTabId)!;
+      const otherDoc = result.current.documents.find((doc) => doc.id === otherTabId)!;
+      expect(appDoc).toMatchObject({
+        editDocumentId: 'ed-after',
+        dirty: false,
+        lastSaveOutcome: 'confirmed',
+        baselineText: 'after\n',
+        editError: null,
+      });
+      expect(appDoc.auditWarning).toMatch(/audit record/i);
+      expect(otherDoc.auditWarning ?? null).toBeNull();
+
+      // Subsequent edits remain unblocked and keep the warning until explicitly dismissed.
+      await act(async () => {
+        result.current.updateEditableBuffer(appTabId, 'after-2\n');
+      });
+      expect(result.current.documents.find((doc) => doc.id === appTabId)).toMatchObject({
+        dirty: true,
+        draftText: 'after-2\n',
+      });
+      expect(result.current.documents.find((doc) => doc.id === appTabId)?.auditWarning).toMatch(
+        /audit record/i,
+      );
+
+      // Explicit dismiss clears only that document's auditWarning.
+      await act(async () => {
+        result.current.dismissAuditWarning(appTabId);
+      });
+      expect(result.current.documents.find((doc) => doc.id === appTabId)).toMatchObject({
+        auditWarning: null,
+        dirty: true,
+        draftText: 'after-2\n',
+      });
+      expect(result.current.documents.find((doc) => doc.id === otherTabId)?.auditWarning ?? null).toBeNull();
+    },
+  );
 });
