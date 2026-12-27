@@ -108,12 +108,18 @@ pub struct Host {
 pub struct HostSaveResult {
     pub host: Host,
     pub audit_status: crate::AuditWriteStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cleanup_warning: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct HostDeleteResult {
     pub audit_status: crate::AuditWriteStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cleanup_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

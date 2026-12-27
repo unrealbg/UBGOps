@@ -190,9 +190,24 @@ impl Application {
         }
         .await;
         match result {
-            Ok(()) => self.record(id, "identity.rotate", AuditOutcome::Success, started),
+            Ok(()) => {
+                let _audit_status = self.record_with_risk_status(
+                    id,
+                    "identity.rotate",
+                    OperationRisk::High,
+                    AuditOutcome::Success,
+                    started,
+                );
+                Ok(())
+            }
             Err(error) => {
-                self.record(id, "identity.rotate", AuditOutcome::Failed, started)?;
+                let _audit_status = self.record_with_risk_status(
+                    id,
+                    "identity.rotate",
+                    OperationRisk::High,
+                    AuditOutcome::Failed,
+                    started,
+                );
                 Err(error)
             }
         }

@@ -164,17 +164,23 @@ impl Application {
         data.view = HostSession::disconnected(id);
         data.view.observation_revision = self.next_observation_revision()?;
         drop(data);
-        if let Some(transport) = transport {
-            transport.disconnect().await?;
-        }
-        let _ = self.record_with_risk_status(
+        let disconnect_result = if let Some(transport) = transport {
+            transport.disconnect().await
+        } else {
+            Ok(())
+        };
+        let audit_outcome = match &disconnect_result {
+            Ok(()) => AuditOutcome::Success,
+            Err(error) => error_outcome(error),
+        };
+        let _audit_status = self.record_with_risk_status(
             id,
             "connection.disconnect",
             OperationRisk::ReadOnly,
-            AuditOutcome::Success,
+            audit_outcome,
             work.started,
         );
-        Ok(())
+        disconnect_result
     }
     pub async fn reconnect_host(&self, id: HostId) -> Result<(), AppError> {
         self.disconnect_host(id).await?;
@@ -201,7 +207,13 @@ impl Application {
         let result = ubgops_discovery::discover(transport.as_ref(), cancel.clone()).await;
         let mut data = slot.data.lock().await;
         if data.generation != generation || cancel.is_cancelled() {
-            self.record(id, "discovery.refresh", AuditOutcome::Cancelled, started)?;
+            let _audit_status = self.record_with_risk_status(
+                id,
+                "discovery.refresh",
+                OperationRisk::ReadOnly,
+                AuditOutcome::Cancelled,
+                started,
+            );
             return Err(cancelled());
         }
         data.refreshing = false;
@@ -209,10 +221,23 @@ impl Application {
             Ok(snapshot) => {
                 data.view.capabilities = ubgops_discovery::capabilities(&snapshot);
                 data.view.discovery = Some(snapshot);
-                self.record(id, "discovery.refresh", AuditOutcome::Success, started)
+                let _audit_status = self.record_with_risk_status(
+                    id,
+                    "discovery.refresh",
+                    OperationRisk::ReadOnly,
+                    AuditOutcome::Success,
+                    started,
+                );
+                Ok(())
             }
             Err(error) => {
-                self.record(id, "discovery.refresh", error_outcome(&error), started)?;
+                let _audit_status = self.record_with_risk_status(
+                    id,
+                    "discovery.refresh",
+                    OperationRisk::ReadOnly,
+                    error_outcome(&error),
+                    started,
+                );
                 Err(error)
             }
         }

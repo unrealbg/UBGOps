@@ -1937,14 +1937,19 @@ function AppShellContent({
     credential: CredentialInput | null,
     keyImportGrantId?: string | null,
   ) {
-    const { host: saved, auditStatus } = keyImportGrantId
+    const { host: saved, auditStatus, cleanupWarning } = keyImportGrantId
       ? await hostApi.save(input, credential, keyImportGrantId)
       : await hostApi.save(input, credential);
-    setAuditWarningNotice(
-      auditStatus === 'failed'
-        ? `Saved host "${saved.displayName}", but the local audit record could not be persisted.`
-        : null,
-    );
+    const saveWarnings: string[] = [];
+    if (auditStatus === 'failed') {
+      saveWarnings.push(
+        `Saved host "${saved.displayName}", but the local audit record could not be persisted.`,
+      );
+    }
+    if (cleanupWarning) {
+      saveWarnings.push(cleanupWarning);
+    }
+    setAuditWarningNotice(saveWarnings.length > 0 ? saveWarnings.join(' ') : null);
     registerHost(saved.id);
     await queryClient.invalidateQueries({ queryKey: hostKeys.all });
     await queryClient.invalidateQueries({ queryKey: hostKeys.session(saved.id) });
@@ -1980,12 +1985,17 @@ function AppShellContent({
     setDeleting(true);
     setDeleteError(null);
     try {
-      const { auditStatus } = await hostApi.delete(host.id);
-      setAuditWarningNotice(
-        auditStatus === 'failed'
-          ? `Deleted host "${host.displayName}", but the local audit record could not be persisted.`
-          : null,
-      );
+      const { auditStatus, cleanupWarning } = await hostApi.delete(host.id);
+      const deleteWarnings: string[] = [];
+      if (auditStatus === 'failed') {
+        deleteWarnings.push(
+          `Deleted host "${host.displayName}", but the local audit record could not be persisted.`,
+        );
+      }
+      if (cleanupWarning) {
+        deleteWarnings.push(cleanupWarning);
+      }
+      setAuditWarningNotice(deleteWarnings.length > 0 ? deleteWarnings.join(' ') : null);
       await detachedBridge.closeIfBoundToDeletedHost(host.id);
       purgeHost(host.id);
       if (hostId === host.id) {

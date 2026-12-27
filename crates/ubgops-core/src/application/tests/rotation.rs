@@ -334,12 +334,9 @@ async fn audit_failure_after_local_replacement_is_reported_without_pin_rollback(
     let audit_path = dir.path().join("audit.jsonl");
     std::fs::remove_file(&audit_path).unwrap();
     std::fs::create_dir(&audit_path).unwrap();
-    let error = app
-        .execute_host_key_rotation(host.id, plan.id)
+    app.execute_host_key_rotation(host.id, plan.id)
         .await
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::Persistence);
-    assert_eq!(error.message, "The local audit record could not be saved.");
+        .expect("audit failure must not mask applied host key rotation");
     assert_eq!(
         app.known_hosts.fingerprint("localhost", 22).unwrap(),
         Some(fingerprint('B'))

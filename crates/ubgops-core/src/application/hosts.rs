@@ -68,8 +68,9 @@ impl Application {
             if previous
                 .as_ref()
                 .is_none_or(|p| p.credential_id != credential_id)
+                && let Err(cleanup_error) = self.remove_secret(credential_id).await
             {
-                self.remove_secret(credential_id).await?;
+                tracing::warn!(host_id = %host.id, code = ?cleanup_error.code, "secret rollback cleanup failed");
             }
             return Err(error);
         }
@@ -90,10 +91,15 @@ impl Application {
             self.terminals.remove_host(host.id).await;
         }
         // A failed cleanup leaves only an encrypted orphan, never a dangling metadata reference.
+        let mut cleanup_warning = None;
         if let Some(old) = previous
             && old.credential_id != credential_id
+            && let Err(cleanup_error) = self.remove_secret(old.credential_id).await
         {
-            self.remove_secret(old.credential_id).await?;
+            tracing::warn!(host_id = %host.id, code = ?cleanup_error.code, "previous credential cleanup failed");
+            cleanup_warning = Some(
+                "Previous credential cleanup failed; an orphaned encrypted secret may remain in secure storage.".into(),
+            );
         }
         let audit_status = self.record_with_risk_status(
             host.id,
@@ -102,7 +108,11 @@ impl Application {
             AuditOutcome::Success,
             started,
         );
-        Ok(HostSaveResult { host, audit_status })
+        Ok(HostSaveResult {
+            host,
+            audit_status,
+            cleanup_warning,
+        })
     }
     async fn remove_secret(&self, id: HostId) -> Result<(), AppError> {
         let secrets = self.secrets.clone();
@@ -131,7 +141,15 @@ impl Application {
             self.container_gates.lock().await.remove(&id);
             self.sessions.lock().await.remove(&id);
         }
-        self.remove_secret(stored.credential_id).await?;
+        let cleanup_warning = match self.remove_secret(stored.credential_id).await {
+            Ok(()) => None,
+            Err(cleanup_error) => {
+                tracing::warn!(host_id = %id, code = ?cleanup_error.code, "stored credential cleanup failed");
+                Some(
+                    "Stored credential cleanup failed; an orphaned encrypted secret may remain in secure storage.".into(),
+                )
+            }
+        };
         self.remove_monitor(id).await;
         self.terminals.remove_host(id).await;
         let audit_status = self.record_with_risk_status(
@@ -141,6 +159,9 @@ impl Application {
             AuditOutcome::Success,
             started,
         );
-        Ok(HostDeleteResult { audit_status })
+        Ok(HostDeleteResult {
+            audit_status,
+            cleanup_warning,
+        })
     }
 }

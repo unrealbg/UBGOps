@@ -184,6 +184,7 @@ impl Application {
             .or_insert_with(|| Arc::new(SessionSlot::new(id)))
             .clone()
     }
+    #[cfg(test)]
     fn record(
         &self,
         id: HostId,
@@ -249,13 +250,12 @@ impl Application {
         outcome: AuditOutcome,
         started: Instant,
     ) -> AuditWriteStatus {
-        if self
-            .record_with_risk(id, kind, risk, outcome, started)
-            .is_ok()
-        {
-            AuditWriteStatus::Persisted
-        } else {
-            AuditWriteStatus::Failed
+        match self.record_with_risk(id, kind, risk, outcome, started) {
+            Ok(()) => AuditWriteStatus::Persisted,
+            Err(error) => {
+                tracing::warn!(host_id = %id, kind, code = ?error.code, "audit record write failed");
+                AuditWriteStatus::Failed
+            }
         }
     }
     /// Performs resource shutdown after process-wide command admission is sealed and drained.

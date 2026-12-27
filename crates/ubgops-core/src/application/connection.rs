@@ -44,7 +44,13 @@ impl Application {
         let outcome = self.establish(&stored, cancel.clone()).await;
         let mut data = slot.data.lock().await;
         if data.generation != generation || cancel.is_cancelled() {
-            self.record(id, "connection.connect", AuditOutcome::Cancelled, started)?;
+            let _audit_status = self.record_with_risk_status(
+                id,
+                "connection.connect",
+                OperationRisk::ReadOnly,
+                AuditOutcome::Cancelled,
+                started,
+            );
             return Err(cancelled());
         }
         match outcome {
@@ -59,7 +65,13 @@ impl Application {
                 data.view.host_session_id = Some(connection_id);
                 data.view.sftp_channel = SftpChannelObservation::absent();
                 data.view.observation_revision = self.next_observation_revision()?;
-                self.record(id, "connection.connect", AuditOutcome::Success, started)?;
+                let _audit_status = self.record_with_risk_status(
+                    id,
+                    "connection.connect",
+                    OperationRisk::ReadOnly,
+                    AuditOutcome::Success,
+                    started,
+                );
                 Ok(())
             }
             Err(error) => {
@@ -76,7 +88,13 @@ impl Application {
                 data.view.observation_revision = self.next_observation_revision()?;
                 data.transport = None;
                 tracing::warn!(host_id=%id,code=?error.code,"connection attempt failed");
-                self.record(id, "connection.connect", error_outcome(&error), started)?;
+                let _audit_status = self.record_with_risk_status(
+                    id,
+                    "connection.connect",
+                    OperationRisk::ReadOnly,
+                    error_outcome(&error),
+                    started,
+                );
                 Err(error)
             }
         }

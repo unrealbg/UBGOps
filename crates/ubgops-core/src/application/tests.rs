@@ -2787,13 +2787,12 @@ async fn committed_host_edit_invalidates_trust_even_when_old_secret_cleanup_fail
     let mut edit = input();
     edit.id = Some(host.id);
     edit.connection.hostname = "new-endpoint".into();
-    assert_eq!(
-        app.save_host(edit, Some(credential()))
-            .await
-            .expect_err("cleanup surfaced")
-            .code,
-        ErrorCode::SecureStorage
-    );
+    let save_res = app
+        .save_host(edit, Some(credential()))
+        .await
+        .expect("cleanup failure must not fail committed host save");
+    assert_eq!(save_res.audit_status, AuditWriteStatus::Persisted);
+    assert!(save_res.cleanup_warning.is_some());
     let stored = app.repository.get(host.id).expect("committed metadata");
     assert_eq!(stored.host.connection.hostname, "new-endpoint");
     assert!(app.secrets.get(stored.credential_id).is_ok());
@@ -6856,4 +6855,408 @@ async fn execute_file_plan_audits_exact_plan_risk_for_every_file_operation_kind(
         seen_kinds.insert(format!("{:?}", plan.kind));
     }
     assert_eq!(seen_kinds.len(), 10);
+}
+
+#[tokio::test]
+async fn audit_failure_preserves_connect_trust_rotation_refresh_and_disconnect_outcomes() {
+    struct AuditSepState {
+        connect_error: std::sync::Mutex<Option<AppError>>,
+        fail_discover: AtomicBool,
+        connect_calls: AtomicUsize,
+        discover_calls: AtomicUsize,
+    }
+
+    struct AuditSepProvider {
+        state: Arc<AuditSepState>,
+    }
+
+    struct AuditSepSession {
+        state: Arc<AuditSepState>,
+        cancel: CancellationToken,
+    }
+
+    #[async_trait]
+    impl ConnectionProvider for AuditSepProvider {
+        async fn connect(
+            &self,
+            _: &Host,
+            _: Credential,
+            cancel: CancellationToken,
+        ) -> Result<Arc<dyn ConnectedTransport>, AppError> {
+            self.state.connect_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(err) = self.state.connect_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            Ok(Arc::new(AuditSepSession {
+                state: self.state.clone(),
+                cancel,
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl RemoteSession for AuditSepSession {
+        async fn execute(
+            &self,
+            command: ReadOnlyCommand,
+            _: CancellationToken,
+        ) -> Result<String, AppError> {
+            if command == ReadOnlyCommand::Hostname {
+                self.state.discover_calls.fetch_add(1, Ordering::SeqCst);
+                if self.state.fail_discover.load(Ordering::SeqCst) {
+                    return Err(AppError::new(
+                        ErrorCode::Discovery,
+                        "Controlled discovery failure.",
+                    ));
+                }
+            }
+            Ok(match command {
+                ReadOnlyCommand::Hostname => "audit-sep-host\n",
+                ReadOnlyCommand::OsRelease => "NAME=Linux\nVERSION_ID=1\n",
+                ReadOnlyCommand::Kernel => "6.8.0\n",
+                ReadOnlyCommand::Architecture => "x86_64\n",
+                _ => "",
+            }
+            .into())
+        }
+        async fn disconnect(&self) -> Result<(), AppError> {
+            self.cancel.cancel();
+            Ok(())
+        }
+        fn is_closed(&self) -> bool {
+            self.cancel.is_cancelled()
+        }
+    }
+
+    #[async_trait]
+    impl MutationTransport<SystemdResetFailed> for AuditSepSession {
+        async fn dispatch(
+            &self,
+            _: &ConsumedAuthority<SystemdResetFailed>,
+            _: CancellationToken,
+        ) -> MutationTransportOutcome {
+            MutationTransportOutcome::CompletionConfirmed { success: true }
+        }
+    }
+    #[async_trait]
+    impl MutationTransport<SystemdTryRestart> for AuditSepSession {
+        async fn dispatch(
+            &self,
+            _: &ConsumedAuthority<SystemdTryRestart>,
+            _: CancellationToken,
+        ) -> MutationTransportOutcome {
+            MutationTransportOutcome::CompletionConfirmed { success: true }
+        }
+    }
+    #[async_trait]
+    impl MutationTransport<SystemdReload> for AuditSepSession {
+        async fn dispatch(
+            &self,
+            _: &ConsumedAuthority<SystemdReload>,
+            _: CancellationToken,
+        ) -> MutationTransportOutcome {
+            MutationTransportOutcome::CompletionConfirmed { success: true }
+        }
+    }
+    #[async_trait]
+    impl MutationTransport<SystemdStart> for AuditSepSession {
+        async fn dispatch(
+            &self,
+            _: &ConsumedAuthority<SystemdStart>,
+            _: CancellationToken,
+        ) -> MutationTransportOutcome {
+            MutationTransportOutcome::CompletionConfirmed { success: true }
+        }
+    }
+    #[async_trait]
+    impl TerminalConnector for AuditSepSession {
+        async fn open_terminal(
+            &self,
+            _: TerminalSize,
+            _: CancellationToken,
+        ) -> Result<Arc<dyn TerminalChannel>, AppError> {
+            Err(AppError::new(ErrorCode::TerminalUnavailable, "unused"))
+        }
+    }
+    #[async_trait]
+    impl ubgops_sftp::SftpConnector for AuditSepSession {
+        async fn open_sftp(
+            &self,
+            _: HostId,
+            _: HostSessionId,
+        ) -> Result<Arc<dyn ubgops_sftp::SftpClient>, AppError> {
+            Err(AppError::new(ErrorCode::SftpUnavailable, "unused"))
+        }
+    }
+
+    let state = Arc::new(AuditSepState {
+        connect_error: std::sync::Mutex::new(None),
+        fail_discover: AtomicBool::new(false),
+        connect_calls: AtomicUsize::new(0),
+        discover_calls: AtomicUsize::new(0),
+    });
+    let (profile, mut app, _) = setup(false);
+    Arc::get_mut(&mut app).expect("unique application").provider = Arc::new(AuditSepProvider {
+        state: state.clone(),
+    });
+
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
+
+    // Force every subsequent audit write to fail with Persistence.
+    let audit_path = profile.path().join("audit.jsonl");
+    std::fs::remove_file(&audit_path).unwrap();
+    std::fs::create_dir(&audit_path).unwrap();
+
+    let old_fp = HostFingerprint {
+        algorithm: "ssh-ed25519".into(),
+        sha256: format!("SHA256:{}", "A".repeat(43)),
+    };
+    let new_fp = HostFingerprint {
+        algorithm: "ssh-ed25519".into(),
+        sha256: format!("SHA256:{}", "B".repeat(43)),
+    };
+    let unknown_err = app
+        .known_hosts
+        .verify("localhost", 22, &old_fp)
+        .expect_err("first contact");
+    assert_eq!(unknown_err.code, ErrorCode::UnknownHostKey);
+    let challenge = (*unknown_err.host_key.clone().expect("challenge")).clone();
+
+    // 1. connect_host primary failure (UnknownHostKey) is preserved when audit fails.
+    *state.connect_error.lock().unwrap() = Some(unknown_err);
+    let connect_err = app.connect_host(host.id).await.unwrap_err();
+    assert_eq!(connect_err.code, ErrorCode::UnknownHostKey);
+    assert_eq!(state.connect_calls.load(Ordering::SeqCst), 1);
+    let awaiting = app.get_session(host.id).await.unwrap();
+    assert_eq!(awaiting.state, ConnectionState::AwaitingTrust);
+    assert_eq!(
+        awaiting.error.as_ref().and_then(|e| e.host_key.as_deref()),
+        Some(&challenge)
+    );
+
+    // 2. trust_host_key returns Ok(()) even when audit fails, and updates known_hosts once.
+    app.trust_host_key(host.id, challenge.clone())
+        .await
+        .expect("audit failure must not mask applied host key trust");
+    assert_eq!(
+        app.known_hosts.fingerprint("localhost", 22).unwrap(),
+        Some(old_fp.clone())
+    );
+    let after_trust = app.get_session(host.id).await.unwrap();
+    assert_eq!(after_trust.state, ConnectionState::Disconnected);
+    assert!(after_trust.error.is_none());
+    assert_eq!(
+        app.trust_host_key(host.id, challenge)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+
+    // 3. connect_host success is preserved when audit fails.
+    app.connect_host(host.id)
+        .await
+        .expect("audit failure must not hide live connected session");
+    assert_eq!(state.connect_calls.load(Ordering::SeqCst), 2);
+    let connected = app.get_session(host.id).await.unwrap();
+    assert_eq!(connected.state, ConnectionState::Connected);
+    assert!(connected.host_session_id.is_some());
+    assert!(connected.discovery.is_some());
+
+    // 4. refresh_host success and primary failure are both preserved when audit fails.
+    let discovers_before = state.discover_calls.load(Ordering::SeqCst);
+    app.refresh_host(host.id)
+        .await
+        .expect("audit failure must not mask successful discovery refresh");
+    assert_eq!(
+        state.discover_calls.load(Ordering::SeqCst),
+        discovers_before + 1
+    );
+    assert_eq!(
+        app.get_session(host.id).await.unwrap().state,
+        ConnectionState::Connected
+    );
+
+    state.fail_discover.store(true, Ordering::SeqCst);
+    app.refresh_host(host.id)
+        .await
+        .expect("optional probe failure becomes a warning and audit failure must not mask it");
+    assert_eq!(
+        state.discover_calls.load(Ordering::SeqCst),
+        discovers_before + 2
+    );
+    assert!(!app.slot(host.id).await.data.lock().await.refreshing);
+    assert!(
+        !app.get_session(host.id)
+            .await
+            .unwrap()
+            .discovery
+            .unwrap()
+            .warnings
+            .is_empty()
+    );
+
+    // 4b. refresh_host cancellation preserves ErrorCode::Cancelled rather than audit Persistence error.
+    let cancel_err_res = {
+        let slot = app.slot(host.id).await;
+        let cancel_token = slot.data.lock().await.cancel.clone();
+        cancel_token.cancel();
+        app.refresh_host(host.id).await.unwrap_err()
+    };
+    assert_eq!(cancel_err_res.code, ErrorCode::Cancelled);
+
+    // 5. disconnect_host succeeds cleanly even when audit fails.
+    app.disconnect_host(host.id)
+        .await
+        .expect("audit failure must not mask disconnect outcome");
+    let disconnected = app.get_session(host.id).await.unwrap();
+    assert_eq!(disconnected.state, ConnectionState::Disconnected);
+    assert!(disconnected.host_session_id.is_none());
+
+    // 6. execute_host_key_rotation preserves both primary Conflict error and applied Ok(()).
+    let changed_err = app
+        .known_hosts
+        .verify("localhost", 22, &new_fp)
+        .expect_err("changed key");
+    assert_eq!(changed_err.code, ErrorCode::ChangedHostKey);
+    {
+        let slot = app.slot(host.id).await;
+        let mut data = slot.data.lock().await;
+        data.view = HostSession::disconnected(host.id);
+        data.view.state = ConnectionState::Failed;
+        data.view.error = Some(changed_err);
+    }
+    let stale_plan = app.plan_host_key_rotation(host.id).await.unwrap();
+    app.slot(host.id).await.data.lock().await.generation += 1;
+    let rot_err = app
+        .execute_host_key_rotation(host.id, stale_plan.id)
+        .await
+        .unwrap_err();
+    assert_eq!(rot_err.code, ErrorCode::Conflict);
+    assert_eq!(
+        app.known_hosts.fingerprint("localhost", 22).unwrap(),
+        Some(old_fp)
+    );
+
+    let live_plan = app.plan_host_key_rotation(host.id).await.unwrap();
+    app.execute_host_key_rotation(host.id, live_plan.id)
+        .await
+        .expect("audit failure must not mask applied host key rotation");
+    assert_eq!(
+        app.known_hosts.fingerprint("localhost", 22).unwrap(),
+        Some(new_fp)
+    );
+    let after_rotate = app.get_session(host.id).await.unwrap();
+    assert_eq!(after_rotate.state, ConnectionState::Disconnected);
+    assert!(after_rotate.error.is_none());
+    assert_eq!(
+        app.execute_host_key_rotation(host.id, live_plan.id)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+}
+
+#[tokio::test]
+async fn remove_secret_failure_preserves_host_save_delete_audit_and_cleanup() {
+    struct FailDeleteSecretStore {
+        inner: Arc<dyn SecretStore>,
+        fail_delete: AtomicBool,
+        delete_calls: AtomicUsize,
+    }
+
+    impl SecretStore for FailDeleteSecretStore {
+        fn put(&self, id: HostId, credential: &Credential) -> Result<(), AppError> {
+            self.inner.put(id, credential)
+        }
+        fn get(&self, id: HostId) -> Result<Credential, AppError> {
+            self.inner.get(id)
+        }
+        fn delete(&self, id: HostId) -> Result<(), AppError> {
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_delete.load(Ordering::SeqCst) {
+                return Err(AppError::new(
+                    ErrorCode::SecureStorage,
+                    "Simulated secret cleanup failure.",
+                ));
+            }
+            self.inner.delete(id)
+        }
+    }
+
+    let (profile, mut app, _) = setup(false);
+    let real_secrets = app.secrets.clone();
+    let failing_secrets = Arc::new(FailDeleteSecretStore {
+        inner: real_secrets,
+        fail_delete: AtomicBool::new(false),
+        delete_calls: AtomicUsize::new(0),
+    });
+    Arc::get_mut(&mut app).expect("unique application").secrets = failing_secrets.clone();
+
+    let saved = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
+    let initial_cred_id = app.repository.get(saved.id).unwrap().credential_id;
+
+    // 1. save_host with credential replacement succeeds, warns on failed cleanup, and audits.
+    failing_secrets.fail_delete.store(true, Ordering::SeqCst);
+    let mut updated_input = input();
+    updated_input.id = Some(saved.id);
+    updated_input.display_name = "Updated Host".into();
+    let save_res = app
+        .save_host(updated_input, Some(credential()))
+        .await
+        .expect("secret cleanup failure must not fail committed host save");
+    assert_eq!(save_res.host.display_name, "Updated Host");
+    assert_eq!(save_res.audit_status, AuditWriteStatus::Persisted);
+    assert!(save_res.cleanup_warning.is_some());
+    assert_eq!(failing_secrets.delete_calls.load(Ordering::SeqCst), 1);
+    let stored_after_save = app.repository.get(saved.id).unwrap();
+    assert_eq!(stored_after_save.host.display_name, "Updated Host");
+    assert_ne!(stored_after_save.credential_id, initial_cred_id);
+    let save_events = audit_events(profile.path());
+    assert!(save_events.iter().any(|e| e.host == saved.id
+        && e.operation.kind == "host.save"
+        && e.operation.risk == OperationRisk::Low
+        && e.outcome == AuditOutcome::Success));
+
+    // 2. delete_host populates monitor + terminal, then fails remove_secret: metadata, cleanup, and audit all complete.
+    app.connect_host(saved.id).await.unwrap();
+    let host_session_id = app
+        .get_session(saved.id)
+        .await
+        .unwrap()
+        .host_session_id
+        .unwrap();
+    app.sample_host_monitor(saved.id, host_session_id)
+        .await
+        .unwrap();
+    app.open_terminal(saved.id, terminal_size()).await.unwrap();
+    assert!(app.monitor_baselines.lock().await.contains_key(&saved.id));
+    assert!(!app.terminals.list(saved.id).await.is_empty());
+
+    let delete_res = app
+        .delete_host(saved.id)
+        .await
+        .expect("secret cleanup failure must not abort host deletion or cleanup");
+    assert_eq!(delete_res.audit_status, AuditWriteStatus::Persisted);
+    assert!(delete_res.cleanup_warning.is_some());
+    assert_eq!(failing_secrets.delete_calls.load(Ordering::SeqCst), 2);
+    assert!(app.list_hosts().unwrap().is_empty());
+    assert!(!app.monitor_baselines.lock().await.contains_key(&saved.id));
+    assert!(!app.monitor_gates.lock().await.contains_key(&saved.id));
+    assert!(app.terminals.list(saved.id).await.is_empty());
+    assert!(!app.sessions.lock().await.contains_key(&saved.id));
+    let delete_events = audit_events(profile.path());
+    assert!(delete_events.iter().any(|e| e.host == saved.id
+        && e.operation.kind == "host.delete"
+        && e.operation.risk == OperationRisk::Low
+        && e.outcome == AuditOutcome::Success));
 }
