@@ -10,7 +10,9 @@ import type {
   AppError,
   CredentialInput,
   Host,
+  HostDeleteResult,
   HostInput,
+  HostSaveResult,
   HostKeyChallenge,
   HostKeyRotationPlan,
   HostMonitorSample,
@@ -39,6 +41,7 @@ import type {
   ConflictPolicy,
   DirectoryListing,
   FileOperationPlan,
+  FilePlanExecutionResult,
   LocalSelectionGrant,
   PrivateKeyImportGrant,
   RemoteEntry,
@@ -89,11 +92,11 @@ async function request<T>(command: string, args?: Record<string, unknown>): Prom
 export const hostApi = {
   list: () => request<Host[]>('list_hosts'),
   save: (input: HostInput, credential: CredentialInput | null, keyImportGrantId?: string | null) =>
-    request<Host>('save_host', { input, credential, keyImportGrantId: keyImportGrantId ?? null }),
+    request<HostSaveResult>('save_host', { input, credential, keyImportGrantId: keyImportGrantId ?? null }),
   choosePrivateKeyFile: () => request<PrivateKeyImportGrant | null>('choose_private_key_file'),
   discardPrivateKeyImport: (grantId: string) =>
     request<void>('discard_private_key_import', { grantId }),
-  delete: (hostId: string) => request<void>('delete_host', { hostId }),
+  delete: (hostId: string) => request<HostDeleteResult>('delete_host', { hostId }),
   session: (hostId: string) => request<HostSession>('get_session', { hostId }),
   connect: (hostId: string) => request<void>('connect_host', { hostId }),
   disconnect: (hostId: string) => request<void>('disconnect_host', { hostId }),
@@ -309,7 +312,8 @@ export const filesApi = {
   planDelete: (session: SftpOwnership, path: string) => request<FileOperationPlan>('plan_delete', { ...sftpArgs(session), path }),
   planSetPermissions: (session: SftpOwnership, path: string, mode: number) =>
     request<FileOperationPlan>('plan_set_permissions', { ...sftpArgs(session), path, mode }),
-  execute: (session: SftpOwnership, planId: string) => request<TransferJob[]>('execute_file_plan', { ...sftpArgs(session), planId }),
+  execute: (session: SftpOwnership, planId: string) =>
+    request<FilePlanExecutionResult>('execute_file_plan', { ...sftpArgs(session), planId }),
   discardPlan: (session: SftpOwnership, planId: string) => request<void>('discard_file_plan', { ...sftpArgs(session), planId }),
   discardEditorPlan: (session: SftpOwnership, planId: string) => request<boolean>('discard_file_plan', { ...sftpArgs(session), planId }),
   discardGrant: (session: SftpOwnership, grantId: string) => request<void>('discard_local_grant', { ...sftpArgs(session), grantId }),

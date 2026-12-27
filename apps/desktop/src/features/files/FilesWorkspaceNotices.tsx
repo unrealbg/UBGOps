@@ -24,6 +24,7 @@ export interface FilesWorkspaceNoticesProps {
   editorHoisted: boolean;
   canMutate: boolean;
   refreshError: RefreshErrorState | null;
+  auditWarning: string | null;
   binaryOpenPrompt: BinaryOpenPrompt | null;
   copyStatus: CopyStatusState | null;
   createdFileNotice: CreatedFileNoticeState | null;
@@ -33,6 +34,7 @@ export interface FilesWorkspaceNoticesProps {
   onDismissError: () => void;
   onRetryRefresh: (path: string) => void;
   onDismissRefreshError: () => void;
+  onDismissAuditWarning: () => void;
   onDownloadBinaryPrompt: (entry: RemoteEntry) => void;
   onTryTextBinaryPrompt: (entry: RemoteEntry) => void;
   onDismissBinaryPrompt: () => void;
@@ -55,6 +57,7 @@ export function FilesWorkspaceNotices({
   hasEditor,
   canMutate,
   refreshError,
+  auditWarning,
   binaryOpenPrompt,
   copyStatus,
   createdFileNotice,
@@ -64,6 +67,7 @@ export function FilesWorkspaceNotices({
   onDismissError,
   onRetryRefresh,
   onDismissRefreshError,
+  onDismissAuditWarning,
   onDownloadBinaryPrompt,
   onTryTextBinaryPrompt,
   onDismissBinaryPrompt,
@@ -123,6 +127,14 @@ export function FilesWorkspaceNotices({
               <Button onClick={() => onRetryRefresh(refreshError.path)}>Retry refresh</Button>
             )}
             <Button onClick={onDismissRefreshError}>Dismiss</Button>
+          </div>
+        </Notice>
+      )}
+      {auditWarning && (
+        <Notice tone="warning" data-testid="files-audit-warning-notice">
+          {auditWarning}
+          <div className="notice-action">
+            <Button onClick={onDismissAuditWarning}>Dismiss</Button>
           </div>
         </Notice>
       )}

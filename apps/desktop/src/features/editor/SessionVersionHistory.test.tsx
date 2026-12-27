@@ -754,10 +754,10 @@ describe('02B.3B Session Version History', () => {
     vi.spyOn(filesApi, 'planTextSave')
       .mockResolvedValueOnce(makeSavePlan(session, path, 'plan-t1'))
       .mockResolvedValueOnce(makeSavePlan(session, path, 'plan-restored'));
-    let resolveExecute!: (jobs: TransferJob[]) => void;
+    let resolveExecute!: (res: { jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }) => void;
     const executeSpy = vi.spyOn(filesApi, 'execute').mockImplementationOnce(
       () =>
-        new Promise<TransferJob[]>((resolve) => {
+        new Promise<{ jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }>((resolve) => {
           resolveExecute = resolve;
         }),
     );
@@ -804,7 +804,7 @@ describe('02B.3B Session Version History', () => {
     });
 
     await act(async () => {
-      resolveExecute([makeCompletedJob(session, path, 'job-t1')]);
+      resolveExecute({ jobs: [makeCompletedJob(session, path, 'job-t1')], auditStatus: 'persisted' });
       await savePromise;
     });
 
@@ -846,7 +846,7 @@ describe('02B.3B Session Version History', () => {
     expect(checkpoint!.text).toBe('line=v3-concurrent-t2\n');
 
     // Saving restored snapshot requires fresh plan & explicit approval
-    executeSpy.mockResolvedValueOnce([makeCompletedJob(session, path, 'job-restored')]);
+    executeSpy.mockResolvedValueOnce({ jobs: [makeCompletedJob(session, path, 'job-restored')], auditStatus: 'persisted' });
     await act(async () => {
       await apiRef.current!.prepareSave(docId, session);
     });
@@ -1370,7 +1370,7 @@ describe('02B.3B Session Version History', () => {
       .mockResolvedValueOnce(makeRemoteDoc({ id: 'edit-2b', hostId: session.hostId, hostSessionId: session.hostSessionId, sftpSessionId: session.id, path, text: 'alpha=1\n' }))
       .mockResolvedValueOnce(makeRemoteDoc({ id: 'edit-3', hostId: session.hostId, hostSessionId: session.hostSessionId, sftpSessionId: session.id, path, text: 'alpha=1\n' }));
     vi.spyOn(filesApi, 'planTextSave').mockResolvedValueOnce(makeSavePlan(session, path, 'plan-a1'));
-    vi.spyOn(filesApi, 'execute').mockResolvedValueOnce([makeCompletedJob(session, path, 'job-a1')]);
+    vi.spyOn(filesApi, 'execute').mockResolvedValueOnce({ jobs: [makeCompletedJob(session, path, 'job-a1')], auditStatus: 'persisted' });
 
     const apiRef = createRef<ReturnType<typeof useReadOnlyEditor> | null>();
     const { unmount } = render(
@@ -1640,10 +1640,10 @@ describe('02B.3B Session Version History', () => {
       }),
     );
     vi.spyOn(filesApi, 'planTextSave').mockResolvedValueOnce(makeSavePlan(sessionSave, pathSave, 'plan-unreg'));
-    let resolveExecute!: (jobs: TransferJob[]) => void;
+    let resolveExecute!: (res: { jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }) => void;
     vi.spyOn(filesApi, 'execute').mockImplementationOnce(
       () =>
-        new Promise<TransferJob[]>((resolve) => {
+        new Promise<{ jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }>((resolve) => {
           resolveExecute = resolve;
         }),
     );
@@ -1671,7 +1671,7 @@ describe('02B.3B Session Version History', () => {
     });
     await act(async () => {
       apiRef.current!.syncRegisteredHosts(['h1']);
-      resolveExecute([makeCompletedJob(sessionSave, pathSave, 'job-unreg')]);
+      resolveExecute({ jobs: [makeCompletedJob(sessionSave, pathSave, 'job-unreg')], auditStatus: 'persisted' });
       await savePromise;
     });
     expect(apiRef.current!.getDocumentHistory(saveTab!.id)).toEqual([]);

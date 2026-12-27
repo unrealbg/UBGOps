@@ -727,7 +727,7 @@ describe('workspace flows', () => {
     vi.mocked(hostApi.save).mockImplementation(async (input) => {
       const saved = { ...input, id: host.id };
       hosts = [saved];
-      return saved;
+      return { host: saved, auditStatus: 'persisted' };
     });
     const client = renderApp();
     await userEvent.click(await screen.findByRole('button', { name: 'Add your first host' }));
@@ -914,7 +914,7 @@ describe('workspace flows', () => {
       permissions: '-rw-r--r--',
     });
     vi.mocked(hostApi.disconnect).mockResolvedValue(undefined);
-    vi.mocked(hostApi.delete).mockResolvedValue(undefined);
+    vi.mocked(hostApi.delete).mockResolvedValue({ auditStatus: 'persisted' });
 
     const client = renderApp();
     await userEvent.click(await screen.findByRole('button', { name: `Open ${host.displayName}` }));
@@ -944,6 +944,43 @@ describe('workspace flows', () => {
     await waitFor(() => expect(hostApi.delete).toHaveBeenCalledWith(host.id));
     expect(screen.queryByTestId('mock-monaco-surface')).not.toBeInTheDocument();
     expect(client.getQueryCache().getAll().some((q) => JSON.stringify(q.state).includes('app-ro-1'))).toBe(false);
+  });
+
+  it('surfaces a non-fatal audit warning on host save and delete when audit persistence fails', async () => {
+    let hosts: Host[] = [];
+    vi.mocked(hostApi.list).mockImplementation(async () => hosts);
+    vi.mocked(hostApi.save).mockImplementation(async (input) => {
+      const saved = { ...input, id: host.id };
+      hosts = [saved];
+      return { host: saved, auditStatus: 'failed' };
+    });
+    vi.mocked(hostApi.delete).mockImplementation(async () => {
+      hosts = [];
+      return { auditStatus: 'failed' };
+    });
+    vi.mocked(hostApi.session).mockResolvedValue(disconnected);
+
+    renderApp();
+    await userEvent.click(await screen.findByRole('button', { name: 'Add your first host' }));
+    await userEvent.type(screen.getByLabelText('Display name'), 'Audit Test Host');
+    await userEvent.type(screen.getByLabelText('Hostname or IP'), 'audit.example.test');
+    await userEvent.type(screen.getByLabelText('Username'), 'ops');
+    await userEvent.selectOptions(screen.getByLabelText('Method'), 'password');
+    await userEvent.type(screen.getByLabelText('Password'), 'synthetic-pw');
+    await userEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Add host' }),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(await screen.findByTestId('app-audit-warning-notice')).toHaveTextContent(
+      'Saved host "Audit Test Host", but the local audit record could not be persisted.',
+    );
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Delete host' }));
+    await waitFor(() => expect(hostApi.delete).toHaveBeenCalledWith(host.id));
+    expect(await screen.findByTestId('app-audit-warning-notice')).toHaveTextContent(
+      'Deleted host "Audit Test Host", but the local audit record could not be persisted.',
+    );
   });
 
   it('toggles Editor Focus from viewer and Command Palette cleanly while keeping active PTY intact', async () => {

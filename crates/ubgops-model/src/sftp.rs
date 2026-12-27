@@ -308,6 +308,13 @@ pub struct TransferJob {
     pub retryable: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FilePlanExecutionResult {
+    pub jobs: Vec<TransferJob>,
+    pub audit_status: crate::AuditWriteStatus,
+}
+
 impl TransferJob {
     pub fn failed_policy(message: impl Into<String>) -> AppError {
         AppError::new(ErrorCode::FilePolicy, message)

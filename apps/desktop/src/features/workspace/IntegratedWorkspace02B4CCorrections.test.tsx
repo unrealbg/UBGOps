@@ -909,7 +909,7 @@ describe('02B.4C Corrective Regressions (REV-02B4C-01 through REV-02B4C-05)', ()
       vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
         makePlan(sftp1, 'plan-save-unknown', 'editText', '/host-a/app.conf', 'Edited text'),
       );
-      vi.mocked(filesApi.execute).mockResolvedValueOnce([
+      vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
         {
           id: 'job-unknown-1',
           hostId: hostA.id,
@@ -924,7 +924,7 @@ describe('02B.4C Corrective Regressions (REV-02B4C-01 through REV-02B4C-05)', ()
           error: null,
           retryable: false,
         },
-      ]);
+      ], auditStatus: 'persisted' });
       vi.mocked(filesApi.planDelete).mockImplementation(async (session, path) =>
         makePlan(session, `plan-del-${path}`, 'delete', path),
       );
@@ -1112,12 +1112,12 @@ describe('02B.4C Corrective Regressions (REV-02B4C-01 through REV-02B4C-05)', ()
       vi.mocked(filesApi.planDelete).mockImplementation(async (session, path) =>
         makePlan(session, `plan-del-${path.split('/').pop()}`, 'delete', path),
       );
-      const execADeferred = createDeferred<TransferJob[]>();
+      const execADeferred = createDeferred<{ jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }>();
       const executed: string[] = [];
       vi.mocked(filesApi.execute).mockImplementation(async (_session, planId) => {
         executed.push(planId);
         if (planId === 'plan-del-a.conf') return execADeferred.promise;
-        return [];
+        return { jobs: [], auditStatus: 'persisted' };
       });
 
       await userEvent.click(screen.getByRole('checkbox', { name: 'Select c.conf' }));
@@ -1142,7 +1142,7 @@ describe('02B.4C Corrective Regressions (REV-02B4C-01 through REV-02B4C-05)', ()
       });
 
       await act(async () => {
-        execADeferred.resolve([]);
+        execADeferred.resolve({ jobs: [], auditStatus: 'persisted' });
       });
 
       await waitFor(() => expect(filesApi.discardPlan).toHaveBeenCalledWith(sftpA, 'plan-del-b.conf'));
@@ -1164,10 +1164,10 @@ describe('02B.4C Corrective Regressions (REV-02B4C-01 through REV-02B4C-05)', ()
       vi.mocked(filesApi.planDelete).mockImplementation(async (session, path) =>
         makePlan(session, `plan-del-${path.split('/').pop()}`, 'delete', path),
       );
-      const execADeferred = createDeferred<TransferJob[]>();
+      const execADeferred = createDeferred<{ jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }>();
       vi.mocked(filesApi.execute).mockImplementation(async (_session, planId) => {
         if (planId === 'plan-del-a.conf') return execADeferred.promise;
-        return [];
+        return { jobs: [], auditStatus: 'persisted' };
       });
 
       const client = new QueryClient({

@@ -41,7 +41,7 @@ beforeEach(() => {
   vi.mocked(filesApi.discardPlan).mockResolvedValue();
   vi.mocked(filesApi.discardEditorPlan).mockResolvedValue(true);
   vi.mocked(filesApi.discardTextDocument).mockResolvedValue();
-  vi.mocked(filesApi.execute).mockResolvedValue([job('queued')]);
+  vi.mocked(filesApi.execute).mockResolvedValue({ jobs: [job('queued')], auditStatus: 'persisted' });
   vi.mocked(filesApi.openText).mockResolvedValue(document);
 });
 

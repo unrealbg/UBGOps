@@ -128,7 +128,7 @@ describe('Files workspace boundaries', () => {
   it('keeps hidden approvals out of the native modal layer without executing or rebinding them', async () => {
     vi.mocked(filesApi.chooseUploadFiles).mockResolvedValue(uploadGrant);
     vi.mocked(filesApi.planUpload).mockResolvedValue(uploadPlan());
-    vi.mocked(filesApi.execute).mockResolvedValue([]);
+    vi.mocked(filesApi.execute).mockResolvedValue({ jobs: [], auditStatus: 'persisted' });
     const view = renderFiles();
     await screen.findByDisplayValue('/home/test');
     await userEvent.click(screen.getByRole('button', { name: 'Upload files…' }));
@@ -472,7 +472,7 @@ describe('Files workspace boundaries', () => {
   it('executes a current approval once and removes it before a second click', async () => {
     vi.mocked(filesApi.chooseUploadFiles).mockResolvedValue(uploadGrant);
     vi.mocked(filesApi.planUpload).mockResolvedValue(uploadPlan());
-    vi.mocked(filesApi.execute).mockResolvedValue([]);
+    vi.mocked(filesApi.execute).mockResolvedValue({ jobs: [], auditStatus: 'persisted' });
     renderFiles();
     await screen.findByDisplayValue('/home/test');
     await userEvent.click(screen.getByRole('button', { name: 'Upload files…' }));
@@ -1406,7 +1406,7 @@ describe('Files workspace boundaries', () => {
       ],
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     });
-    vi.mocked(filesApi.execute).mockResolvedValue([]);
+    vi.mocked(filesApi.execute).mockResolvedValue({ jobs: [], auditStatus: 'persisted' });
     vi.mocked(filesApi.discardPlan).mockResolvedValue();
     vi.mocked(filesApi.discardGrant).mockResolvedValue();
 
@@ -1509,7 +1509,7 @@ describe('Files workspace boundaries', () => {
       ],
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     });
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([]);
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [], auditStatus: 'persisted' });
 
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
     render(
@@ -1779,7 +1779,7 @@ describe('Files workspace boundaries', () => {
 
     vi.mocked(filesApi.chooseUploadFolder).mockResolvedValue(folderGrant);
     vi.mocked(filesApi.planUpload).mockResolvedValueOnce(smallPlan);
-    vi.mocked(filesApi.execute).mockResolvedValue([]);
+    vi.mocked(filesApi.execute).mockResolvedValue({ jobs: [], auditStatus: 'persisted' });
 
     renderFiles();
     await screen.findByDisplayValue('/home/test');
@@ -1862,7 +1862,7 @@ describe('Files workspace boundaries', () => {
       .mockResolvedValueOnce(replacePlan);
     vi.mocked(filesApi.discardPlan).mockResolvedValue();
     vi.mocked(filesApi.discardGrant).mockResolvedValue();
-    vi.mocked(filesApi.execute).mockResolvedValue([]);
+    vi.mocked(filesApi.execute).mockResolvedValue({ jobs: [], auditStatus: 'persisted' });
 
     renderFiles();
     await screen.findByDisplayValue('/home/test');
@@ -1943,7 +1943,7 @@ describe('Files workspace boundaries', () => {
       },
       expiresAt: '2026-10-01T20:00:00Z',
     });
-    vi.mocked(filesApi.execute).mockResolvedValue([]);
+    vi.mocked(filesApi.execute).mockResolvedValue({ jobs: [], auditStatus: 'persisted' });
 
     renderFiles();
     await screen.findByText('releases');
@@ -2230,7 +2230,7 @@ describe('Files workspace boundaries', () => {
       items: [{ sourceDisplay: 'deploy.sh', destinationDisplay: '0644 -> 0755', sizeBytes: null }],
       expiresAt: '2026-10-01T20:00:00Z',
     });
-    vi.mocked(filesApi.execute).mockResolvedValue([]);
+    vi.mocked(filesApi.execute).mockResolvedValue({ jobs: [], auditStatus: 'persisted' });
 
     renderFiles();
     await screen.findByText('deploy.sh');
@@ -2366,5 +2366,40 @@ describe('Files workspace boundaries', () => {
     expect(within(dialog).queryByRole('group', { name: 'POSIX permission bits' })).not.toBeInTheDocument();
     expect(within(dialog).queryByLabelText('Octal permissions')).not.toBeInTheDocument();
     expect(within(dialog).queryByRole('button', { name: 'Apply permissions' })).not.toBeInTheDocument();
+  });
+
+  it('surfaces a non-fatal audit warning when execute_file_plan reports auditStatus failed while still updating state', async () => {
+    vi.mocked(filesApi.planCreateFile).mockResolvedValueOnce({
+      id: 'plan-create-audit-warn',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      kind: 'createFile',
+      risk: 'low',
+      conflictPolicy: null,
+      items: [
+        {
+          sourceDisplay: 'New file',
+          destinationDisplay: 'notes.txt',
+          sizeBytes: '0',
+          action: 'createNew',
+          hasConflict: false,
+        },
+      ],
+      expiresAt: '2026-10-01T20:00:00Z',
+    });
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [], auditStatus: 'failed' });
+
+    renderFiles();
+    await screen.findByDisplayValue('/home/test');
+    await userEvent.click(screen.getByRole('button', { name: 'New file' }));
+    const dialog = await screen.findByRole('dialog');
+    await userEvent.type(within(dialog).getByLabelText('Name'), 'notes.txt');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Create file' }));
+
+    expect(await screen.findByTestId('files-audit-warning-notice')).toHaveTextContent(
+      'Created file "notes.txt", but the local audit record could not be persisted.',
+    );
+    expect(await screen.findByTestId('files-created-notice')).toHaveTextContent('notes.txt');
   });
 });

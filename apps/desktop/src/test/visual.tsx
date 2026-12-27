@@ -151,7 +151,7 @@ hostApi.save = async () => {
     hostKey: null,
   };
 };
-hostApi.delete = async () => undefined;
+hostApi.delete = async () => ({ auditStatus: 'persisted' });
 
 updateApi.state = async () => ({
   currentVersion: '0.2.0',

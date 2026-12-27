@@ -399,7 +399,7 @@ describe('Editable Diff Viewer UI & Save Approval snapshot integrity (02B.3A)', 
   });
 
   it('freezes Save Approval diff snapshot against baseline, enforces read-only review panes, and supports DEF-09 concurrent local edit during T1 save', async () => {
-    let resolveExecute!: (jobs: TransferJob[]) => void;
+    let resolveExecute!: (res: { jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }) => void;
     vi.mocked(filesApi.execute).mockImplementation(
       () =>
         new Promise((resolve) => {
@@ -447,7 +447,7 @@ describe('Editable Diff Viewer UI & Save Approval snapshot integrity (02B.3A)', 
     vi.mocked(filesApi.openText).mockResolvedValue(
       makeRemoteDoc('ed-app-2', '/etc/app.conf', 'port=9001\n'),
     );
-    resolveExecute([makeJob('job-t1', 'queued')]);
+    resolveExecute({ jobs: [makeJob('job-t1', 'queued')], auditStatus: 'persisted' });
 
     await waitFor(() => expect(screen.getByLabelText('live-original-pane')).toHaveValue('port=9001\n'));
     expect(screen.getByLabelText('live-modified-pane')).toHaveValue('port=9002-t2\n');

@@ -2,6 +2,20 @@ use super::*;
 use std::sync::Arc;
 use ubgops_sftp::{LocalDirectory, LocalItem, MutationSpec, SftpClient};
 
+pub(crate) fn file_operation_audit_kind(kind: FileOperationKind) -> &'static str {
+    match kind {
+        FileOperationKind::EditText => "file.editor_save.accepted",
+        FileOperationKind::CreateDirectory => "file.create_directory",
+        FileOperationKind::CreateFile => "file.create_file",
+        FileOperationKind::Upload | FileOperationKind::Download => "file.transfer.accepted",
+        FileOperationKind::UploadTree => "file.upload_tree",
+        FileOperationKind::DownloadTree => "file.download_tree",
+        FileOperationKind::Rename => "file.rename",
+        FileOperationKind::Delete => "file.delete",
+        FileOperationKind::SetPermissions => "file.set_permissions",
+    }
+}
+
 impl Application {
     pub async fn open_sftp(&self, host_id: HostId) -> Result<SftpSessionInfo, AppError> {
         self.repository.get(host_id)?;
@@ -656,7 +670,7 @@ impl Application {
         host_session_id: HostSessionId,
         sftp_session_id: SftpSessionId,
         plan_id: FilePlanId,
-    ) -> Result<Vec<TransferJob>, AppError> {
+    ) -> Result<FilePlanExecutionResult, AppError> {
         let startup = self.sftp_lifecycle_gate(host_id).await;
         let _startup_guard = startup.lock().await;
         self.owned_sftp(host_id, host_session_id, sftp_session_id)
@@ -664,30 +678,17 @@ impl Application {
         let plan = self
             .file_plans
             .consume(plan_id, host_id, host_session_id, sftp_session_id)?;
-        let audit_kind = match plan.view.kind {
-            FileOperationKind::EditText => "file.editor_save.accepted",
-            FileOperationKind::CreateDirectory => "file.create_directory",
-            FileOperationKind::CreateFile => "file.create_file",
-            FileOperationKind::UploadTree => "file.upload_tree",
-            FileOperationKind::DownloadTree => "file.download_tree",
-            FileOperationKind::Rename => "file.rename",
-            FileOperationKind::Delete => "file.delete",
-            FileOperationKind::SetPermissions => "file.set_permissions",
-            _ => "file.transfer.accepted",
-        };
+        let audit_kind = file_operation_audit_kind(plan.view.kind);
+        let audit_risk = plan.view.risk;
         let started = Instant::now();
         let result = self.transfers.execute(plan).await;
-        self.record(
-            host_id,
-            audit_kind,
-            if result.is_ok() {
-                AuditOutcome::Success
-            } else {
-                AuditOutcome::Failed
-            },
-            started,
-        )?;
-        result
+        let audit_outcome = match &result {
+            Ok(_) => AuditOutcome::Success,
+            Err(error) => error_outcome(error),
+        };
+        let audit_status =
+            self.record_with_risk_status(host_id, audit_kind, audit_risk, audit_outcome, started);
+        result.map(|jobs| FilePlanExecutionResult { jobs, audit_status })
     }
 
     pub async fn discard_file_plan(

@@ -45,3 +45,10 @@ pub struct Operation {
     pub kind: String,
     pub risk: OperationRisk,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum AuditWriteStatus {
+    Persisted,
+    Failed,
+}

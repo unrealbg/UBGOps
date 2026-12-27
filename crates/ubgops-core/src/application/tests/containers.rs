@@ -3,7 +3,11 @@ use super::*;
 #[tokio::test]
 async fn containers_reads_do_not_append_audit_or_change_metadata_persistence() {
     let (dir, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let id = app
         .get_session(host.id)
@@ -28,7 +32,11 @@ async fn containers_reads_do_not_append_audit_or_change_metadata_persistence() {
 #[tokio::test]
 async fn containers_disconnected_and_stale_generation_fail_closed() {
     let (_dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     assert_eq!(
         app.list_host_containers(host.id, HostSessionId::new())
             .await
@@ -65,7 +73,11 @@ async fn containers_disconnected_and_stale_generation_fail_closed() {
 #[tokio::test]
 async fn containers_admission_is_independent_from_services_network_and_logs_both_directions() {
     let (_dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let id = app
         .get_session(host.id)
@@ -100,7 +112,11 @@ async fn containers_admission_is_independent_from_services_network_and_logs_both
 #[tokio::test]
 async fn containers_timeout_releases_admission_for_later_refresh() {
     let (_dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let id = app
         .get_session(host.id)
@@ -124,8 +140,16 @@ async fn containers_timeout_releases_admission_for_later_refresh() {
 #[tokio::test]
 async fn containers_requires_exact_session_keeps_hosts_independent_and_cleans_deleted_gate() {
     let (_dir, app, _) = setup(false);
-    let first = app.save_host(input(), Some(credential())).await.unwrap();
-    let second = app.save_host(input(), Some(credential())).await.unwrap();
+    let first = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
+    let second = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(first.id).await.unwrap();
     app.connect_host(second.id).await.unwrap();
     let first_session = app
@@ -175,7 +199,11 @@ async fn containers_requires_exact_session_keeps_hosts_independent_and_cleans_de
 #[tokio::test]
 async fn containers_busy_request_disconnect_and_reconnect_cannot_publish_old_session() {
     let (_dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let old_session = app
         .get_session(host.id)
@@ -231,7 +259,11 @@ async fn containers_global_limit_is_non_queuing_and_shutdown_clears_gates() {
     let (_dir, app, provider) = setup(false);
     let mut hosts = Vec::new();
     for _ in 0..5 {
-        let host = app.save_host(input(), Some(credential())).await.unwrap();
+        let host = app
+            .save_host(input(), Some(credential()))
+            .await
+            .unwrap()
+            .host;
         app.connect_host(host.id).await.unwrap();
         let session = app
             .get_session(host.id)
@@ -284,7 +316,11 @@ async fn containers_global_limit_is_non_queuing_and_shutdown_clears_gates() {
 #[tokio::test]
 async fn containers_remote_closure_edit_and_mutation_admission_reject_old_authority() {
     let (_dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let old_session = app
         .get_session(host.id)
@@ -353,7 +389,11 @@ async fn containers_remote_closure_edit_and_mutation_admission_reject_old_author
 #[tokio::test]
 async fn deleting_host_during_containers_read_revokes_result_and_removes_gate() {
     let (_dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session = app
         .get_session(host.id)

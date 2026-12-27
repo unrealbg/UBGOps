@@ -32,7 +32,8 @@ export function FilesTransferStrip({
   if (!primaryJob) return null;
   const queuedCount = Math.max(0, activeJobs.length - 1);
   const isTerminal = !isActiveTransferState(primaryJob.state);
-  const isError = primaryJob.state === 'failed' || primaryJob.state === 'outcomeUnknown';
+  const isOutcomeUnknown = primaryJob.state === 'outcomeUnknown';
+  const isError = primaryJob.state === 'failed';
   const isDone = primaryJob.state === 'completed';
   const isIndeterminate =
     !isTerminal &&
@@ -59,16 +60,30 @@ export function FilesTransferStrip({
   const verb = transferStatusVerb(primaryJob);
   const canCancelJob =
     !isTerminal && ['queued', 'preparing', 'transferring'].includes(primaryJob.state) && !!sftp;
-  const fillClass = isError
-    ? 'files-transfer-strip-fill--error'
-    : isDone
-      ? 'files-transfer-strip-fill--done'
-      : isIndeterminate
-        ? 'files-transfer-strip-fill--indeterminate'
-        : 'files-transfer-strip-fill--active';
+  const fillClass = isOutcomeUnknown
+    ? 'files-transfer-strip-fill--unknown'
+    : isError
+      ? 'files-transfer-strip-fill--error'
+      : isDone
+        ? 'files-transfer-strip-fill--done'
+        : isIndeterminate
+          ? 'files-transfer-strip-fill--indeterminate'
+          : 'files-transfer-strip-fill--active';
+  const stripStateClass = isOutcomeUnknown
+    ? 'files-transfer-strip--unknown'
+    : isError
+      ? 'files-transfer-strip--error'
+      : isDone
+        ? 'files-transfer-strip--done'
+        : '';
+  const unknownGuidance = primaryJob.error?.message
+    ? /verify|inspect/i.test(primaryJob.error.message)
+      ? primaryJob.error.message
+      : `${primaryJob.error.message} Verify the remote server state before retrying.`
+    : 'Transfer outcome could not be confirmed. Verify the remote server state before retrying.';
   return (
     <section
-      className={`files-transfer-strip ${isError ? 'files-transfer-strip--error' : isDone ? 'files-transfer-strip--done' : ''}`}
+      className={`files-transfer-strip ${stripStateClass}`}
       data-testid="files-transfer-strip"
       aria-label="Active transfer progress"
     >
@@ -133,8 +148,12 @@ export function FilesTransferStrip({
             : formatTransferBytes(primaryJob.confirmedBytes)}
           {!isTerminal && speed && speed > 0 ? ` · ${bytesPerSecond(speed)}` : ''}
         </span>
-        {primaryJob.error && (
-          <span className="files-transfer-strip-error">{primaryJob.error.message}</span>
+        {isOutcomeUnknown ? (
+          <span className="files-transfer-strip-warning">{unknownGuidance}</span>
+        ) : (
+          primaryJob.error && (
+            <span className="files-transfer-strip-error">{primaryJob.error.message}</span>
+          )
         )}
       </div>
     </section>

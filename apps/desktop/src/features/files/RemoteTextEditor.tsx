@@ -46,6 +46,7 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
   const [cancelNotice, setCancelNotice] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [auditWarning, setAuditWarning] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<'close' | 'reload' | null>(null);
   const planningGuard = useRef(false);
   const submittedText = useRef<string | null>(null);
@@ -362,8 +363,11 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     activeSaveOpIdRef.current = saveOpId;
     try {
       submittedText.current = pending.text;
+      setAuditWarning(null);
       setExecuting(true);
-      const jobs = await filesApi.execute(pending.session, pending.plan.id);
+      const execution = await filesApi.execute(pending.session, pending.plan.id);
+      const jobs = Array.isArray(execution?.jobs) ? execution.jobs : [];
+      const auditFailed = execution?.auditStatus === 'failed';
       if (!mounted.current || retired.current) {
         if (jobs.length === 1 && jobs[0]) {
           editorRegistry?.bindExternalTransferJob(activeDoc.id, saveOpId, jobs[0]);
@@ -399,6 +403,11 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
         saveOpId,
       };
       editorRegistry?.bindExternalTransferJob(activeDoc.id, saveOpId, job);
+      if (auditFailed) {
+        setAuditWarning(
+          'The save was accepted, but the local audit record could not be persisted.',
+        );
+      }
       if (job.state === 'completed') {
         submittedText.current = null;
         activeSaveOpIdRef.current = null;
@@ -536,6 +545,11 @@ export function RemoteTextEditor({ initial, host, session, connected, visible, t
     {stale && <Notice>Remote authority is stale or disconnected. Local text is retained; reload the remote file before saving.</Notice>}
     {jobId && <Notice>Saving staged text; wait for the transfer result.</Notice>}
     {error && <Notice>{error}</Notice>}
+    {auditWarning && (
+      <Notice tone="warning" data-testid="remote-editor-audit-warning">
+        {auditWarning}
+      </Notice>
+    )}
     {canceling && <Notice tone="neutral">Cancelling save review…</Notice>}
     {cancelNotice && <Notice tone="neutral">Save cancelled. Your unsaved changes are retained.</Notice>}
     <label className="field"><span>Remote text</span><textarea ref={textAreaRef} aria-label="Remote text" spellCheck={false} value={text} disabled={closeFrozen || !!jobId || !!approval || executing || reloading}

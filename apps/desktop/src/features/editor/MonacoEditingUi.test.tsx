@@ -382,7 +382,7 @@ describe('Milestone 02B.2C Unified Monaco Editing UI', () => {
 
     // Safe Save Approval -> Approve and Save -> Save confirmed & refreshed authority
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(makePlan('plan-ok', '/etc/app.conf', 6));
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-ok', 'completed')]);
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [makeJob('job-ok', 'completed')], auditStatus: 'persisted' });
     vi.mocked(filesApi.openText).mockResolvedValueOnce(makeEd('ed-2', '/etc/app.conf', 'key=2\n'));
 
     await userEvent.click(screen.getByRole('button', { name: 'Save' }));
@@ -405,7 +405,7 @@ describe('Milestone 02B.2C Unified Monaco Editing UI', () => {
     await screen.findByText('Discard unsaved changes?');
 
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(makePlan('plan-sc', '/etc/app.conf', 6));
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-sc', 'completed')]);
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [makeJob('job-sc', 'completed')], auditStatus: 'persisted' });
     vi.mocked(filesApi.openText).mockResolvedValueOnce(makeEd('ed-3', '/etc/app.conf', 'key=3\n'));
     await userEvent.click(screen.getByRole('button', { name: 'Save and close…' }));
     await screen.findByText('Approve remote text save');

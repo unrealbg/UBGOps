@@ -98,9 +98,18 @@ export function CompactMonitorStrip({
         ];
 
   const connections = sample?.activeConnections ?? [];
-  const totalConnections = connections.reduce((sum, bucket) => sum + bucket.count, 0);
+  const visibleConnections = connections.reduce((sum, bucket) => sum + bucket.count, 0);
+  const totalConnections = sample?.totalActiveConnections ?? visibleConnections;
+  const displayedConnections = connections
+    .slice(0, 3)
+    .reduce((sum, bucket) => sum + bucket.count, 0);
+  const hiddenConnectionsCount = Math.max(0, totalConnections - displayedConnections);
   const users = sample?.loggedInUsers ?? [];
-  const totalUserSessions = users.reduce((sum, user) => sum + user.sessions, 0);
+  const visibleUsers = users.length;
+  const visibleUserSessions = users.reduce((sum, user) => sum + user.sessions, 0);
+  const totalUsers = sample?.totalLoggedInUsers ?? visibleUsers;
+  const totalUserSessions = sample?.totalLoggedInSessions ?? visibleUserSessions;
+  const hiddenUsersCount = Math.max(0, totalUsers - Math.min(2, visibleUsers));
 
   const txText = formatCompactRate(sample?.networkTxBytesPerSecond, monitor.networkUnavailable);
   const rxText = formatCompactRate(sample?.networkRxBytesPerSecond, monitor.networkUnavailable);
@@ -214,7 +223,7 @@ export function CompactMonitorStrip({
         <span
           className="compact-monitor-item"
           data-testid="compact-monitor-connections"
-          title={`Established connections (${totalConnections}): ${connections.map((b) => `${b.count} on port ${b.port}`).join(', ')}`}
+          title={`Established connections (${totalConnections}): ${connections.map((b) => `${b.count} on port ${b.port}`).join(', ')}${totalConnections > visibleConnections ? ` (showing top ${connections.length} port groups; ${visibleConnections} of ${totalConnections} connections)` : ''}`}
         >
           <span className="compact-monitor-label">Conn</span>
           <strong>
@@ -222,6 +231,7 @@ export function CompactMonitorStrip({
               .slice(0, 3)
               .map((b) => `${b.count}(:${b.port})`)
               .join(' ')}
+            {hiddenConnectionsCount > 0 ? ` +${hiddenConnectionsCount}` : ''}
           </strong>
         </span>
       )}
@@ -230,7 +240,7 @@ export function CompactMonitorStrip({
         <span
           className="compact-monitor-item"
           data-testid="compact-monitor-users"
-          title={`Logged-in users (${totalUserSessions}): ${users.map((u) => `${u.username} × ${u.sessions}`).join(', ')}`}
+          title={`Logged-in: ${totalUsers} ${totalUsers === 1 ? 'user' : 'users'} (${totalUserSessions} ${totalUserSessions === 1 ? 'session' : 'sessions'}): ${users.map((u) => `${u.username} × ${u.sessions}`).join(', ')}${totalUsers > visibleUsers ? ` (showing top ${visibleUsers} of ${totalUsers} users)` : ''}`}
         >
           <span className="compact-monitor-label">Users</span>
           <strong>
@@ -238,7 +248,7 @@ export function CompactMonitorStrip({
               .slice(0, 2)
               .map((u) => (u.sessions > 1 ? `${u.username}×${u.sessions}` : u.username))
               .join(', ')}
-            {users.length > 2 ? ` +${users.length - 2}` : ''}
+            {hiddenUsersCount > 0 ? ` +${hiddenUsersCount}` : ''}
           </strong>
         </span>
       )}

@@ -1,8 +1,12 @@
-export function bytes(value: number | null): string {
-  if (value === null || !Number.isFinite(value) || value < 0) return 'Unavailable';
+export function bytes(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value) || value < 0) return 'Unavailable';
   if (value === 0) return '0 B';
+  if (value < 1) return '<1 B';
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
-  const index = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1);
+  const index = Math.max(
+    0,
+    Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1),
+  );
   return `${(value / 1024 ** index).toLocaleString('en-US', { maximumFractionDigits: index > 0 ? 1 : 0 })} ${units[index]}`;
 }
 
@@ -38,6 +42,7 @@ export function observedTime(value: string): string {
       });
 }
 
-export function bytesPerSecond(value: number | null): string {
-  return value === null ? 'Unavailable' : `${bytes(value)}/s`;
+export function bytesPerSecond(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value) || value < 0) return 'Unavailable';
+  return `${bytes(value)}/s`;
 }

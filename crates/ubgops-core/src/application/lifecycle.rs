@@ -167,12 +167,14 @@ impl Application {
         if let Some(transport) = transport {
             transport.disconnect().await?;
         }
-        self.record(
+        let _ = self.record_with_risk_status(
             id,
             "connection.disconnect",
+            OperationRisk::ReadOnly,
             AuditOutcome::Success,
             work.started,
-        )
+        );
+        Ok(())
     }
     pub async fn reconnect_host(&self, id: HostId) -> Result<(), AppError> {
         self.disconnect_host(id).await?;

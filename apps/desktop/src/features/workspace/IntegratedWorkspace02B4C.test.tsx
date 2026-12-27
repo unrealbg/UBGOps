@@ -890,7 +890,7 @@ describe('02B.4C Integrated Workspace Synchronization, Persistence & UI Refineme
       // 2. Confirmed save refreshes exact directory and preserves notes.txt selection
       const confirmPlan = makePlan(sftp, 'plan-confirm-1', 'editText', `/${hostA.id}/app.conf`);
       vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(confirmPlan);
-      vi.mocked(filesApi.execute).mockResolvedValueOnce([
+      vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
         {
           id: 'save-job-1',
           hostId: hostA.id,
@@ -905,7 +905,7 @@ describe('02B.4C Integrated Workspace Synchronization, Persistence & UI Refineme
           error: null,
           retryable: false,
         },
-      ]);
+      ], auditStatus: 'persisted' });
       vi.mocked(filesApi.list).mockResolvedValueOnce(
         makeListing(sftp, `/${hostA.id}`, '99'),
       );
@@ -928,7 +928,7 @@ describe('02B.4C Integrated Workspace Synchronization, Persistence & UI Refineme
       vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
         makePlan(sftp, 'plan-unknown-1', 'editText', `/${hostA.id}/app.conf`),
       );
-      vi.mocked(filesApi.execute).mockResolvedValueOnce([
+      vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
         {
           id: 'save-job-unknown',
           hostId: hostA.id,
@@ -943,7 +943,7 @@ describe('02B.4C Integrated Workspace Synchronization, Persistence & UI Refineme
           error: { code: 'outcomeUnknown', message: 'Timed out waiting for rename', hostKey: null },
           retryable: false,
         },
-      ]);
+      ], auditStatus: 'persisted' });
       await userEvent.type(
         screen.getByRole('textbox', { name: 'Editable Monaco buffer for app.conf' }),
         'v3',
@@ -974,7 +974,7 @@ describe('02B.4C Integrated Workspace Synchronization, Persistence & UI Refineme
       vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
         makePlan(sftp, 'plan-hidden-save', 'editText', `/${hostA.id}/app.conf`),
       );
-      vi.mocked(filesApi.execute).mockResolvedValueOnce([
+      vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
         {
           id: 'save-job-hidden',
           hostId: hostA.id,
@@ -989,7 +989,7 @@ describe('02B.4C Integrated Workspace Synchronization, Persistence & UI Refineme
           error: null,
           retryable: false,
         },
-      ]);
+      ], auditStatus: 'persisted' });
       vi.mocked(filesApi.openText).mockResolvedValueOnce(
         makeTextDoc(sftp, `/${hostA.id}/app.conf`, 'line=1\nhidden-saved', 'ed-hidden-2'),
       );

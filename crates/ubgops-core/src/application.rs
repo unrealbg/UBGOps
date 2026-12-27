@@ -57,10 +57,10 @@ fn cancelled() -> AppError {
     AppError::new(ErrorCode::Cancelled, "Connection was cancelled.")
 }
 fn error_outcome(error: &AppError) -> AuditOutcome {
-    if error.code == ErrorCode::Cancelled {
-        AuditOutcome::Cancelled
-    } else {
-        AuditOutcome::Failed
+    match error.code {
+        ErrorCode::OutcomeUnknown => AuditOutcome::OutcomeUnknown,
+        ErrorCode::Cancelled => AuditOutcome::Cancelled,
+        _ => AuditOutcome::Failed,
     }
 }
 mod connection;
@@ -195,7 +195,9 @@ impl Application {
             "connection.connect" | "connection.disconnect" | "discovery.refresh" => {
                 OperationRisk::ReadOnly
             }
-            "identity.trust" | "identity.rotate" => OperationRisk::High,
+            "identity.trust" | "identity.rotate" | "file.editor_save.accepted" => {
+                OperationRisk::High
+            }
             "host.save" | "host.delete" | "file.create_directory" | "file.create_file" => {
                 OperationRisk::Low
             }
@@ -203,8 +205,7 @@ impl Application {
             | "file.set_permissions"
             | "file.transfer.accepted"
             | "file.upload_tree"
-            | "file.download_tree"
-            | "file.editor_save.accepted" => OperationRisk::Moderate,
+            | "file.download_tree" => OperationRisk::Moderate,
             "file.delete" => OperationRisk::Destructive,
             _ => {
                 return Err(AppError::new(
@@ -238,6 +239,24 @@ impl Application {
             outcome,
             started.elapsed().as_millis().min(u64::MAX as u128) as u64,
         ))
+    }
+
+    fn record_with_risk_status(
+        &self,
+        id: HostId,
+        kind: &str,
+        risk: OperationRisk,
+        outcome: AuditOutcome,
+        started: Instant,
+    ) -> AuditWriteStatus {
+        if self
+            .record_with_risk(id, kind, risk, outcome, started)
+            .is_ok()
+        {
+            AuditWriteStatus::Persisted
+        } else {
+            AuditWriteStatus::Failed
+        }
     }
     /// Performs resource shutdown after process-wide command admission is sealed and drained.
     /// Repeating this operation after successful cleanup is safe; transfer admission remains

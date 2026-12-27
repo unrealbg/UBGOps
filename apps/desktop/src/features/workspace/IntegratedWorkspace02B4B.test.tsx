@@ -980,7 +980,7 @@ describe('02B.4B Integrated Workspace Core', () => {
       retryable: false,
     };
     vi.mocked(filesApi.planTextSave).mockResolvedValue(plan);
-    vi.mocked(filesApi.execute).mockResolvedValue([saveJob]);
+    vi.mocked(filesApi.execute).mockResolvedValue({ jobs: [saveJob], auditStatus: 'persisted' });
 
     await openHostTerminalAndFiles(hostA);
     const row = (await screen.findByText(/app\.conf/)).closest('tr')!;

@@ -247,4 +247,86 @@ describe('compact monitoring ownership and cadence', () => {
     // CPU + RAM + 3 mountpoints = 5 micro-bars.
     expect(bar.querySelectorAll('.compact-microbar').length).toBe(5);
   });
+
+  it('distinguishes unique users from sessions and displays pre-truncation totals', async () => {
+    mocks.sample.mockResolvedValueOnce(
+      sample({
+        loggedInUsers: [{ username: 'ops', sessions: 3 }],
+        totalLoggedInUsers: 1,
+        totalLoggedInSessions: 3,
+      }),
+    );
+    const view = render(<CompactMonitorStrip {...props} />);
+    await flush();
+    const singleUser = screen.getByTestId('compact-monitor-users');
+    expect(singleUser.getAttribute('title')).toContain('1 user (3 sessions)');
+    expect(singleUser.getAttribute('title')).not.toContain('Logged-in users (3)');
+    expect(singleUser).toHaveTextContent('ops×3');
+
+    view.unmount();
+    mocks.sample.mockResolvedValueOnce(
+      sample({
+        loggedInUsers: [
+          { username: 'u1', sessions: 3 },
+          { username: 'u2', sessions: 1 },
+          { username: 'u3', sessions: 1 },
+          { username: 'u4', sessions: 1 },
+          { username: 'u5', sessions: 1 },
+          { username: 'u6', sessions: 1 },
+          { username: 'u7', sessions: 1 },
+          { username: 'u8', sessions: 1 },
+        ],
+        totalLoggedInUsers: 9,
+        totalLoggedInSessions: 11,
+        activeConnections: [
+          { port: 22, count: 5 },
+          { port: 443, count: 4 },
+          { port: 8080, count: 3 },
+          { port: 9001, count: 2 },
+          { port: 9002, count: 2 },
+          { port: 9003, count: 2 },
+        ],
+        totalActiveConnections: 20,
+      }),
+    );
+    render(<CompactMonitorStrip {...props} />);
+    await flush();
+    const usersEl = screen.getByTestId('compact-monitor-users');
+    expect(usersEl).toHaveTextContent('u1×3, u2 +7');
+    expect(usersEl.getAttribute('title')).toContain('9 users (11 sessions)');
+    expect(usersEl.getAttribute('title')).toContain('showing top 8 of 9 users');
+
+    const connEl = screen.getByTestId('compact-monitor-connections');
+    expect(connEl).toHaveTextContent('5(:22) 4(:443) 3(:8080) +8');
+    expect(connEl.getAttribute('title')).toContain('Established connections (20)');
+    expect(connEl.getAttribute('title')).toContain('showing top 6 port groups; 18 of 20 connections');
+  });
+
+  it('continues polling after ignoring a foreign-session sample and stops on session switch or unmount', async () => {
+    mocks.sample
+      .mockResolvedValueOnce(sample({ hostSessionId: 'wrong-session', cpuUsagePercent: 91 }))
+      .mockResolvedValueOnce(sample({ hostSessionId: 'session-a', cpuUsagePercent: 22 }))
+      .mockResolvedValue(sample({ hostSessionId: 'session-b', cpuUsagePercent: 33 }));
+
+    const view = render(<CompactMonitorStrip {...props} />);
+    await flush();
+    const bar = screen.getByRole('region', { name: 'SSH workspace monitoring' });
+    expect(bar).not.toHaveTextContent('91.0%');
+    expect(bar).toHaveTextContent('CPU…');
+    expect(mocks.sample).toHaveBeenCalledTimes(1);
+
+    await advance(5_000);
+    expect(mocks.sample).toHaveBeenCalledTimes(2);
+    expect(bar).toHaveTextContent('CPU22.0%');
+
+    view.rerender(<CompactMonitorStrip {...props} hostSessionId="session-b" />);
+    await flush();
+    expect(bar).toHaveTextContent('CPU33.0%');
+    expect(mocks.sample).toHaveBeenCalledTimes(3);
+
+    view.unmount();
+    expect(vi.getTimerCount()).toBe(0);
+    await advance(20_000);
+    expect(mocks.sample).toHaveBeenCalledTimes(3);
+  });
 });

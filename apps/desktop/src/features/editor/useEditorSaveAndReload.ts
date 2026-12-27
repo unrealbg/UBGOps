@@ -1042,7 +1042,9 @@ export function useEditorSaveAndReload({ core, mutationProtection, settleSaveAtt
       }));
 
       try {
-        const jobs = await filesApi.execute(owner, pending.plan.id);
+        const execution = await filesApi.execute(owner, pending.plan.id);
+        const jobs = Array.isArray(execution?.jobs) ? execution.jobs : [];
+        const auditFailed = execution?.auditStatus === 'failed';
         const job = jobs[0];
 
         if (
@@ -1072,6 +1074,9 @@ export function useEditorSaveAndReload({ core, mutationProtection, settleSaveAtt
         attempt.jobId = job.id;
         attempt.expectedDestinationDisplay = job.destinationDisplay;
         attempt.phase = 'transferring';
+        const auditWarningMessage = auditFailed
+          ? 'The save was accepted, but the local audit record could not be persisted.'
+          : null;
         updateTab(documentId, (doc) => {
           if (doc.activeSaveOpId !== saveOpId) return doc;
           return {
@@ -1079,6 +1084,7 @@ export function useEditorSaveAndReload({ core, mutationProtection, settleSaveAtt
             activeTransferJobId: job.id,
             editDocumentId: null,
             retainedAuthority: null,
+            ...(auditWarningMessage ? { editError: auditWarningMessage } : {}),
           };
         });
 
@@ -1089,6 +1095,12 @@ export function useEditorSaveAndReload({ core, mutationProtection, settleSaveAtt
           job.state === 'outcomeUnknown'
         ) {
           await settleTransferJobRecord(attempt, job);
+          if (auditWarningMessage) {
+            updateTab(documentId, (doc) => ({
+              ...doc,
+              editError: doc.editError ? `${doc.editError} ${auditWarningMessage}` : auditWarningMessage,
+            }));
+          }
         }
         return job;
       } catch (reason) {

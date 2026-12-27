@@ -521,7 +521,7 @@ describe('02B.4B Corrective Regressions (REV-02B4B-01 through REV-02B4B-07)', ()
       };
       hostsList = [...hostsList, saved];
       sessionsMap[saved.id] = makeSession(saved.id, `hs-${saved.id}-1`, 2, 'disconnected');
-      return saved;
+      return { host: saved, auditStatus: 'persisted' };
     });
     vi.mocked(updateApi.state).mockResolvedValue({
       currentVersion: '0.1.2',
@@ -760,7 +760,7 @@ describe('02B.4B Corrective Regressions (REV-02B4B-01 through REV-02B4B-07)', ()
         retryable: false,
       };
       vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(savePlan);
-      vi.mocked(filesApi.execute).mockResolvedValueOnce([queuedJob]);
+      vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [queuedJob], auditStatus: 'persisted' });
 
       const legacyTextarea = await openLegacyFile('notes.txt');
       await userEvent.type(legacyTextarea, 'saved-edit');
@@ -910,7 +910,7 @@ describe('02B.4B Corrective Regressions (REV-02B4B-01 through REV-02B4B-07)', ()
       );
       const deferredPlan = deferred<FileOperationPlan>();
       vi.mocked(filesApi.planDelete).mockReturnValueOnce(deferredPlan.promise);
-      vi.mocked(filesApi.execute).mockResolvedValueOnce([]);
+      vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [], auditStatus: 'persisted' });
 
       await openHostThreePane(hostA);
       await userEvent.click(screen.getByRole('checkbox', { name: 'Select notes.txt' }));
@@ -1167,7 +1167,7 @@ describe('02B.4B Corrective Regressions (REV-02B4B-01 through REV-02B4B-07)', ()
       const deferredA2 = deferred<FileOperationPlan>();
       const planA2 = { ...planA, id: 'plan-for-doc-a-2' };
       vi.mocked(filesApi.planTextSave).mockReturnValueOnce(deferredA2.promise);
-      vi.mocked(filesApi.execute).mockResolvedValueOnce([
+      vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [
         {
           id: 'job-doc-a-2',
           hostId: hostA.id,
@@ -1182,7 +1182,7 @@ describe('02B.4B Corrective Regressions (REV-02B4B-01 through REV-02B4B-07)', ()
           error: null,
           retryable: false,
         },
-      ]);
+      ], auditStatus: 'persisted' });
       await userEvent.click(screen.getByRole('tab', { name: /app\.conf/ }));
       await userEvent.click(screen.getByRole('button', { name: 'Save' }));
       await userEvent.click(screen.getByRole('tab', { name: /notes\.txt/ }));

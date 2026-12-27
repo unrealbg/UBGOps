@@ -734,14 +734,14 @@ describe('02B.2D Unified Lifecycle Closure Invariants', () => {
     const user = userEvent.setup();
     let ctx!: ReturnType<typeof useReadOnlyEditor>;
     let resolvePlan!: (p: FileOperationPlan) => void;
-    let resolveExec!: (jobs: TransferJob[]) => void;
+    let resolveExec!: (res: { jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }) => void;
     let resolveDiscard!: () => void;
 
     vi.mocked(filesApi.planTextSave).mockImplementation(
       () => new Promise<FileOperationPlan>((r) => { resolvePlan = r; }),
     );
     vi.mocked(filesApi.execute).mockImplementation(
-      () => new Promise<TransferJob[]>((r) => { resolveExec = r; }),
+      () => new Promise<{ jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }>((r) => { resolveExec = r; }),
     );
     vi.mocked(filesApi.discardTextDocument).mockImplementation(
       () => new Promise<void>((r) => { resolveDiscard = r; }),
@@ -796,7 +796,7 @@ describe('02B.2D Unified Lifecycle Closure Invariants', () => {
     expect(ctx.getProtectedWorkSnapshot().unbypassableActiveCount).toBe(1);
 
     await act(async () => {
-      resolveExec([makeJob('job-shared-1', 'queued')]);
+      resolveExec({ jobs: [makeJob('job-shared-1', 'queued')], auditStatus: 'persisted' });
     });
     expect(ctx.getProtectedWorkSnapshot().inFlightSaveCount).toBe(1);
     expect(ctx.getProtectedWorkSnapshot().unbypassableActiveCount).toBe(1);
@@ -1149,11 +1149,11 @@ describe('02B.2D Unified Lifecycle Closure Invariants', () => {
   it('CLOSURE-03a: Goal 02C missing job polls, poll failures, and unmount while executing establish persistent destination fences', async () => {
     vi.useFakeTimers();
     let ctx!: ReturnType<typeof useReadOnlyEditor>;
-    let resolveExecHung!: (jobs: TransferJob[]) => void;
+    let resolveExecHung!: (res: { jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }) => void;
 
     vi.mocked(filesApi.openText).mockResolvedValue(makeEd('doc-g02c-poll', '/etc/poll.conf', 'k=1\n'));
     vi.mocked(filesApi.planTextSave).mockResolvedValue(makePlan('plan-poll', '/etc/poll.conf'));
-    vi.mocked(filesApi.execute).mockResolvedValueOnce([makeJob('job-missing', 'queued', '/etc/poll.conf')]);
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({ jobs: [makeJob('job-missing', 'queued', '/etc/poll.conf')], auditStatus: 'persisted' });
     vi.mocked(filesApi.transfers).mockResolvedValue([]);
 
     const { rerender } = render(
@@ -1198,7 +1198,7 @@ describe('02B.2D Unified Lifecycle Closure Invariants', () => {
     // Now test unmount while executing in Goal 02C
     vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(makePlan('plan-unmount', '/etc/unmount.conf'));
     vi.mocked(filesApi.execute).mockImplementationOnce(
-      () => new Promise<TransferJob[]>((r) => { resolveExecHung = r; }),
+      () => new Promise<{ jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }>((r) => { resolveExecHung = r; }),
     );
     rerender(
       <ReadOnlyEditorProvider>
@@ -1239,7 +1239,7 @@ describe('02B.2D Unified Lifecycle Closure Invariants', () => {
     });
     expect(ctx.unresolvedMutationFences).toHaveLength(1);
     expect(ctx.unresolvedMutationFences[0]?.path).toBe('/etc/unmount.conf');
-    resolveExecHung([]);
+    resolveExecHung({ jobs: [], auditStatus: 'persisted' });
     vi.useRealTimers();
   });
 });

@@ -251,7 +251,7 @@ describe('EditorLifecycleStateMachine deterministic transitions & invariants (Ta
     });
     expect(result.current.documents[0]?.editState).toBe('savePreparation');
 
-    let resolveExec!: (jobs: TransferJob[]) => void;
+    let resolveExec!: (res: { jobs: TransferJob[]; auditStatus: 'persisted' | 'failed' }) => void;
     vi.mocked(filesApi.execute).mockImplementationOnce(
       () => new Promise((r) => { resolveExec = r; }),
     );
@@ -269,7 +269,7 @@ describe('EditorLifecycleStateMachine deterministic transitions & invariants (Ta
     });
     assertAllInvariants(result.current, session);
 
-    resolveExec([makeJob('j-1', 'transferring', session)]);
+    resolveExec({ jobs: [makeJob('j-1', 'transferring', session)], auditStatus: 'persisted' });
     await act(async () => {
       await execP;
     });
@@ -354,7 +354,7 @@ describe('EditorLifecycleStateMachine deterministic transitions & invariants (Ta
       }
       const jid = `job-fuzz-${++seq}`;
       const terminal = r < 0.55 ? 'failed' : r < 0.7 ? 'cancelled' : 'completed';
-      return [makeJob(jid, terminal, { ...session, ...s })];
+      return { jobs: [makeJob(jid, terminal, { ...session, ...s })], auditStatus: 'persisted' };
     });
 
     const { result } = renderHook(() => useReadOnlyEditor(), { wrapper });

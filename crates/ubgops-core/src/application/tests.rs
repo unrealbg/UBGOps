@@ -408,7 +408,11 @@ fn queue_service_replies(provider: &TestProvider, replies: impl IntoIterator<Ite
 }
 
 async fn add_connected_host(app: &Application) -> (HostId, HostSessionId) {
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session = app
         .get_session(host.id)
@@ -497,7 +501,8 @@ async fn host_operation_waiter_does_not_hold_global_metadata_gate() {
     let first = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("first host");
+        .expect("first host")
+        .host;
     let execution_gate = app
         .remote_operations
         .lifecycle_guard(first.id)
@@ -555,7 +560,8 @@ async fn host_crud_revisions_and_connected_edit_policy() {
     let host = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("create");
+        .expect("create")
+        .host;
     let old_ref = app.repository.get(host.id).expect("host").credential_id;
     let mut edit = input();
     edit.id = Some(host.id);
@@ -586,11 +592,13 @@ async fn cancellation_cannot_publish_stale_results_and_hosts_are_independent() {
     let first = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("first");
+        .expect("first")
+        .host;
     let second = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("second");
+        .expect("second")
+        .host;
     let task_app = app.clone();
     let task = tokio::spawn(async move { task_app.connect_host(first.id).await });
     provider.started.notified().await;
@@ -643,11 +651,13 @@ async fn monitoring_is_owned_by_exact_session_and_isolated_by_host() {
     let first = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("first");
+        .expect("first")
+        .host;
     let second = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("second");
+        .expect("second")
+        .host;
     app.connect_host(first.id).await.expect("connect first");
     app.connect_host(second.id).await.expect("connect second");
     let first_session = app
@@ -691,8 +701,16 @@ async fn monitoring_is_owned_by_exact_session_and_isolated_by_host() {
 #[tokio::test]
 async fn services_require_exact_session_and_keep_hosts_independent() {
     let (_dir, app, _) = setup(false);
-    let first = app.save_host(input(), Some(credential())).await.unwrap();
-    let second = app.save_host(input(), Some(credential())).await.unwrap();
+    let first = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
+    let second = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(first.id).await.unwrap();
     app.connect_host(second.id).await.unwrap();
     let first_session = app
@@ -738,7 +756,11 @@ async fn services_require_exact_session_and_keep_hosts_independent() {
 #[tokio::test]
 async fn services_reject_busy_and_delayed_old_session_after_disconnect_reconnect() {
     let (_dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let old_session = app
         .get_session(host.id)
@@ -784,7 +806,11 @@ async fn services_global_limit_is_non_queuing_and_shutdown_clears_gates() {
     let (_dir, app, provider) = setup(false);
     let mut hosts = Vec::new();
     for _ in 0..5 {
-        let host = app.save_host(input(), Some(credential())).await.unwrap();
+        let host = app
+            .save_host(input(), Some(credential()))
+            .await
+            .unwrap()
+            .host;
         app.connect_host(host.id).await.unwrap();
         let session = app
             .get_session(host.id)
@@ -831,7 +857,11 @@ async fn services_global_limit_is_non_queuing_and_shutdown_clears_gates() {
 #[tokio::test]
 async fn services_remote_closure_and_host_edit_cannot_restore_old_inventory() {
     let (_dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let first_session = app
         .get_session(host.id)
@@ -892,7 +922,11 @@ async fn services_remote_closure_and_host_edit_cannot_restore_old_inventory() {
 #[tokio::test]
 async fn reset_failed_plans_only_backend_observed_failed_units_and_executes_once() {
     let (dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session = app
         .get_session(host.id)
@@ -986,7 +1020,11 @@ async fn reset_failed_plans_only_backend_observed_failed_units_and_executes_once
 #[tokio::test]
 async fn service_capabilities_are_operation_specific_and_try_restart_is_one_shot() {
     let (directory, app, session_transport) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session = app
         .get_session(host.id)
@@ -1071,7 +1109,11 @@ async fn service_capabilities_are_operation_specific_and_try_restart_is_one_shot
 #[tokio::test]
 async fn reload_capability_coexists_with_try_restart_and_remains_operation_specific() {
     let (directory, app, session_transport) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session = app
         .get_session(host.id)
@@ -1156,7 +1198,11 @@ async fn reload_capability_coexists_with_try_restart_and_remains_operation_speci
 #[tokio::test]
 async fn four_operation_matrices_fail_closed_and_start_is_one_shot() {
     let (directory, app, session_transport) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session = app
         .get_session(host.id)
@@ -1799,7 +1845,11 @@ async fn start_discard_and_execute_race_has_exactly_one_authority_owner() {
 #[tokio::test]
 async fn reset_failed_discard_and_session_turnover_revoke_one_shot_authority() {
     let (_dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session = app
         .get_session(host.id)
@@ -1853,7 +1903,11 @@ async fn reset_failed_discard_and_session_turnover_revoke_one_shot_authority() {
 #[tokio::test]
 async fn reset_failed_cancellation_during_revalidation_is_cancelled_audited_and_never_dispatched() {
     let (dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session = app
         .get_session(host.id)
@@ -1906,7 +1960,11 @@ async fn reset_failed_cancellation_during_revalidation_is_cancelled_audited_and_
 #[tokio::test]
 async fn reset_failed_audit_failure_does_not_change_confirmed_remote_truth_or_retry() {
     let (dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session = app
         .get_session(host.id)
@@ -1935,7 +1993,11 @@ async fn reset_failed_audit_failure_does_not_change_confirmed_remote_truth_or_re
 #[tokio::test]
 async fn reset_failed_audits_failed_cancelled_and_unknown_without_sensitive_metadata() {
     let (dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session = app
         .get_session(host.id)
@@ -1991,8 +2053,16 @@ async fn reset_failed_audits_failed_cancelled_and_unknown_without_sensitive_meta
 #[tokio::test]
 async fn network_requires_exact_session_keeps_hosts_independent_and_cleans_deleted_gate() {
     let (_dir, app, _) = setup(false);
-    let first = app.save_host(input(), Some(credential())).await.unwrap();
-    let second = app.save_host(input(), Some(credential())).await.unwrap();
+    let first = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
+    let second = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(first.id).await.unwrap();
     app.connect_host(second.id).await.unwrap();
     let first_session = app
@@ -2038,7 +2108,11 @@ async fn network_requires_exact_session_keeps_hosts_independent_and_cleans_delet
 #[tokio::test]
 async fn network_busy_request_disconnect_and_reconnect_cannot_publish_old_session() {
     let (_dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let old_session = app
         .get_session(host.id)
@@ -2088,7 +2162,11 @@ async fn network_global_limit_is_non_queuing_and_shutdown_clears_gates() {
     let (_dir, app, provider) = setup(false);
     let mut hosts = Vec::new();
     for _ in 0..5 {
-        let host = app.save_host(input(), Some(credential())).await.unwrap();
+        let host = app
+            .save_host(input(), Some(credential()))
+            .await
+            .unwrap()
+            .host;
         app.connect_host(host.id).await.unwrap();
         let session = app
             .get_session(host.id)
@@ -2135,7 +2213,11 @@ async fn network_global_limit_is_non_queuing_and_shutdown_clears_gates() {
 #[tokio::test]
 async fn network_remote_closure_edit_and_mutation_admission_reject_old_authority() {
     let (_dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let old_session = app
         .get_session(host.id)
@@ -2194,7 +2276,11 @@ async fn network_remote_closure_edit_and_mutation_admission_reject_old_authority
 #[tokio::test]
 async fn deleting_host_during_network_read_revokes_result_and_removes_gate() {
     let (_dir, app, provider) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session = app
         .get_session(host.id)
@@ -2229,7 +2315,8 @@ async fn disconnect_cancels_delayed_monitoring_and_reconnect_resets_baseline() {
     let host = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("host");
+        .expect("host")
+        .host;
     app.connect_host(host.id).await.expect("connect");
     let old_session = app
         .get_session(host.id)
@@ -2303,7 +2390,8 @@ async fn repeated_connect_and_shutdown_leave_no_live_or_stale_session() {
     let host = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("host");
+        .expect("host")
+        .host;
     let task_app = app.clone();
     let task = tokio::spawn(async move { task_app.connect_host(host.id).await });
     provider.started.notified().await;
@@ -2335,7 +2423,8 @@ async fn repeated_connect_and_shutdown_leave_no_live_or_stale_session() {
     let connected_host = connected_app
         .save_host(input(), Some(credential()))
         .await
-        .expect("connected host");
+        .expect("connected host")
+        .host;
     connected_app
         .connect_host(connected_host.id)
         .await
@@ -2369,7 +2458,8 @@ async fn trust_requires_exact_current_challenge_and_is_cleared_by_edit() {
     let host = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("host");
+        .expect("host")
+        .host;
     let challenge = HostKeyChallenge {
         hostname: "localhost".into(),
         port: 22,
@@ -2451,7 +2541,8 @@ async fn authentication_switch_requires_matching_new_credentials_and_preserves_r
     let host = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("create");
+        .expect("create")
+        .host;
     let first = app.repository.get(host.id).expect("stored");
     let mut edit = input();
     edit.id = Some(host.id);
@@ -2606,7 +2697,8 @@ async fn remote_closure_during_refresh_cannot_publish_stale_metrics_and_is_audit
     let host = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("host");
+        .expect("host")
+        .host;
     app.connect_host(host.id).await.expect("connect");
     let transport = Arc::new(SlowRefreshSession {
         closed: AtomicBool::new(false),
@@ -2672,7 +2764,8 @@ async fn committed_host_edit_invalidates_trust_even_when_old_secret_cleanup_fail
     let host = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("host");
+        .expect("host")
+        .host;
     let challenge = HostKeyChallenge {
         hostname: "localhost".into(),
         port: 22,
@@ -2723,7 +2816,8 @@ async fn terminals_bind_to_one_connection_and_reconnect_never_reuses_them() {
     let host = app
         .save_host(input(), Some(credential()))
         .await
-        .expect("host");
+        .expect("host")
+        .host;
     app.connect_host(host.id).await.expect("connect");
     let first = app
         .open_terminal(host.id, terminal_size())
@@ -3061,7 +3155,11 @@ impl ubgops_sftp::SftpClient for LifecycleSftpClient {
 #[tokio::test]
 async fn disconnect_cannot_revoke_before_inflight_upload_plan_is_published() {
     let (_profile, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session_id = app
         .slot(host.id)
@@ -3137,7 +3235,11 @@ async fn setup_editor_lifecycle() -> (
     Arc<LifecycleSftpClient>,
 ) {
     let (profile, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let connection = app
         .slot(host.id)
@@ -3301,7 +3403,8 @@ async fn start_stalled_editor_save() -> (
     let job = app
         .execute_file_plan(host, connection, client.info.id, plan.id)
         .await
-        .unwrap()[0]
+        .unwrap()
+        .jobs[0]
         .id;
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -3404,7 +3507,11 @@ async fn finish_plan_before_disconnect(
 #[tokio::test]
 async fn disconnect_releases_inflight_download_directory_plan() {
     let (_profile, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session_id = app
         .slot(host.id)
@@ -3449,7 +3556,11 @@ async fn disconnect_releases_inflight_download_directory_plan() {
 async fn disconnect_serializes_all_mutation_plan_publications() {
     for mutation in ["create", "rename", "delete"] {
         let (_profile, app, _) = setup(false);
-        let host = app.save_host(input(), Some(credential())).await.unwrap();
+        let host = app
+            .save_host(input(), Some(credential()))
+            .await
+            .unwrap()
+            .host;
         app.connect_host(host.id).await.unwrap();
         let session_id = app
             .slot(host.id)
@@ -3632,7 +3743,11 @@ async fn install_lifecycle_transport(
 #[tokio::test]
 async fn concurrent_sftp_open_is_coalesced_for_one_connection() {
     let (_directory, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let transport = LifecycleTransport::new();
     install_lifecycle_transport(&app, host.id, transport.clone()).await;
@@ -3660,7 +3775,11 @@ async fn concurrent_sftp_open_is_coalesced_for_one_connection() {
 #[tokio::test]
 async fn disconnect_during_sftp_startup_cannot_publish_or_close_a_new_session() {
     let (_directory, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let transport = LifecycleTransport::new();
     let old_connection = install_lifecycle_transport(&app, host.id, transport.clone()).await;
@@ -3708,7 +3827,11 @@ async fn disconnect_during_sftp_startup_cannot_publish_or_close_a_new_session() 
 #[tokio::test]
 async fn active_disconnect_waits_for_owned_staging_cleanup_before_sftp_close() {
     let (_profile, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session_id = app
         .slot(host.id)
@@ -3747,7 +3870,8 @@ async fn active_disconnect_waits_for_owned_staging_cleanup_before_sftp_close() {
     let job = app
         .execute_file_plan(host.id, session_id, client.info.id, plan.id)
         .await
-        .unwrap()[0]
+        .unwrap()
+        .jobs[0]
         .clone();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -3799,7 +3923,11 @@ async fn active_disconnect_waits_for_owned_staging_cleanup_before_sftp_close() {
 #[tokio::test]
 async fn disconnect_waits_for_truthful_finalizing_commit_before_sftp_close() {
     let (_profile, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session_id = app
         .slot(host.id)
@@ -3838,7 +3966,8 @@ async fn disconnect_waits_for_truthful_finalizing_commit_before_sftp_close() {
     let job = app
         .execute_file_plan(host.id, session_id, client.info.id, plan.id)
         .await
-        .unwrap()[0]
+        .unwrap()
+        .jobs[0]
         .clone();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -3881,7 +4010,11 @@ async fn disconnect_waits_for_truthful_finalizing_commit_before_sftp_close() {
 #[tokio::test]
 async fn failed_owned_cleanup_blocks_disconnect_and_reports_failed_transfer() {
     let (_profile, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session_id = app
         .slot(host.id)
@@ -3921,7 +4054,8 @@ async fn failed_owned_cleanup_blocks_disconnect_and_reports_failed_transfer() {
     let job = app
         .execute_file_plan(host.id, session_id, client.info.id, plan.id)
         .await
-        .unwrap()[0]
+        .unwrap()
+        .jobs[0]
         .clone();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -3973,7 +4107,11 @@ async fn start_stalled_lifecycle_upload() -> (
     std::path::PathBuf,
 ) {
     let (profile, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session_id = app
         .slot(host.id)
@@ -4009,7 +4147,8 @@ async fn start_stalled_lifecycle_upload() -> (
     let job = app
         .execute_file_plan(host.id, session_id, client.info.id, plan.id)
         .await
-        .unwrap()[0]
+        .unwrap()
+        .jobs[0]
         .clone();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -4168,7 +4307,11 @@ async fn wait_for_transfer(app: &Application, id: TransferJobId) -> TransferJob 
 #[tokio::test]
 async fn core_retry_boundary_releases_authority_and_requires_new_selection() {
     let (_profile, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let slot = app.slot(host.id).await;
     let host_session_id = slot.data.lock().await.connection_id.unwrap();
@@ -4203,7 +4346,8 @@ async fn core_retry_boundary_releases_authority_and_requires_new_selection() {
     let job = app
         .execute_file_plan(host.id, host_session_id, sftp_session_id, plan.id)
         .await
-        .unwrap()[0]
+        .unwrap()
+        .jobs[0]
         .clone();
     assert_eq!(
         wait_for_transfer(&app, job.id).await.state,
@@ -4241,7 +4385,8 @@ async fn core_retry_boundary_releases_authority_and_requires_new_selection() {
     let job = app
         .execute_file_plan(host.id, host_session_id, sftp_session_id, plan.id)
         .await
-        .unwrap()[0]
+        .unwrap()
+        .jobs[0]
         .clone();
     let failed = wait_for_transfer(&app, job.id).await;
     assert_eq!(failed.state, TransferState::Failed);
@@ -4274,7 +4419,8 @@ async fn core_retry_boundary_releases_authority_and_requires_new_selection() {
     let job = app
         .execute_file_plan(host.id, host_session_id, sftp_session_id, plan.id)
         .await
-        .unwrap()[0]
+        .unwrap()
+        .jobs[0]
         .clone();
     assert!(!wait_for_transfer(&app, job.id).await.retryable);
     assert_eq!(
@@ -4289,7 +4435,11 @@ async fn core_retry_boundary_releases_authority_and_requires_new_selection() {
 #[tokio::test]
 async fn readonly_document_enforces_session_utf8_cancellation_and_no_write_authority() {
     let (profile, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let session_id = app
         .slot(host.id)
@@ -4442,14 +4592,19 @@ async fn readonly_document_enforces_session_utf8_cancellation_and_no_write_autho
 #[tokio::test]
 async fn readonly_document_enforces_fail_fast_admission_and_cleans_up_aborted_futures() {
     let (_profile, app, _) = setup(false);
-    let host1 = app.save_host(input(), Some(credential())).await.unwrap();
+    let host1 = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     let mut second_input = input();
     second_input.display_name = "Healthy peer host".into();
     second_input.connection.hostname = "peer.example.test".into();
     let host2 = app
         .save_host(second_input, Some(credential()))
         .await
-        .unwrap();
+        .unwrap()
+        .host;
 
     app.connect_host(host1.id).await.unwrap();
     app.connect_host(host2.id).await.unwrap();
@@ -4578,14 +4733,19 @@ async fn readonly_document_enforces_fail_fast_admission_and_cleans_up_aborted_fu
 async fn readonly_supervisor_holds_permits_through_cleanup_protects_reused_request_ids_and_quiesces_shutdown()
  {
     let (_profile, app, _) = setup(false);
-    let host1 = app.save_host(input(), Some(credential())).await.unwrap();
+    let host1 = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     let mut second_input = input();
     second_input.display_name = "Peer host".into();
     second_input.connection.hostname = "peer.example.test".into();
     let host2 = app
         .save_host(second_input, Some(credential()))
         .await
-        .unwrap();
+        .unwrap()
+        .host;
 
     app.connect_host(host1.id).await.unwrap();
     app.connect_host(host2.id).await.unwrap();
@@ -4800,14 +4960,19 @@ async fn readonly_supervisor_holds_permits_through_cleanup_protects_reused_reque
 async fn readonly_open_passing_owned_sftp_before_disconnect_cannot_register_or_spawn_after_disconnect()
  {
     let (_profile, app, _) = setup(false);
-    let host1 = app.save_host(input(), Some(credential())).await.unwrap();
+    let host1 = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     let mut second_input = input();
     second_input.display_name = "Healthy peer after disconnect race".into();
     second_input.connection.hostname = "peer-race.example.test".into();
     let host2 = app
         .save_host(second_input, Some(credential()))
         .await
-        .unwrap();
+        .unwrap()
+        .host;
 
     app.connect_host(host1.id).await.unwrap();
     app.connect_host(host2.id).await.unwrap();
@@ -4943,14 +5108,19 @@ async fn readonly_open_passing_owned_sftp_before_disconnect_cannot_register_or_s
 #[tokio::test]
 async fn readonly_admission_survives_sealed_fifo_eviction_and_open_sftp_replaces_channel_safely() {
     let (_profile, app, _) = setup(false);
-    let host1 = app.save_host(input(), Some(credential())).await.unwrap();
+    let host1 = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     let mut second_input = input();
     second_input.display_name = "Peer channel replacement host".into();
     second_input.connection.hostname = "peer-channel.example.test".into();
     let host2 = app
         .save_host(second_input, Some(credential()))
         .await
-        .unwrap();
+        .unwrap()
+        .host;
 
     app.connect_host(host1.id).await.unwrap();
     app.connect_host(host2.id).await.unwrap();
@@ -5087,7 +5257,8 @@ async fn editor_single_authority_rejects_duplicate_and_allows_reload_after_disca
     let jobs = app
         .execute_file_plan(host, connection, client.info.id, plan.id)
         .await
-        .unwrap();
+        .unwrap()
+        .jobs;
     assert_eq!(jobs.len(), 1);
     for _ in 0..50 {
         let current = app.list_transfers(Some(host));
@@ -5171,7 +5342,8 @@ async fn editor_plan_conflict_and_active_transfer_lockout_recovery_preserves_sin
     let jobs = app
         .execute_file_plan(host, connection, client.info.id, plan.id)
         .await
-        .unwrap();
+        .unwrap()
+        .jobs;
     assert_eq!(jobs.len(), 1);
     client.upload_started.notified().await;
 
@@ -5266,7 +5438,11 @@ async fn observation_revision_enforces_js_safe_integer_ceiling_and_fails_closed(
 #[tokio::test]
 async fn plan_and_execute_create_file_records_low_risk_audit_event() {
     let (profile, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let slot = app.slot(host.id).await;
     let host_session_id = slot.data.lock().await.connection_id.unwrap();
@@ -5293,7 +5469,8 @@ async fn plan_and_execute_create_file_records_low_risk_audit_event() {
     let jobs = app
         .execute_file_plan(host.id, host_session_id, sftp_session_id, plan.id)
         .await
-        .expect("execute_file_plan for CreateFile must not fail audit risk classification");
+        .expect("execute_file_plan for CreateFile must not fail audit risk classification")
+        .jobs;
     assert!(jobs.is_empty());
 
     let contents = std::fs::read_to_string(profile.path().join("audit.jsonl")).unwrap();
@@ -5506,7 +5683,11 @@ async fn plan_and_execute_tree_transfers_record_moderate_risk_audit_events() {
     }
 
     let (profile, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let slot = app.slot(host.id).await;
     let host_session_id = slot.data.lock().await.connection_id.unwrap();
@@ -5570,7 +5751,8 @@ async fn plan_and_execute_tree_transfers_record_moderate_risk_audit_events() {
     let up_jobs = app
         .execute_file_plan(host.id, host_session_id, sftp_session_id, up_plan.id)
         .await
-        .expect("UploadTree must not fail audit risk classification");
+        .expect("UploadTree must not fail audit risk classification")
+        .jobs;
     assert_eq!(up_jobs.len(), 1);
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while app
@@ -5600,7 +5782,8 @@ async fn plan_and_execute_tree_transfers_record_moderate_risk_audit_events() {
     let dl_jobs = app
         .execute_file_plan(host.id, host_session_id, sftp_session_id, dl_plan.id)
         .await
-        .expect("DownloadTree must not fail audit risk classification");
+        .expect("DownloadTree must not fail audit risk classification")
+        .jobs;
     assert_eq!(dl_jobs.len(), 1);
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while app
@@ -5745,7 +5928,11 @@ async fn plan_and_execute_set_permissions_records_moderate_audit_and_fails_close
     }
 
     let (profile, app, _) = setup(false);
-    let host = app.save_host(input(), Some(credential())).await.unwrap();
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
     app.connect_host(host.id).await.unwrap();
     let slot = app.slot(host.id).await;
     let host_session_id = slot.data.lock().await.connection_id.unwrap();
@@ -5848,7 +6035,8 @@ async fn plan_and_execute_set_permissions_records_moderate_audit_and_fails_close
     let jobs = app
         .execute_file_plan(host.id, host_session_id, sftp_session_id, plan.id)
         .await
-        .expect("execute_file_plan for SetPermissions must have reviewed risk");
+        .expect("execute_file_plan for SetPermissions must have reviewed risk")
+        .jobs;
     assert!(jobs.is_empty());
 
     // Failed execution path records file.set_permissions Moderate Failed.
@@ -5893,4 +6081,779 @@ async fn plan_and_execute_set_permissions_records_moderate_audit_and_fails_close
     assert_eq!(mode_events[1].actor, AuditActor::User);
     assert_eq!(mode_events[1].operation.risk, OperationRisk::Moderate);
     assert_eq!(mode_events[1].outcome, AuditOutcome::Failed);
+}
+
+#[tokio::test]
+async fn execute_file_plan_sync_sftp_audits_success_failed_cancelled_and_outcome_unknown_once() {
+    struct OutcomeSftpClient {
+        info: SftpSessionInfo,
+        calls: AtomicUsize,
+        next_result: std::sync::Mutex<Result<(), AppError>>,
+    }
+
+    #[async_trait]
+    impl ubgops_sftp::SftpClient for OutcomeSftpClient {
+        fn info(&self) -> SftpSessionInfo {
+            self.info.clone()
+        }
+        async fn list(&self, _: &str, _: CancellationToken) -> Result<DirectoryListing, AppError> {
+            Err(unused_sftp())
+        }
+        async fn stat(&self, _: &str) -> Result<RemoteEntry, AppError> {
+            Err(unused_sftp())
+        }
+        async fn identity(&self, _: &str) -> Result<Option<ubgops_sftp::EntryIdentity>, AppError> {
+            Ok(None)
+        }
+        async fn create_dir(&self, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn create_empty_file(&self, _: &str) -> Result<(), AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.next_result.lock().unwrap().clone()
+        }
+        async fn remove_file(&self, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn remove_dir(&self, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn rename_noclobber(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn upload_staged(
+            &self,
+            _: &mut (dyn AsyncRead + Unpin + Send),
+            _: &str,
+            _: ubgops_sftp::StagingOwnership,
+            _: CancellationToken,
+            _: ubgops_sftp::Progress,
+        ) -> ubgops_sftp::StagedUploadResult {
+            Err(ubgops_sftp::StagedUploadFailure::NotCreated(unused_sftp()))
+        }
+        async fn download(
+            &self,
+            _: &str,
+            _: Option<&ubgops_sftp::EntryIdentity>,
+            _: u64,
+            _: &mut (dyn AsyncWrite + Unpin + Send),
+            _: CancellationToken,
+            _: ubgops_sftp::Progress,
+        ) -> Result<u64, AppError> {
+            Err(unused_sftp())
+        }
+        async fn commit_new(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn commit_replace(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn remove_owned_staging(
+            &self,
+            _: &str,
+        ) -> Result<ubgops_sftp::StagingCleanup, AppError> {
+            Ok(ubgops_sftp::StagingCleanup::Removed)
+        }
+        async fn close(&self) {}
+    }
+
+    let (profile, app, _) = setup(false);
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
+    app.connect_host(host.id).await.unwrap();
+    let slot = app.slot(host.id).await;
+    let host_session_id = slot.data.lock().await.connection_id.unwrap();
+    let client = Arc::new(OutcomeSftpClient {
+        info: LifecycleSftpClient::new(host.id, host_session_id)
+            .info
+            .clone(),
+        calls: AtomicUsize::new(0),
+        next_result: std::sync::Mutex::new(Ok(())),
+    });
+    let sftp_session_id = client.info.id;
+    app.sftp_sessions
+        .lock()
+        .await
+        .insert(host.id, client.clone());
+
+    let cases: [(&str, Result<(), AppError>, AuditOutcome); 4] = [
+        ("ok.txt", Ok(()), AuditOutcome::Success),
+        (
+            "denied.txt",
+            Err(AppError::new(ErrorCode::SftpDenied, "Permission denied.")),
+            AuditOutcome::Failed,
+        ),
+        (
+            "cancel.txt",
+            Err(AppError::new(ErrorCode::Cancelled, "Operation cancelled.")),
+            AuditOutcome::Cancelled,
+        ),
+        (
+            "unknown.txt",
+            Err(AppError::new(ErrorCode::OutcomeUnknown, "Reply lost.")),
+            AuditOutcome::OutcomeUnknown,
+        ),
+    ];
+
+    for (index, (name, mock_outcome, expected_audit)) in cases.into_iter().enumerate() {
+        *client.next_result.lock().unwrap() = mock_outcome.clone();
+        let plan = app
+            .plan_create_file(
+                host.id,
+                host_session_id,
+                sftp_session_id,
+                "/tmp".into(),
+                name.into(),
+            )
+            .await
+            .unwrap();
+        let exec = app
+            .execute_file_plan(host.id, host_session_id, sftp_session_id, plan.id)
+            .await;
+        match mock_outcome {
+            Ok(()) => {
+                let res = exec.expect("expected Ok");
+                assert!(res.jobs.is_empty());
+                assert_eq!(res.audit_status, AuditWriteStatus::Persisted);
+            }
+            Err(expected_err) => {
+                assert_eq!(exec.unwrap_err().code, expected_err.code);
+            }
+        }
+        assert_eq!(
+            client.calls.load(Ordering::SeqCst),
+            index + 1,
+            "must execute exactly once with zero retries for {name}"
+        );
+        // Consumed plan must not be re-executable.
+        assert!(
+            app.execute_file_plan(host.id, host_session_id, sftp_session_id, plan.id)
+                .await
+                .is_err()
+        );
+        assert_eq!(client.calls.load(Ordering::SeqCst), index + 1);
+
+        let contents = std::fs::read_to_string(profile.path().join("audit.jsonl")).unwrap();
+        let events: Vec<ubgops_audit::AuditEvent> = contents
+            .lines()
+            .map(|line| serde_json::from_str::<ubgops_audit::AuditEvent>(line).unwrap())
+            .filter(|event| event.operation.kind == "file.create_file")
+            .collect();
+        assert_eq!(
+            events.len(),
+            index + 1,
+            "exactly 1 audit event per execution"
+        );
+        assert_eq!(events[index].outcome, expected_audit);
+    }
+}
+
+#[tokio::test]
+async fn audit_write_failure_preserves_executed_file_plan_job_ids_errors_and_host_mutations() {
+    struct FailAuditSftpClient {
+        info: SftpSessionInfo,
+        create_calls: AtomicUsize,
+        fail_create_with: std::sync::Mutex<Option<AppError>>,
+        upload_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ubgops_sftp::SftpClient for FailAuditSftpClient {
+        fn info(&self) -> SftpSessionInfo {
+            self.info.clone()
+        }
+        async fn list(&self, _: &str, _: CancellationToken) -> Result<DirectoryListing, AppError> {
+            Err(unused_sftp())
+        }
+        async fn stat(&self, _: &str) -> Result<RemoteEntry, AppError> {
+            Err(unused_sftp())
+        }
+        async fn identity(&self, _: &str) -> Result<Option<ubgops_sftp::EntryIdentity>, AppError> {
+            Ok(None)
+        }
+        async fn editor_revision(&self, _: &str) -> Result<ubgops_sftp::EditorRevision, AppError> {
+            Ok(ubgops_sftp::EditorRevision {
+                identity: ubgops_sftp::EntryIdentity {
+                    kind: RemoteEntryKind::File,
+                    size: Some(4),
+                    modified: Some(1),
+                },
+                raw_mode: 0o100640,
+                uid: 1000,
+                gid: 1000,
+            })
+        }
+        async fn read_editor_bytes(&self, _: &str) -> Result<Vec<u8>, AppError> {
+            Ok(b"data".to_vec())
+        }
+        async fn create_dir(&self, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn create_empty_file(&self, _: &str) -> Result<(), AppError> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(err) = self.fail_create_with.lock().unwrap().clone() {
+                return Err(err);
+            }
+            Ok(())
+        }
+        async fn remove_file(&self, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn remove_dir(&self, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn rename_noclobber(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Err(unused_sftp())
+        }
+        async fn upload_staged(
+            &self,
+            _: &mut (dyn AsyncRead + Unpin + Send),
+            _: &str,
+            ownership: ubgops_sftp::StagingOwnership,
+            _: CancellationToken,
+            progress: ubgops_sftp::Progress,
+        ) -> ubgops_sftp::StagedUploadResult {
+            self.upload_calls.fetch_add(1, Ordering::SeqCst);
+            ownership.mark_owned();
+            progress(5);
+            Ok(5)
+        }
+        async fn download(
+            &self,
+            _: &str,
+            _: Option<&ubgops_sftp::EntryIdentity>,
+            _: u64,
+            _: &mut (dyn AsyncWrite + Unpin + Send),
+            _: CancellationToken,
+            _: ubgops_sftp::Progress,
+        ) -> Result<u64, AppError> {
+            Err(unused_sftp())
+        }
+        async fn commit_new(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn commit_replace(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn remove_owned_staging(
+            &self,
+            _: &str,
+        ) -> Result<ubgops_sftp::StagingCleanup, AppError> {
+            Ok(ubgops_sftp::StagingCleanup::Removed)
+        }
+        async fn close(&self) {}
+    }
+
+    let (profile, app, _) = setup(false);
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
+    app.connect_host(host.id).await.unwrap();
+    let slot = app.slot(host.id).await;
+    let host_session_id = slot.data.lock().await.connection_id.unwrap();
+    let client = Arc::new(FailAuditSftpClient {
+        info: LifecycleSftpClient::new(host.id, host_session_id)
+            .info
+            .clone(),
+        create_calls: AtomicUsize::new(0),
+        fail_create_with: std::sync::Mutex::new(None),
+        upload_calls: AtomicUsize::new(0),
+    });
+    let sftp_session_id = client.info.id;
+    app.sftp_sessions
+        .lock()
+        .await
+        .insert(host.id, client.clone());
+
+    // Force every subsequent audit write to fail by replacing audit.jsonl with a directory.
+    let audit_path = profile.path().join("audit.jsonl");
+    std::fs::remove_file(&audit_path).unwrap();
+    std::fs::create_dir(&audit_path).unwrap();
+
+    // 1. Sync SFTP mutation returns Ok with AuditWriteStatus::Failed and zero re-execution.
+    let create_plan = app
+        .plan_create_file(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            "/tmp".into(),
+            "after-audit-fail.txt".into(),
+        )
+        .await
+        .unwrap();
+    let create_res = app
+        .execute_file_plan(host.id, host_session_id, sftp_session_id, create_plan.id)
+        .await
+        .expect("audit failure must not mask executed sync SFTP mutation");
+    assert!(create_res.jobs.is_empty());
+    assert_eq!(create_res.audit_status, AuditWriteStatus::Failed);
+    assert_eq!(client.create_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Sync SFTP OutcomeUnknown error is preserved rather than replaced by Persistence error.
+    *client.fail_create_with.lock().unwrap() =
+        Some(AppError::new(ErrorCode::OutcomeUnknown, "Reply dropped."));
+    let unknown_plan = app
+        .plan_create_file(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            "/tmp".into(),
+            "unknown-audit-fail.txt".into(),
+        )
+        .await
+        .unwrap();
+    let unknown_err = app
+        .execute_file_plan(host.id, host_session_id, sftp_session_id, unknown_plan.id)
+        .await
+        .unwrap_err();
+    assert_eq!(unknown_err.code, ErrorCode::OutcomeUnknown);
+    assert_eq!(client.create_calls.load(Ordering::SeqCst), 2);
+
+    // 3. Async accepted transfer (EditText) returns real accepted job ID with AuditWriteStatus::Failed.
+    let doc = app
+        .open_remote_text_file(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            "/tmp/edit.txt".into(),
+        )
+        .await
+        .unwrap();
+    let edit_plan = app
+        .plan_remote_text_save(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            doc.id,
+            "hello".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit_plan.risk, OperationRisk::High);
+    let edit_res = app
+        .execute_file_plan(host.id, host_session_id, sftp_session_id, edit_plan.id)
+        .await
+        .expect("audit failure must not mask accepted transfer job");
+    assert_eq!(edit_res.audit_status, AuditWriteStatus::Failed);
+    assert_eq!(edit_res.jobs.len(), 1);
+    let accepted_job_id = edit_res.jobs[0].id;
+    assert!(
+        app.list_transfers(Some(host.id))
+            .iter()
+            .any(|j| j.id == accepted_job_id)
+    );
+    // Consumed plan cannot be re-executed.
+    assert!(
+        app.execute_file_plan(host.id, host_session_id, sftp_session_id, edit_plan.id)
+            .await
+            .is_err()
+    );
+
+    // 4. host.save returns HostSaveResult with AuditWriteStatus::Failed while host is persisted.
+    let mut second_input = input();
+    second_input.display_name = "Audit Fail Host".into();
+    let save_res = app
+        .save_host(second_input, Some(credential()))
+        .await
+        .expect("audit failure must not mask persisted host save");
+    assert_eq!(save_res.audit_status, AuditWriteStatus::Failed);
+    assert!(
+        app.list_hosts()
+            .unwrap()
+            .iter()
+            .any(|h| h.id == save_res.host.id)
+    );
+
+    // 5. host.delete returns HostDeleteResult with AuditWriteStatus::Failed while host is deleted.
+    let delete_res = app
+        .delete_host(save_res.host.id)
+        .await
+        .expect("audit failure must not mask persisted host delete");
+    assert_eq!(delete_res.audit_status, AuditWriteStatus::Failed);
+    assert!(
+        !app.list_hosts()
+            .unwrap()
+            .iter()
+            .any(|h| h.id == save_res.host.id)
+    );
+}
+
+#[tokio::test]
+async fn execute_file_plan_audits_exact_plan_risk_for_every_file_operation_kind() {
+    use ubgops_model::FileOperationKind;
+
+    struct AllKindsSftpClient {
+        info: SftpSessionInfo,
+    }
+
+    #[async_trait]
+    impl ubgops_sftp::SftpClient for AllKindsSftpClient {
+        fn info(&self) -> SftpSessionInfo {
+            self.info.clone()
+        }
+        async fn list(
+            &self,
+            path: &str,
+            _: CancellationToken,
+        ) -> Result<DirectoryListing, AppError> {
+            let entries = if path == "/srv/dir" {
+                vec![RemoteEntry {
+                    name: "item.txt".into(),
+                    display_name: "item.txt".into(),
+                    path: "/srv/dir/item.txt".into(),
+                    kind: RemoteEntryKind::File,
+                    size_bytes: Some("4".into()),
+                    modified_at: None,
+                    permissions: Some("-rw-r--r--".into()),
+                    uid: Some(1000),
+                    gid: Some(1000),
+                }]
+            } else {
+                vec![]
+            };
+            Ok(DirectoryListing {
+                host_id: self.info.host_id,
+                host_session_id: self.info.host_session_id,
+                sftp_session_id: self.info.id,
+                path: path.into(),
+                entries,
+                partial: false,
+                entry_cap: 5_000,
+            })
+        }
+        async fn stat(&self, path: &str) -> Result<RemoteEntry, AppError> {
+            let is_dir = matches!(path, "/srv" | "/srv/dir");
+            Ok(RemoteEntry {
+                name: path.rsplit('/').next().unwrap_or(path).into(),
+                display_name: path.rsplit('/').next().unwrap_or(path).into(),
+                path: path.into(),
+                kind: if is_dir {
+                    RemoteEntryKind::Directory
+                } else {
+                    RemoteEntryKind::File
+                },
+                size_bytes: Some("4".into()),
+                modified_at: None,
+                permissions: Some(if is_dir { "drwxr-xr-x" } else { "-rw-r--r--" }.into()),
+                uid: Some(1000),
+                gid: Some(1000),
+            })
+        }
+        async fn identity(
+            &self,
+            path: &str,
+        ) -> Result<Option<ubgops_sftp::EntryIdentity>, AppError> {
+            if matches!(
+                path,
+                "/srv/new-dir"
+                    | "/srv/new-file.txt"
+                    | "/srv/renamed.txt"
+                    | "/srv/upload.txt"
+                    | "/srv/up-tree"
+            ) || path.starts_with("/srv/up-tree/")
+            {
+                return Ok(None);
+            }
+            let kind = if matches!(path, "/srv" | "/srv/dir") {
+                RemoteEntryKind::Directory
+            } else {
+                RemoteEntryKind::File
+            };
+            Ok(Some(ubgops_sftp::EntryIdentity {
+                kind,
+                size: Some(4),
+                modified: Some(1),
+            }))
+        }
+        async fn editor_revision(&self, _: &str) -> Result<ubgops_sftp::EditorRevision, AppError> {
+            Ok(ubgops_sftp::EditorRevision {
+                identity: ubgops_sftp::EntryIdentity {
+                    kind: RemoteEntryKind::File,
+                    size: Some(4),
+                    modified: Some(1),
+                },
+                raw_mode: 0o100644,
+                uid: 1000,
+                gid: 1000,
+            })
+        }
+        async fn read_editor_bytes(&self, _: &str) -> Result<Vec<u8>, AppError> {
+            Ok(b"data".to_vec())
+        }
+        async fn posix_mode(&self, _: &str) -> Result<(ubgops_sftp::EntryIdentity, u32), AppError> {
+            Ok((
+                ubgops_sftp::EntryIdentity {
+                    kind: RemoteEntryKind::File,
+                    size: Some(4),
+                    modified: Some(1),
+                },
+                0o100644,
+            ))
+        }
+        async fn set_permissions(&self, _: &str, _: u32) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn create_dir(&self, _: &str) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn create_empty_file(&self, _: &str) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn remove_file(&self, _: &str) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn remove_dir(&self, _: &str) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn rename_noclobber(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn upload_staged(
+            &self,
+            _: &mut (dyn AsyncRead + Unpin + Send),
+            _: &str,
+            ownership: ubgops_sftp::StagingOwnership,
+            _: CancellationToken,
+            progress: ubgops_sftp::Progress,
+        ) -> ubgops_sftp::StagedUploadResult {
+            ownership.mark_owned();
+            progress(4);
+            Ok(4)
+        }
+        async fn download(
+            &self,
+            _: &str,
+            _: Option<&ubgops_sftp::EntryIdentity>,
+            _: u64,
+            writer: &mut (dyn AsyncWrite + Unpin + Send),
+            _: CancellationToken,
+            progress: ubgops_sftp::Progress,
+        ) -> Result<u64, AppError> {
+            use tokio::io::AsyncWriteExt;
+            writer.write_all(b"data").await.unwrap();
+            progress(4);
+            Ok(4)
+        }
+        async fn commit_new(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn commit_replace(&self, _: &str, _: &str) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn remove_owned_staging(
+            &self,
+            _: &str,
+        ) -> Result<ubgops_sftp::StagingCleanup, AppError> {
+            Ok(ubgops_sftp::StagingCleanup::Removed)
+        }
+        async fn close(&self) {}
+    }
+
+    fn expected_kind_and_risk(kind: FileOperationKind) -> (&'static str, OperationRisk) {
+        match kind {
+            FileOperationKind::Upload => ("file.transfer.accepted", OperationRisk::Moderate),
+            FileOperationKind::UploadTree => ("file.upload_tree", OperationRisk::Moderate),
+            FileOperationKind::Download => ("file.transfer.accepted", OperationRisk::Moderate),
+            FileOperationKind::DownloadTree => ("file.download_tree", OperationRisk::Moderate),
+            FileOperationKind::CreateDirectory => ("file.create_directory", OperationRisk::Low),
+            FileOperationKind::CreateFile => ("file.create_file", OperationRisk::Low),
+            FileOperationKind::Rename => ("file.rename", OperationRisk::Moderate),
+            FileOperationKind::Delete => ("file.delete", OperationRisk::Destructive),
+            FileOperationKind::EditText => ("file.editor_save.accepted", OperationRisk::High),
+            FileOperationKind::SetPermissions => ("file.set_permissions", OperationRisk::Moderate),
+        }
+    }
+
+    let (profile, app, _) = setup(false);
+    let host = app
+        .save_host(input(), Some(credential()))
+        .await
+        .unwrap()
+        .host;
+    app.connect_host(host.id).await.unwrap();
+    let slot = app.slot(host.id).await;
+    let host_session_id = slot.data.lock().await.connection_id.unwrap();
+    let client = Arc::new(AllKindsSftpClient {
+        info: LifecycleSftpClient::new(host.id, host_session_id)
+            .info
+            .clone(),
+    });
+    let sftp_session_id = client.info.id;
+    app.sftp_sessions
+        .lock()
+        .await
+        .insert(host.id, client.clone());
+
+    let local_src = tempfile::tempdir().unwrap();
+    let upload_file_path = local_src.path().join("upload.txt");
+    std::fs::write(&upload_file_path, b"data").unwrap();
+    let local_tree_root = local_src.path().join("up-tree");
+    std::fs::create_dir(&local_tree_root).unwrap();
+    std::fs::write(local_tree_root.join("child.txt"), b"data").unwrap();
+    let local_dst = tempfile::tempdir().unwrap();
+
+    let local_item = ubgops_sftp::open_local_source(
+        upload_file_path.canonicalize().unwrap(),
+        "upload.txt".into(),
+    )
+    .unwrap();
+    let upload_root = ubgops_sftp::LocalUploadRoot::Directory {
+        name: "up-tree".into(),
+        directory: ubgops_sftp::open_local_directory(local_tree_root.canonicalize().unwrap())
+            .unwrap(),
+    };
+    let download_dir =
+        ubgops_sftp::open_local_directory(local_dst.path().canonicalize().unwrap()).unwrap();
+
+    let doc = app
+        .open_remote_text_file(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            "/srv/edit.txt".into(),
+        )
+        .await
+        .unwrap();
+
+    let plans = vec![
+        app.plan_upload(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            vec![local_item],
+            "/srv".into(),
+            ConflictPolicy::Skip,
+        )
+        .await
+        .unwrap(),
+        app.plan_upload_tree(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            vec![upload_root],
+            "/srv".into(),
+            ConflictPolicy::Skip,
+        )
+        .await
+        .unwrap(),
+        app.plan_download(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            vec!["/srv/source.txt".into()],
+            download_dir.clone(),
+            ConflictPolicy::Skip,
+        )
+        .await
+        .unwrap(),
+        app.plan_download(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            vec!["/srv/dir".into()],
+            download_dir,
+            ConflictPolicy::Skip,
+        )
+        .await
+        .unwrap(),
+        app.plan_create_directory(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            "/srv".into(),
+            "new-dir".into(),
+        )
+        .await
+        .unwrap(),
+        app.plan_create_file(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            "/srv".into(),
+            "new-file.txt".into(),
+        )
+        .await
+        .unwrap(),
+        app.plan_rename(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            "/srv/old.txt".into(),
+            "renamed.txt".into(),
+        )
+        .await
+        .unwrap(),
+        app.plan_delete(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            "/srv/delete.txt".into(),
+        )
+        .await
+        .unwrap(),
+        app.plan_remote_text_save(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            doc.id,
+            "updated".into(),
+        )
+        .await
+        .unwrap(),
+        app.plan_set_permissions(
+            host.id,
+            host_session_id,
+            sftp_session_id,
+            "/srv/chmod.txt".into(),
+            0o0600,
+        )
+        .await
+        .unwrap(),
+    ];
+    assert_eq!(plans.len(), 10);
+
+    let mut seen_kinds = std::collections::HashSet::new();
+    for plan in plans {
+        let (expected_audit_kind, expected_risk) = expected_kind_and_risk(plan.kind);
+        assert_eq!(
+            plan.risk, expected_risk,
+            "unexpected plan risk for {:?}",
+            plan.kind
+        );
+        assert_eq!(
+            crate::application::files::file_operation_audit_kind(plan.kind),
+            expected_audit_kind
+        );
+        let before_count = std::fs::read_to_string(profile.path().join("audit.jsonl"))
+            .unwrap()
+            .lines()
+            .count();
+        let res = app
+            .execute_file_plan(host.id, host_session_id, sftp_session_id, plan.id)
+            .await
+            .unwrap_or_else(|e| panic!("plan {:?} failed: {e}", plan.kind));
+        assert_eq!(res.audit_status, AuditWriteStatus::Persisted);
+
+        let contents = std::fs::read_to_string(profile.path().join("audit.jsonl")).unwrap();
+        let events: Vec<ubgops_audit::AuditEvent> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), before_count + 1);
+        let last = events.last().unwrap();
+        assert_eq!(last.operation.kind, expected_audit_kind);
+        assert_eq!(
+            last.operation.risk, plan.risk,
+            "audit risk must match plan risk for {:?}",
+            plan.kind
+        );
+        assert_eq!(last.outcome, AuditOutcome::Success);
+        seen_kinds.insert(format!("{:?}", plan.kind));
+    }
+    assert_eq!(seen_kinds.len(), 10);
 }
