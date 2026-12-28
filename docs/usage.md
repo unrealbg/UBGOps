@@ -1,4 +1,4 @@
-# UBGOps User Guide (`v0.2.2`)
+# UBGOps User Guide (`v0.2.3`)
 
 UBGOps is a native, agentless SSH, SFTP, and Linux operations desktop workspace built with Rust and Tauri 2. Nothing is installed on your remote Linux servers—a standard SSH server with an SFTP subsystem is all you need.
 
@@ -10,16 +10,16 @@ Download the latest release from [GitHub Releases](https://github.com/unrealbg/U
 
 | Platform | Asset | In-App Updater Support |
 | --- | --- | --- |
-| Windows (`x86_64`) | `UBGOps_0.2.2_x64-setup.exe` | Check, download, verify, and explicit install |
-| Linux (`x86_64`) | `UBGOps_0.2.2_amd64.AppImage` | Check, download, and verify (install manually) |
+| Windows (`x86_64`) | `UBGOps_0.2.3_x64-setup.exe` | Check, download, verify, and explicit install |
+| Linux (`x86_64`) | `UBGOps_0.2.3_amd64.AppImage` | Check, download, and verify (install manually) |
 | macOS (`aarch64`) | `UBGOps.app.tar.gz` | Check, download, and verify (install manually) |
 
 - **Windows:** Run the NSIS installer. The installer is cryptographically verified by the UBGOps Minisign updater signature, **not** Windows Authenticode, so Windows SmartScreen may display an *Unknown publisher* prompt.
-- **Linux:** Make the AppImage executable (`chmod +x UBGOps_0.2.2_amd64.AppImage`) and run it.
+- **Linux:** Make the AppImage executable (`chmod +x UBGOps_0.2.3_amd64.AppImage`) and run it.
 - **macOS:** Extract `UBGOps.app.tar.gz` and launch the application bundle.
 - **Manual updates:** Use the update check button in the top bar. Checking announces a newer release; downloading, cryptographic verification, and (on Windows) installation each require a separate explicit click. Automatic background checks, downloads, installs, and relaunches are intentionally disabled.
 
-> **Note:** Windows ARM64 is not included in the `v0.2.2` artifact set.
+> **Note:** Windows ARM64 is not included in the `v0.2.3` artifact set.
 
 ---
 
