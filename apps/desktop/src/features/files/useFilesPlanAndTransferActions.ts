@@ -64,6 +64,8 @@ export interface UseFilesPlanAndTransferActionsParams {
   trackedTransferIdsBySessionRef: MutableRefObject<Map<string, Set<string>>>;
   recentTerminalStripRef: MutableRefObject<RecentTerminalStripState | null>;
   recentTerminalTimerRef: MutableRefObject<number | null>;
+  unacknowledgedUnknownJobsRef: MutableRefObject<TransferJob[]>;
+  dismissedUnknownJobIdsBySessionRef: MutableRefObject<Map<string, Set<string>>>;
   uploadRefreshBaselineInitializedRef: MutableRefObject<boolean>;
   autoRefreshedUploadJobIdsRef: MutableRefObject<Set<string>>;
   pendingUploadRefreshDirsRef: MutableRefObject<Set<string>>;
@@ -87,6 +89,7 @@ export interface UseFilesPlanAndTransferActionsParams {
   setTransfers: Dispatch<SetStateAction<TransferJob[]>>;
   setTransferSpeeds: Dispatch<SetStateAction<Record<string, number>>>;
   setRecentTerminalStrip: Dispatch<SetStateAction<RecentTerminalStripState | null>>;
+  setUnacknowledgedUnknownJobs: Dispatch<SetStateAction<TransferJob[]>>;
   setProperties: Dispatch<SetStateAction<RemoteEntry | null>>;
   setPermDraftMode: Dispatch<SetStateAction<number | null>>;
   setPermOctalInput: Dispatch<SetStateAction<string>>;
@@ -129,6 +132,8 @@ export function useFilesPlanAndTransferActions({
   trackedTransferIdsBySessionRef,
   recentTerminalStripRef,
   recentTerminalTimerRef,
+  unacknowledgedUnknownJobsRef,
+  dismissedUnknownJobIdsBySessionRef,
   uploadRefreshBaselineInitializedRef,
   autoRefreshedUploadJobIdsRef,
   pendingUploadRefreshDirsRef,
@@ -145,6 +150,7 @@ export function useFilesPlanAndTransferActions({
   setTransfers,
   setTransferSpeeds,
   setRecentTerminalStrip,
+  setUnacknowledgedUnknownJobs,
   setProperties,
   setPermDraftMode,
   setPermOctalInput,
@@ -284,8 +290,42 @@ export function useFilesPlanAndTransferActions({
     [trackedTransferIdsBySessionRef],
   );
 
+  const recordUnacknowledgedUnknownJobs = useCallback(
+    (jobs: readonly TransferJob[]) => {
+      if (jobs.length === 0) return;
+      const map = new Map<string, TransferJob>();
+      for (const existing of unacknowledgedUnknownJobsRef.current) {
+        map.set(existing.id, existing);
+      }
+      let changed = false;
+      for (const job of jobs) {
+        if (job.state !== 'outcomeUnknown') continue;
+        const key = jobSessionKey(job);
+        if (dismissedUnknownJobIdsBySessionRef.current.get(key)?.has(job.id)) continue;
+        const existing = map.get(job.id);
+        if (
+          !existing ||
+          existing.error?.message !== job.error?.message ||
+          existing.confirmedBytes !== job.confirmedBytes ||
+          existing.totalBytes !== job.totalBytes ||
+          existing.destinationDisplay !== job.destinationDisplay ||
+          existing.sourceDisplay !== job.sourceDisplay
+        ) {
+          map.set(job.id, job);
+          changed = true;
+        }
+      }
+      if (!changed) return;
+      const next = Array.from(map.values());
+      unacknowledgedUnknownJobsRef.current = next;
+      setUnacknowledgedUnknownJobs(next);
+    },
+    [dismissedUnknownJobIdsBySessionRef, setUnacknowledgedUnknownJobs, unacknowledgedUnknownJobsRef],
+  );
+
   const publishRecentTerminal = useCallback(
     (winner: TransferJob, nowMs: number) => {
+      if (winner.state === 'outcomeUnknown') return;
       const current = recentTerminalStripRef.current;
       if (
         current &&
@@ -295,8 +335,7 @@ export function useFilesPlanAndTransferActions({
       ) {
         return;
       }
-      const ttlMs =
-        winner.state === 'failed' || winner.state === 'outcomeUnknown' ? 8_000 : 4_000;
+      const ttlMs = winner.state === 'failed' ? 8_000 : 4_000;
       const nextState: RecentTerminalStripState = { job: winner, expiresAt: nowMs + ttlMs };
       recentTerminalStripRef.current = nextState;
       setRecentTerminalStrip(nextState);
@@ -321,6 +360,7 @@ export function useFilesPlanAndTransferActions({
       const nextSpeeds: Record<string, number> = {};
       const nextActiveIds = new Set<string>();
       const newlyTerminated: TransferJob[] = [];
+      const observedUnknown: TransferJob[] = [];
       const liveSession = activeSession.current;
       const baselineReady = uploadRefreshBaselineInitializedRef.current;
       if (!baselineReady) {
@@ -362,6 +402,9 @@ export function useFilesPlanAndTransferActions({
           }
         } else {
           transferSpeedSampleRef.current.delete(job.id);
+          if (job.state === 'outcomeUnknown' && matchesLiveOwner) {
+            observedUnknown.push(job);
+          }
           const tracked = trackedTransferIdsBySessionRef.current.get(jobKey);
           if (tracked?.has(job.id)) {
             tracked.delete(job.id);
@@ -400,8 +443,11 @@ export function useFilesPlanAndTransferActions({
       transfersRef.current = value;
       setTransfers(value);
       setTransferSpeeds(nextSpeeds);
+      if (observedUnknown.length > 0) {
+        recordUnacknowledgedUnknownJobs(observedUnknown);
+      }
       const winner = selectHighestSeverityTerminalJob(newlyTerminated);
-      if (winner) {
+      if (winner && winner.state !== 'outcomeUnknown') {
         publishRecentTerminal(winner, nowMs);
       }
     },
@@ -411,6 +457,7 @@ export function useFilesPlanAndTransferActions({
       hostId,
       listingPathRef,
       publishRecentTerminal,
+      recordUnacknowledgedUnknownJobs,
       scheduleUploadDirectoryRefresh,
       setTransferSpeeds,
       setTransfers,
@@ -447,6 +494,9 @@ export function useFilesPlanAndTransferActions({
         if (refreshed && isCurrent(session, generation)) {
           ingestTransferSnapshot(refreshed);
         } else if (!refreshed && acceptedJobs.length > 0 && isCurrent(session, generation)) {
+          recordUnacknowledgedUnknownJobs(
+            acceptedJobs.filter((job) => job.state === 'outcomeUnknown'),
+          );
           const terminalWinner = selectHighestSeverityTerminalJob(
             acceptedJobs.filter((job) => !isActiveTransferState(job.state)),
           );
@@ -457,7 +507,9 @@ export function useFilesPlanAndTransferActions({
             if (bucket && bucket.size === 0) {
               trackedTransferIdsBySessionRef.current.delete(key);
             }
-            publishRecentTerminal(terminalWinner, Date.now());
+            if (terminalWinner.state !== 'outcomeUnknown') {
+              publishRecentTerminal(terminalWinner, Date.now());
+            }
           }
         }
       }
@@ -963,6 +1015,9 @@ export function useFilesPlanAndTransferActions({
         if (refreshed && isCurrent(pending.session, pending.generation)) {
           ingestTransferSnapshot(refreshed);
         } else if (!refreshed && isCurrent(pending.session, pending.generation)) {
+          recordUnacknowledgedUnknownJobs(
+            acceptedTransferJobs.filter((job) => job.state === 'outcomeUnknown'),
+          );
           const terminalWinner = selectHighestSeverityTerminalJob(
             acceptedTransferJobs.filter((job) => !isActiveTransferState(job.state)),
           );
@@ -973,7 +1028,9 @@ export function useFilesPlanAndTransferActions({
             if (bucket && bucket.size === 0) {
               trackedTransferIdsBySessionRef.current.delete(key);
             }
-            publishRecentTerminal(terminalWinner, Date.now());
+            if (terminalWinner.state !== 'outcomeUnknown') {
+              publishRecentTerminal(terminalWinner, Date.now());
+            }
           }
         }
       }

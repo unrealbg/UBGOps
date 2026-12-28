@@ -2567,4 +2567,369 @@ describe('Files workspace boundaries', () => {
       { timeout: 2500 },
     );
   });
+
+  it.each([2000, 10000])(
+    'independent 0.2.2: notify about an unknown upload while a second job runs for %i ms',
+    async (secondJobDurationMs) => {
+      vi.useFakeTimers();
+      const firstActive = {
+        id: 'job-first',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload' as const,
+        sourceDisplay: '/tmp/first.txt',
+        destinationDisplay: '/home/test/first.txt',
+        state: 'transferring' as const,
+        confirmedBytes: '32',
+        totalBytes: '128',
+        error: null,
+        retryable: false,
+      };
+      const firstUnknown = {
+        ...firstActive,
+        state: 'outcomeUnknown' as const,
+        error: {
+          code: 'outcomeUnknown' as const,
+          message: 'Remote commit reply was lost.',
+          hostKey: null,
+        },
+      };
+      const secondActive = {
+        id: 'job-second',
+        hostId: host.id,
+        hostSessionId: session.hostSessionId,
+        sftpSessionId: session.id,
+        direction: 'upload' as const,
+        sourceDisplay: '/tmp/second.bin',
+        destinationDisplay: '/home/test/second.bin',
+        state: 'transferring' as const,
+        confirmedBytes: '64',
+        totalBytes: '512',
+        error: null,
+        retryable: false,
+      };
+      const secondCompleted = {
+        ...secondActive,
+        state: 'completed' as const,
+        confirmedBytes: '512',
+      };
+
+      let firstPollAt: number | null = null;
+      vi.mocked(filesApi.transfers).mockImplementation(async () => {
+        const now = Date.now();
+        if (firstPollAt === null) {
+          firstPollAt = now;
+        }
+        const elapsed = now - firstPollAt;
+        if (elapsed < 500) {
+          return [firstActive, secondActive];
+        }
+        if (elapsed < 500 + secondJobDurationMs) {
+          return [firstUnknown, secondActive];
+        }
+        return [firstUnknown, secondCompleted];
+      });
+
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+      const view = render(
+        <QueryClientProvider client={client}>
+          <FilesWorkspace
+            host={host}
+            visible
+            presentation="compact"
+            editorHoisted
+            onShowOverview={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+
+      try {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(firstPollAt).not.toBeNull();
+
+        // Advance past 500ms so first.txt becomes outcomeUnknown while second.bin keeps running.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(500);
+        });
+        const bannerDuring = screen.getByTestId('files-transfer-unknown-banner');
+        expect(bannerDuring).toBeVisible();
+        expect(bannerDuring.closest('[hidden]')).toBeNull();
+        expect(bannerDuring).toHaveTextContent(/outcome unknown/i);
+        expect(bannerDuring).toHaveTextContent('first.txt');
+        expect(filesApi.execute).not.toHaveBeenCalled();
+
+        // Advance until second.bin completes (and 10s past completion to confirm no auto-dismiss).
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(secondJobDurationMs);
+        });
+        const bannerAtComplete = screen.getByTestId('files-transfer-unknown-banner');
+        expect(bannerAtComplete).toBeVisible();
+        expect(bannerAtComplete.closest('[hidden]')).toBeNull();
+        expect(bannerAtComplete).toHaveTextContent(/outcome unknown/i);
+        expect(bannerAtComplete).toHaveTextContent('first.txt');
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(10_000);
+        });
+        const bannerAfterWait = screen.getByTestId('files-transfer-unknown-banner');
+        expect(bannerAfterWait).toBeVisible();
+        expect(bannerAfterWait.closest('[hidden]')).toBeNull();
+        expect(bannerAfterWait).toHaveTextContent(/outcome unknown/i);
+        expect(bannerAfterWait).toHaveTextContent('first.txt');
+        expect(filesApi.execute).not.toHaveBeenCalled();
+
+        // Dismiss clears warning and subsequent polls do not resurface it.
+        fireEvent.click(within(bannerAfterWait).getByRole('button', { name: /dismiss/i }));
+        expect(screen.queryByTestId('files-transfer-unknown-banner')).not.toBeInTheDocument();
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1_500);
+        });
+        expect(screen.queryByTestId('files-transfer-unknown-banner')).not.toBeInTheDocument();
+        expect(filesApi.execute).not.toHaveBeenCalled();
+      } finally {
+        view.unmount();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('keeps two simultaneous outcomeUnknown filenames visible until explicitly dismissed', async () => {
+    vi.useFakeTimers();
+    const alphaUnknown = {
+      id: 'job-alpha-unknown',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      direction: 'upload' as const,
+      sourceDisplay: '/tmp/alpha.txt',
+      destinationDisplay: '/home/test/alpha.txt',
+      state: 'outcomeUnknown' as const,
+      confirmedBytes: '10',
+      totalBytes: '100',
+      error: {
+        code: 'outcomeUnknown' as const,
+        message: 'Upload outcome unknown.',
+        hostKey: null,
+      },
+      retryable: false,
+    };
+    const betaUnknown = {
+      ...alphaUnknown,
+      id: 'job-beta-unknown',
+      sourceDisplay: '/tmp/beta.log',
+      destinationDisplay: '/home/test/beta.log',
+    };
+    vi.mocked(filesApi.transfers).mockResolvedValue([alphaUnknown, betaUnknown]);
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const view = render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          presentation="compact"
+          editorHoisted
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_500);
+      });
+      const banner = screen.getByTestId('files-transfer-unknown-banner');
+      expect(banner).toBeVisible();
+      expect(banner.closest('[hidden]')).toBeNull();
+      expect(banner).toHaveTextContent(/outcome unknown/i);
+      expect(banner).toHaveTextContent('alpha.txt');
+      expect(banner).toHaveTextContent('beta.log');
+      expect(filesApi.execute).not.toHaveBeenCalled();
+
+      fireEvent.click(within(banner).getByRole('button', { name: /dismiss/i }));
+      expect(screen.queryByTestId('files-transfer-unknown-banner')).not.toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      expect(screen.queryByTestId('files-transfer-unknown-banner')).not.toBeInTheDocument();
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps active sibling Cancel visible and functional alongside an outcomeUnknown warning', async () => {
+    const unknownJob = {
+      id: 'job-unknown-sibling',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      direction: 'upload' as const,
+      sourceDisplay: '/tmp/first.txt',
+      destinationDisplay: '/home/test/first.txt',
+      state: 'outcomeUnknown' as const,
+      confirmedBytes: '32',
+      totalBytes: '128',
+      error: {
+        code: 'outcomeUnknown' as const,
+        message: 'Commit status lost.',
+        hostKey: null,
+      },
+      retryable: false,
+    };
+    const activeJob = {
+      id: 'job-active-sibling',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      direction: 'upload' as const,
+      sourceDisplay: '/tmp/second.bin',
+      destinationDisplay: '/home/test/second.bin',
+      state: 'transferring' as const,
+      confirmedBytes: '64',
+      totalBytes: '512',
+      error: null,
+      retryable: false,
+    };
+    vi.mocked(filesApi.transfers).mockResolvedValue([unknownJob, activeJob]);
+    vi.mocked(filesApi.cancel).mockResolvedValue();
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          presentation="compact"
+          editorHoisted
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const banner = await screen.findByTestId('files-transfer-unknown-banner');
+    expect(banner).toBeVisible();
+    expect(banner).toHaveTextContent('first.txt');
+
+    const strip = screen.getByTestId('files-transfer-strip');
+    expect(within(strip).getByRole('progressbar', { name: 'Transfer progress' })).toBeVisible();
+    const cancelBtn = within(strip).getByRole('button', { name: 'Cancel second.bin' });
+    expect(cancelBtn).toBeVisible();
+
+    await userEvent.click(cancelBtn);
+    expect(filesApi.cancel).toHaveBeenCalledExactlyOnceWith(session, 'job-active-sibling');
+    expect(screen.getByTestId('files-transfer-unknown-banner')).toBeVisible();
+  });
+
+  it('clears outcomeUnknown warnings on SFTP session change and host switch', async () => {
+    const unknownJob = {
+      id: 'job-session-clear',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      direction: 'upload' as const,
+      sourceDisplay: '/tmp/session-file.txt',
+      destinationDisplay: '/home/test/session-file.txt',
+      state: 'outcomeUnknown' as const,
+      confirmedBytes: '32',
+      totalBytes: '128',
+      error: {
+        code: 'outcomeUnknown' as const,
+        message: 'Commit reply lost.',
+        hostKey: null,
+      },
+      retryable: false,
+    };
+    const otherHost = { ...host, id: 'test-host-2', displayName: 'Second gateway' };
+    const otherConnected = {
+      ...connected,
+      hostId: otherHost.id,
+      hostSessionId: 'host-2-conn-1',
+    };
+    const otherSession: SftpSessionInfo = {
+      ...session,
+      id: 'sftp-host-2',
+      hostId: otherHost.id,
+      hostSessionId: otherConnected.hostSessionId,
+    };
+
+    vi.mocked(hostApi.session).mockImplementation(async (targetHostId) =>
+      targetHostId === otherHost.id ? otherConnected : connected,
+    );
+    vi.mocked(filesApi.open)
+      .mockResolvedValueOnce(session)
+      .mockResolvedValueOnce(nextSession)
+      .mockResolvedValueOnce(otherSession);
+    vi.mocked(filesApi.transfers).mockImplementation(async (targetHostId) =>
+      targetHostId === host.id ? [unknownJob] : [],
+    );
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const view = render(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={host}
+          visible
+          presentation="compact"
+          editorHoisted
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId('files-transfer-unknown-banner')).toHaveTextContent(
+      'session-file.txt',
+    );
+
+    // Disconnect and reconnect under nextSession -> old session warning clears and does not resurface.
+    await act(async () => {
+      client.setQueryData(hostKeys.session(host.id), disconnected);
+    });
+    expect(screen.queryByTestId('files-transfer-unknown-banner')).not.toBeInTheDocument();
+
+    vi.mocked(filesApi.transfers).mockResolvedValue([]);
+    await act(async () => {
+      client.setQueryData(hostKeys.session(host.id), {
+        ...connected,
+        hostSessionId: nextSession.hostSessionId,
+      });
+    });
+    await waitFor(() => expect(filesApi.list).toHaveBeenCalledWith(nextSession, '/home/test'));
+    expect(screen.queryByTestId('files-transfer-unknown-banner')).not.toBeInTheDocument();
+
+    // Trigger a new warning on nextSession, then switch host -> warning clears cleanly.
+    const nextUnknown = {
+      ...unknownJob,
+      id: 'job-next-session-clear',
+      hostSessionId: nextSession.hostSessionId,
+      sftpSessionId: nextSession.id,
+      sourceDisplay: '/tmp/next-session-file.txt',
+      destinationDisplay: '/home/test/next-session-file.txt',
+    };
+    vi.mocked(filesApi.transfers).mockImplementation(async (targetHostId) =>
+      targetHostId === host.id ? [nextUnknown] : [],
+    );
+    expect(await screen.findByTestId('files-transfer-unknown-banner')).toHaveTextContent(
+      'next-session-file.txt',
+    );
+
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <FilesWorkspace
+          host={otherHost}
+          visible
+          presentation="compact"
+          editorHoisted
+          onShowOverview={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId('files-transfer-unknown-banner')).not.toBeInTheDocument(),
+    );
+    await waitFor(() => expect(filesApi.open).toHaveBeenCalledWith(otherHost.id));
+  });
 });

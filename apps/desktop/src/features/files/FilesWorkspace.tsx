@@ -284,6 +284,8 @@ function FilesWorkspaceInner({
     trackedTransferIdsBySessionRef: xfer.trackedTransferIdsBySessionRef,
     recentTerminalStripRef: xfer.recentTerminalStripRef,
     recentTerminalTimerRef: xfer.recentTerminalTimerRef,
+    unacknowledgedUnknownJobsRef: xfer.unacknowledgedUnknownJobsRef,
+    dismissedUnknownJobIdsBySessionRef: xfer.dismissedUnknownJobIdsBySessionRef,
     uploadRefreshBaselineInitializedRef: xfer.uploadRefreshBaselineInitializedRef,
     autoRefreshedUploadJobIdsRef: xfer.autoRefreshedUploadJobIdsRef,
     pendingUploadRefreshDirsRef: xfer.pendingUploadRefreshDirsRef,
@@ -292,7 +294,8 @@ function FilesWorkspaceInner({
     setApproval, setConflictPolicy, setReplanningConflict, setError, setAuditWarning,
     setBlockedByMonacoEditor, setSelected: nav.setSelected, setCreatedFileNotice,
     setTransfers: xfer.setTransfers, setTransferSpeeds: xfer.setTransferSpeeds,
-    setRecentTerminalStrip: xfer.setRecentTerminalStrip, setProperties, setPermDraftMode,
+    setRecentTerminalStrip: xfer.setRecentTerminalStrip,
+    setUnacknowledgedUnknownJobs: xfer.setUnacknowledgedUnknownJobs, setProperties, setPermDraftMode,
     setPermOctalInput, setPermValidationError, setPermApplyError, setApplyingPermissions,
     reportFilesGuardNow, beginPlanningFileOp, endPlanningFileOp, closeEntryDialog,
     loadDirectory: nav.loadDirectory,
@@ -553,9 +556,11 @@ function FilesWorkspaceInner({
         <FilesTransferStrip
           transfers={xfer.transfers}
           recentTerminalStrip={xfer.visibleRecentTerminalStrip}
+          unknownOutcomeJobs={xfer.visibleUnknownTransferJobs}
           transferSpeeds={xfer.transferSpeeds}
           sftp={sftp}
           onDismissRecentTerminal={xfer.dismissRecentTerminalStrip}
+          onDismissUnknownOutcomes={xfer.dismissUnknownOutcomeJobs}
         />
       )}
       <FilesTransferQueue
