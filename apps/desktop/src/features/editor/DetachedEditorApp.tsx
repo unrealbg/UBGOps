@@ -1087,6 +1087,9 @@ export default function DetachedEditorApp({
         onDismissError={() => {
           void sendIntent({ kind: 'dismissError' });
         }}
+        onDismissAuditWarning={(documentId) => {
+          void sendIntent({ kind: 'dismissAuditWarning', documentId });
+        }}
         onBrowseFiles={() => {
           void sendIntent({ kind: 'revealFilesInMain' });
         }}
