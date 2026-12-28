@@ -303,6 +303,8 @@ pub struct DetachedDocumentTabProjection {
     pub save_plan: Option<DetachedSavePlanProjection>,
     pub active_transfer_job_id: Option<String>,
     pub edit_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_warning: Option<String>,
     pub stale_revision: bool,
     #[serde(default)]
     pub authority_expired: bool,
@@ -637,6 +639,9 @@ pub enum DetachedEditorIntent {
         request_id: String,
     },
     DismissError,
+    DismissAuditWarning {
+        document_id: String,
+    },
     RevealFilesInMain,
     ReportConfirmDialogOpen {
         open: bool,
@@ -748,7 +753,8 @@ impl DetachedEditorIntentEnvelope {
             | DetachedEditorIntent::CancelSaveApproval { document_id }
             | DetachedEditorIntent::DiscardChanges { document_id, .. }
             | DetachedEditorIntent::CloseTab { document_id, .. }
-            | DetachedEditorIntent::CancelConflictRecovery { document_id } => {
+            | DetachedEditorIntent::CancelConflictRecovery { document_id }
+            | DetachedEditorIntent::DismissAuditWarning { document_id } => {
                 validate_non_empty_id(document_id, "document")?;
             }
             DetachedEditorIntent::ChangeLanguage {
@@ -1007,7 +1013,8 @@ fn validate_intent_against_snapshot(
         | DetachedEditorIntent::DiscardChanges { document_id, .. }
         | DetachedEditorIntent::CloseTab { document_id, .. }
         | DetachedEditorIntent::UpdateConflictRecoveryDraft { document_id, .. }
-        | DetachedEditorIntent::CancelConflictRecovery { document_id } => {
+        | DetachedEditorIntent::CancelConflictRecovery { document_id }
+        | DetachedEditorIntent::DismissAuditWarning { document_id } => {
             require_tab(document_id)?;
         }
         DetachedEditorIntent::ApplyConflictRecovery {
@@ -1862,6 +1869,7 @@ mod tests {
                 save_plan: None,
                 active_transfer_job_id: None,
                 edit_error: None,
+                audit_warning: None,
                 stale_revision: false,
                 authority_expired: false,
                 baseline_content_sha256: None,
@@ -2524,6 +2532,68 @@ mod tests {
         assert_eq!(
             decoded.tabs[0].baseline_content_sha256.as_deref(),
             Some("a".repeat(64).as_str())
+        );
+    }
+
+    #[test]
+    fn detached_tab_audit_warning_and_dismiss_intent_round_trip() {
+        let mut env = sample_envelope("host-a", 1, 1);
+        let none_json = serde_json::to_string(&env).unwrap();
+        assert!(!none_json.contains("auditWarning"));
+
+        let warning = "The save was accepted, but the local audit record could not be persisted.";
+        env.tabs[0].audit_warning = Some(warning.into());
+        env.validate().unwrap();
+        let json = serde_json::to_string(&env).unwrap();
+        let decoded: DetachedEditorStateEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.tabs[0].audit_warning.as_deref(), Some(warning));
+
+        let dismiss_env = DetachedEditorIntentEnvelope {
+            window_epoch: 1,
+            seq: 1,
+            intent: DetachedEditorIntent::DismissAuditWarning {
+                document_id: "doc-1".into(),
+            },
+        };
+        let intent_json = serde_json::to_string(&dismiss_env).unwrap();
+        assert!(intent_json.contains(r#""kind":"dismissAuditWarning""#));
+        assert!(intent_json.contains(r#""documentId":"doc-1""#));
+        let decoded_intent: DetachedEditorIntentEnvelope =
+            serde_json::from_str(&intent_json).unwrap();
+        assert_eq!(decoded_intent, dismiss_env);
+
+        let coord = EditorWindowCoordinator::default();
+        coord
+            .prepare_open(
+                MAIN_WINDOW_LABEL,
+                OpenDetachedEditorWindowRequest {
+                    host_id: "host-a".into(),
+                    host_display_name: "Host A".into(),
+                    initial_state: env,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(
+            coord
+                .validate_and_record_intent(EDITOR_WINDOW_LABEL, dismiss_env)
+                .is_ok()
+        );
+        assert_eq!(
+            coord
+                .validate_and_record_intent(
+                    EDITOR_WINDOW_LABEL,
+                    DetachedEditorIntentEnvelope {
+                        window_epoch: 1,
+                        seq: 2,
+                        intent: DetachedEditorIntent::DismissAuditWarning {
+                            document_id: "doc-evil".into(),
+                        },
+                    },
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Policy
         );
     }
 

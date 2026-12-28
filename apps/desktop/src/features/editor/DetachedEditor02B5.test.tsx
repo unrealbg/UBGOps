@@ -116,6 +116,8 @@ vi.mock('../../api/client', async (original) => {
       cancelReadOnlyOpen: vi.fn().mockResolvedValue(undefined),
       openText: vi.fn(),
       planTextSave: vi.fn(),
+      execute: vi.fn(),
+      transfers: vi.fn().mockResolvedValue([]),
       executePlan: vi.fn().mockResolvedValue(undefined),
       discardPlan: vi.fn().mockResolvedValue(undefined),
       discardEditorPlan: vi.fn().mockResolvedValue(undefined),
@@ -558,6 +560,7 @@ function DualWindowHarness({
               void registry.cancelOpen(hostId, requestId);
             }}
             onDismissError={() => registry.clearHostError(hostId)}
+            onDismissAuditWarning={(docId) => registry.dismissAuditWarning(docId)}
             onBrowseFiles={vi.fn()}
             onPromoteToEditable={(docId) => {
               void registry.promoteToEditable(docId, sftp);
@@ -1954,5 +1957,113 @@ describe('02B.5 Detachable Native Secondary Monaco Windows regressions', () => {
       });
     });
     expect(filesApi.openReadOnly).not.toHaveBeenCalled();
+  });
+
+  it('independent audit: audit warning remains visible when detaching a saved document', async () => {
+    const coord = new InMemoryDetachedCoordinatorTransport();
+    const sftp = makeSftpSession('host-a', 'hs-host-a', 'sftp-host-a');
+    const queuedJob: TransferJob = {
+      id: 'job-audit-detach',
+      hostId: sftp.hostId,
+      hostSessionId: sftp.hostSessionId,
+      sftpSessionId: sftp.id,
+      direction: 'upload',
+      sourceDisplay: 'Edited text',
+      destinationDisplay: '/etc/app.conf',
+      state: 'queued',
+      confirmedBytes: '0',
+      totalBytes: '6',
+      error: null,
+      retryable: false,
+    };
+    const completedJob: TransferJob = {
+      ...queuedJob,
+      state: 'completed',
+      confirmedBytes: '6',
+    };
+
+    vi.mocked(filesApi.openText)
+      .mockResolvedValueOnce(
+        makeEditableDoc('ed-before', sftp.hostId, sftp.hostSessionId, sftp.id, '/etc/app.conf', 'before\n'),
+      )
+      .mockResolvedValueOnce(
+        makeEditableDoc('ed-after', sftp.hostId, sftp.hostSessionId, sftp.id, '/etc/app.conf', 'after\n'),
+      );
+    vi.mocked(filesApi.planTextSave).mockResolvedValueOnce(
+      makeEditPlan('plan-audit', sftp.hostId, sftp.hostSessionId, sftp.id, '/etc/app.conf'),
+    );
+    vi.mocked(filesApi.execute).mockResolvedValueOnce({
+      jobs: [queuedJob],
+      auditStatus: 'failed',
+    });
+    vi.mocked(filesApi.transfers).mockResolvedValue([completedJob]);
+
+    let regRef!: ReturnType<typeof useReadOnlyEditor>;
+    let bridgeRef!: ReturnType<typeof useDetachedEditorBridge>;
+    render(
+      <ReadOnlyEditorProvider>
+        <DualWindowHarness
+          coord={coord}
+          hostId="host-a"
+          allowDetachedMount={true}
+          onRegistry={(r) => {
+            regRef = r;
+          }}
+          onBridge={(b) => {
+            bridgeRef = b;
+          }}
+        />
+      </ReadOnlyEditorProvider>,
+    );
+
+    await act(async () => {
+      await regRef.openEditableDocument(sftp, '/etc/app.conf');
+    });
+    const docId = regRef.documents[0]!.id;
+    await act(async () => {
+      regRef.updateEditableBuffer(docId, 'after\n');
+    });
+    await act(async () => {
+      await regRef.prepareSave(docId, sftp);
+    });
+    await act(async () => {
+      await regRef.executeSave(docId, sftp);
+    });
+
+    await waitFor(
+      () => {
+        expect(regRef.documents[0]?.editDocumentId).toBe('ed-after');
+      },
+      { timeout: 3000 },
+    );
+
+    const mainPane = screen.getByTestId('main-pane');
+    expect(within(mainPane).getByTestId('editor-audit-warning-notice')).toHaveTextContent(
+      /audit record/i,
+    );
+    expect(filesApi.execute).toHaveBeenCalledTimes(1);
+
+    let detachP!: Promise<boolean>;
+    act(() => {
+      detachP = bridgeRef.requestDetach('host-a');
+    });
+    await waitFor(() => {
+      expect(mainPane).toHaveAttribute('data-phase', 'detached');
+    });
+    expect(await detachP).toBe(true);
+
+    expect(regRef.documents[0]?.auditWarning).toMatch(/audit record/i);
+    expect(filesApi.execute).toHaveBeenCalledTimes(1);
+
+    const detachedPane = screen.getByTestId('detached-pane');
+    const detachedNotice = await within(detachedPane).findByTestId('editor-audit-warning-notice');
+    expect(detachedNotice).toBeVisible();
+    expect(detachedNotice).toHaveTextContent(/audit record/i);
+
+    fireEvent.click(within(detachedNotice).getByRole('button', { name: 'Dismiss' }));
+    await waitFor(() => {
+      expect(regRef.documents[0]?.auditWarning ?? null).toBeNull();
+      expect(within(detachedPane).queryByTestId('editor-audit-warning-notice')).toBeNull();
+    });
   });
 });
