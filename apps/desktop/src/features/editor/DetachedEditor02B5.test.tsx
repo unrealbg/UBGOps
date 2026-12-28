@@ -596,6 +596,19 @@ function DualWindowHarness({
   );
 }
 
+async function waitForDetachedEditableTextbox(detachedPane: HTMLElement): Promise<HTMLElement> {
+  let textbox!: HTMLElement;
+  await waitFor(() => {
+    expect(within(detachedPane).getByTestId('mock-monaco-surface')).toHaveAttribute(
+      'data-editable',
+      'true',
+    );
+    textbox = within(detachedPane).getByRole('textbox');
+    expect(textbox).not.toHaveAttribute('readonly');
+  });
+  return textbox;
+}
+
 describe('02B.5 Detachable Native Secondary Monaco Windows regressions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -686,11 +699,11 @@ describe('02B.5 Detachable Native Secondary Monaco Windows regressions', () => {
     expect(disposeSpy).toHaveBeenCalledWith(openedId);
     expect(within(screen.getByTestId('main-pane')).queryByTestId('mock-monaco-surface')).toBeNull();
     const detachedPane = screen.getByTestId('detached-pane');
-    expect(within(detachedPane).getByTestId('mock-monaco-surface')).toHaveAttribute('data-editable', 'true');
+    const detachedTextbox = await waitForDetachedEditableTextbox(detachedPane);
     expect(within(detachedPane).getByText(DETACHED_UNDO_RESET_NOTICE)).toBeInTheDocument();
 
     // Edit in detached window, then Reattach back to main window
-    fireEvent.change(within(detachedPane).getByRole('textbox'), { target: { value: 'alpha=3\n' } });
+    fireEvent.change(detachedTextbox, { target: { value: 'alpha=3\n' } });
     await act(async () => {
       fireEvent.click(within(detachedPane).getByRole('button', { name: /Dock into main/i }));
     });
@@ -748,7 +761,7 @@ describe('02B.5 Detachable Native Secondary Monaco Windows regressions', () => {
     expect(await detachPromise).toBe(true);
 
     const detachedPane = screen.getByTestId('detached-pane');
-    const textbox = within(detachedPane).getByRole('textbox');
+    const textbox = await waitForDetachedEditableTextbox(detachedPane);
 
     // Simulate failed applied-state acknowledgement on Save: planTextSave MUST NOT be called,
     // latest draft stays intact in detached window, and recoverable sync error is surfaced.
@@ -1085,7 +1098,8 @@ describe('02B.5 Detachable Native Secondary Monaco Windows regressions', () => {
     expect(await detachPromise).toBe(true);
 
     const detachedPane = screen.getByTestId('detached-pane');
-    fireEvent.change(within(detachedPane).getByRole('textbox'), { target: { value: 'acked-edit\n' } });
+    const detachedTextbox = await waitForDetachedEditableTextbox(detachedPane);
+    fireEvent.change(detachedTextbox, { target: { value: 'acked-edit\n' } });
     await waitFor(() => {
       expect(regRef.documents[0]!.draftText).toBe('acked-edit\n');
     });
@@ -1778,7 +1792,7 @@ describe('02B.5 Detachable Native Secondary Monaco Windows regressions', () => {
     expect(await detachP).toBe(true);
 
     const detachedPane = screen.getByTestId('detached-pane');
-    const detachedInput = within(detachedPane).getByRole('textbox');
+    const detachedInput = await waitForDetachedEditableTextbox(detachedPane);
     fireEvent.change(detachedInput, { target: { value: 'v=detached-edit\n' } });
 
     // Detached Case (a) taking 4.5s (>3s BARRIER_ACK_TIMEOUT_MS, <15s SAVE_PREPARE_ACK_TIMEOUT_MS)
