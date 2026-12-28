@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/unrealbg/UBGOps/releases/latest">
-    <img src="https://img.shields.io/github/v/release/unrealbg/UBGOps" alt="Release v0.2.2" />
+    <img src="https://img.shields.io/github/v/release/unrealbg/UBGOps" alt="Release v0.2.3" />
   </a>
   <a href="https://github.com/unrealbg/UBGOps/actions/workflows/ci.yml">
     <img src="https://github.com/unrealbg/UBGOps/actions/workflows/ci.yml/badge.svg" alt="Quality CI" />
@@ -27,7 +27,7 @@ UBGOps installs **no remote agent** on your servers. A standard SSH server with 
 
 ---
 
-## Key Features (`v0.2.2`)
+## Key Features (`v0.2.3`)
 
 ### Workspace & Terminal
 - **Integrated split-pane layout:** Default `Left SFTP | Right Terminal` workspace with resizable/maximizable panes, local layout persistence, and a browser reload/navigation guard (`F5` refreshes SFTP outside the terminal/editor).
@@ -66,17 +66,17 @@ UBGOps installs **no remote agent** on your servers. A standard SSH server with 
 
 ---
 
-## Download & Install (`v0.2.2`)
+## Download & Install (`v0.2.3`)
 
-Download prebuilt binaries from the [latest GitHub Release (`v0.2.2`)](https://github.com/unrealbg/UBGOps/releases/latest):
+Download prebuilt binaries from the [latest GitHub Release (`v0.2.3`)](https://github.com/unrealbg/UBGOps/releases/latest):
 
 | Platform | Release Asset | In-App Updater Support |
 | --- | --- | --- |
-| Windows (`x86_64`) | [`UBGOps_0.2.2_x64-setup.exe`](https://github.com/unrealbg/UBGOps/releases/download/v0.2.2/UBGOps_0.2.2_x64-setup.exe) (`.sig`) | Check, download, verify, and explicit install |
-| Linux (`x86_64`) | [`UBGOps_0.2.2_amd64.AppImage`](https://github.com/unrealbg/UBGOps/releases/download/v0.2.2/UBGOps_0.2.2_amd64.AppImage) (`.sig`) | Check, download, and verify (no in-app install) |
-| macOS (`aarch64`) | [`UBGOps.app.tar.gz`](https://github.com/unrealbg/UBGOps/releases/download/v0.2.2/UBGOps.app.tar.gz) (`.sig`) | Check, download, and verify (no in-app install) |
+| Windows (`x86_64`) | [`UBGOps_0.2.3_x64-setup.exe`](https://github.com/unrealbg/UBGOps/releases/download/v0.2.3/UBGOps_0.2.3_x64-setup.exe) (`.sig`) | Check, download, verify, and explicit install |
+| Linux (`x86_64`) | [`UBGOps_0.2.3_amd64.AppImage`](https://github.com/unrealbg/UBGOps/releases/download/v0.2.3/UBGOps_0.2.3_amd64.AppImage) (`.sig`) | Check, download, and verify (no in-app install) |
+| macOS (`aarch64`) | [`UBGOps.app.tar.gz`](https://github.com/unrealbg/UBGOps/releases/download/v0.2.3/UBGOps.app.tar.gz) (`.sig`) | Check, download, and verify (no in-app install) |
 
-- Windows ARM64 is not included in the `v0.2.2` artifact set.
+- Windows ARM64 is not included in the `v0.2.3` artifact set.
 - Automatic checking, downloading, installation, restart, and relaunch remain disabled; updates are triggered manually from the top bar.
 - The Windows installer is authenticated by the UBGOps Minisign updater signature (`docs/release/keys/ubgops-updater.pub`), **not** Windows Authenticode. Windows SmartScreen may display an *Unknown publisher* prompt.
 
