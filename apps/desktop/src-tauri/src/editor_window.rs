@@ -1,10 +1,13 @@
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
-use ubgops_model::{AppError, ErrorCode, FileOperationPlan, TextNewline};
+use ubgops_model::{AppError, DetachedJsonValue, ErrorCode};
+pub use ubgops_model::{
+    DetachedDocumentTabProjection, DetachedEditorIntent, DetachedEditorIntentEnvelope,
+    DetachedEditorReadyAck, DetachedEditorStateEnvelope, DetachedPresentationPhase,
+    EditorWindowCloseRequestedPayload, EditorWindowLifecycleEvent, EditorWindowLifecycleKind,
+    OpenDetachedEditorWindowRequest, OpenDetachedEditorWindowResult,
+};
 
 const MAX_JS_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub const MAIN_WINDOW_LABEL: &str = "main";
@@ -93,7 +96,7 @@ fn validate_non_empty_id(value: &str, label: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn validate_view_state(view_state: &Option<serde_json::Value>) -> Result<(), AppError> {
+fn validate_view_state(view_state: &Option<DetachedJsonValue>) -> Result<(), AppError> {
     if let Some(value) = view_state {
         if !value.is_object() {
             return Err(AppError::new(
@@ -111,7 +114,7 @@ fn validate_view_state(view_state: &Option<serde_json::Value>) -> Result<(), App
     Ok(())
 }
 
-fn reject_forbidden_json_keys(value: &serde_json::Value, depth: usize) -> Result<(), AppError> {
+fn reject_forbidden_json_keys(value: &DetachedJsonValue, depth: usize) -> Result<(), AppError> {
     if depth > 16 {
         return Err(AppError::new(
             ErrorCode::Validation,
@@ -119,7 +122,7 @@ fn reject_forbidden_json_keys(value: &serde_json::Value, depth: usize) -> Result
         ));
     }
     match value {
-        serde_json::Value::Object(map) => {
+        DetachedJsonValue::Object(map) => {
             for (key, nested) in map {
                 let lower = key.to_ascii_lowercase();
                 if lower.contains("password")
@@ -137,7 +140,7 @@ fn reject_forbidden_json_keys(value: &serde_json::Value, depth: usize) -> Result
                 reject_forbidden_json_keys(nested, depth + 1)?;
             }
         }
-        serde_json::Value::Array(items) => {
+        DetachedJsonValue::Array(items) => {
             for item in items {
                 reject_forbidden_json_keys(item, depth + 1)?;
             }
@@ -147,736 +150,327 @@ fn reject_forbidden_json_keys(value: &serde_json::Value, depth: usize) -> Result
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DetachedPresentationPhase {
-    Detaching,
-    Detached,
-    Reattaching,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedQuickOpenFileProjection {
-    pub name: String,
-    pub display_name: String,
-    pub path: String,
-    pub size_bytes: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedPendingOpenProjection {
-    pub request_id: String,
-    pub host_id: String,
-    pub host_session_id: String,
-    pub sftp_session_id: String,
-    pub path: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedSessionOwnerTuple {
-    pub host_id: String,
-    pub host_session_id: String,
-    pub id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedAuthorityHandleProjection {
-    pub document_id: String,
-    pub session: DetachedSessionOwnerTuple,
-    pub path: String,
-    pub authority_generation: u64,
-    pub usable: bool,
-    pub ownership_state: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedSavePlanProjection {
-    pub session: DetachedSessionOwnerTuple,
-    pub plan: FileOperationPlan,
-    pub snapshot_text: String,
-    pub buffer_generation: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub newline: Option<TextNewline>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bom: Option<bool>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedLastSettledSaveProjection {
-    pub save_op_id: u64,
-    pub outcome: String,
-    pub approved_snapshot_text: String,
-    pub approved_buffer_generation: u64,
-    pub authority_document_id: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedConflictRemoteSnapshotProjection {
-    pub authority: DetachedAuthorityHandleProjection,
-    pub text: String,
-    pub original_bytes: u64,
-    pub newline: TextNewline,
-    pub bom: bool,
-    pub max_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_sha256: Option<String>,
-    pub acquired_at: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedConflictResolutionDraftProjection {
-    pub choices: BTreeMap<String, String>,
-    pub selected_index: u32,
-    pub manual_mode: bool,
-    pub manual_mode_explicit: bool,
-    pub manual_text: Option<String>,
-    pub inspection_pair: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedConflictRecoveryProjection {
-    pub recovery_id: String,
-    pub document_id: String,
-    pub host_id: String,
-    pub host_session_id: String,
-    pub sftp_session_id: String,
-    pub path: String,
-    pub local_buffer_generation: u64,
-    pub model_generation: Option<u64>,
-    pub original_baseline_text: String,
-    pub original_authority_document_id: Option<String>,
-    pub original_newline: TextNewline,
-    pub original_bom: bool,
-    pub local_draft_text: String,
-    pub phase: String,
-    pub remote_revision: Option<DetachedConflictRemoteSnapshotProjection>,
-    pub merge_result: Option<serde_json::Value>,
-    pub resolution_draft: DetachedConflictResolutionDraftProjection,
-    pub failure_kind: Option<String>,
-    pub failure_message: Option<String>,
-    pub started_at: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedDocumentTabProjection {
-    pub id: String,
-    pub host_id: String,
-    pub host_session_id: String,
-    pub sftp_session_id: String,
-    pub path: String,
-    pub display_name: String,
-    pub text: String,
-    pub original_bytes: u64,
-    pub newline: TextNewline,
-    pub bom: bool,
-    pub max_bytes: u64,
-    pub modified_at: Option<String>,
-    pub permissions: Option<String>,
-    pub language_id: String,
-    pub language_label: String,
-    pub disconnected: bool,
-    pub editable: bool,
-    pub edit_state: String,
-    pub last_save_outcome: String,
-    pub active_save_op_id: Option<u64>,
-    pub refresh_pending: bool,
-    pub reload_pending: bool,
-    pub edit_document_id: Option<String>,
-    pub retained_authority: Option<DetachedAuthorityHandleProjection>,
-    pub baseline_text: String,
-    pub draft_text: String,
-    pub dirty: bool,
-    pub buffer_generation: u64,
-    pub model_revision: u64,
-    pub save_plan: Option<DetachedSavePlanProjection>,
-    pub active_transfer_job_id: Option<String>,
-    pub edit_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audit_warning: Option<String>,
-    pub stale_revision: bool,
-    #[serde(default)]
-    pub authority_expired: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline_content_sha256: Option<String>,
-    pub can_undo: bool,
-    pub can_redo: bool,
-    pub last_saved_at: Option<String>,
-    pub last_settled_save: Option<DetachedLastSettledSaveProjection>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conflict_recovery: Option<DetachedConflictRecoveryProjection>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedHistoryVersionProjection {
-    pub version_id: String,
-    pub sequence: u64,
-    pub document_id: String,
-    pub host_id: String,
-    pub host_session_id: String,
-    pub sftp_session_id: String,
-    pub path: String,
-    pub provenance: String,
-    pub capture_reason: String,
-    pub label: String,
-    pub captured_at: String,
-    pub text: String,
-    pub payload_bytes: u64,
-    pub encoded_bytes: u64,
-    pub newline: TextNewline,
-    pub bom: bool,
-    pub has_trailing_newline: bool,
-    pub revision_document_id: Option<String>,
-    pub save_op_id: Option<u64>,
-    pub buffer_generation: u64,
-    pub model_revision: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedHistoryBudgetProjection {
-    pub total_versions: u32,
-    pub total_payload_bytes: u64,
-    pub max_aggregate_bytes: u64,
-    pub max_versions_per_document: u32,
-    pub document_count: u32,
-    pub eviction_count: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedEditorUiPreferences {
-    pub view_mode: Option<String>,
-    pub font_size: Option<u16>,
-    pub word_wrap: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedEditorStateEnvelope {
-    pub window_epoch: u64,
-    pub state_seq: u64,
-    pub acked_intent_seq: u64,
-    pub applied_flush_id: Option<String>,
-    pub flush_request_id: Option<String>,
-    pub presentation_phase: DetachedPresentationPhase,
-    pub host_id: String,
-    pub host_display_name: String,
-    pub host_connected: bool,
-    pub can_promote_to_editable: bool,
-    pub can_open_files: bool,
-    pub current_directory_path: Option<String>,
-    pub available_files: Vec<DetachedQuickOpenFileProjection>,
-    pub active_transfer_count: u32,
-    pub close_admission_frozen: bool,
-    pub editing_frozen: bool,
-    pub undo_reset_notice: Option<String>,
-    pub sync_error: Option<String>,
-    pub total_open_count: u32,
-    pub active_tab_id: Option<String>,
-    pub error: Option<String>,
-    pub tabs: Vec<DetachedDocumentTabProjection>,
-    pub pending_opens: Vec<DetachedPendingOpenProjection>,
-    pub history_by_doc_id: BTreeMap<String, Vec<DetachedHistoryVersionProjection>>,
-    pub history_budget: DetachedHistoryBudgetProjection,
-    pub view_state_by_doc_id: BTreeMap<String, serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ui_state: Option<DetachedEditorUiPreferences>,
-}
-
-impl DetachedEditorStateEnvelope {
-    fn validate(&self) -> Result<(), AppError> {
-        validate_non_empty_id(&self.host_id, "host")?;
-        if self.window_epoch == 0 || self.window_epoch > MAX_JS_SAFE_INTEGER {
+fn validate_state_envelope(envelope: &DetachedEditorStateEnvelope) -> Result<(), AppError> {
+    validate_non_empty_id(&envelope.host_id, "host")?;
+    if envelope.window_epoch == 0 || envelope.window_epoch > MAX_JS_SAFE_INTEGER {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "Detached editor window epoch is out of bounds.",
+        ));
+    }
+    if envelope.state_seq > MAX_JS_SAFE_INTEGER || envelope.acked_intent_seq > MAX_JS_SAFE_INTEGER {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "Detached editor sequence number is out of bounds.",
+        ));
+    }
+    if envelope.tabs.len() > MAX_TABS_PER_ENVELOPE {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "Detached editor tab count exceeds the eight-document quota.",
+        ));
+    }
+    if envelope.pending_opens.len() > MAX_PENDING_OPENS_PER_ENVELOPE {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "Detached editor pending open count exceeds limit.",
+        ));
+    }
+    if envelope.available_files.len() > MAX_AVAILABLE_FILES_PER_ENVELOPE {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "Detached editor file picker listing exceeds limit.",
+        ));
+    }
+    for tab in &envelope.tabs {
+        if tab.host_id != envelope.host_id {
             return Err(AppError::new(
-                ErrorCode::Validation,
-                "Detached editor window epoch is out of bounds.",
+                ErrorCode::Policy,
+                "Detached editor envelope attempted to mix documents from another host.",
             ));
         }
-        if self.state_seq > MAX_JS_SAFE_INTEGER || self.acked_intent_seq > MAX_JS_SAFE_INTEGER {
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "Detached editor sequence number is out of bounds.",
-            ));
-        }
-        if self.tabs.len() > MAX_TABS_PER_ENVELOPE {
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "Detached editor tab count exceeds the eight-document quota.",
-            ));
-        }
-        if self.pending_opens.len() > MAX_PENDING_OPENS_PER_ENVELOPE {
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "Detached editor pending open count exceeds limit.",
-            ));
-        }
-        if self.available_files.len() > MAX_AVAILABLE_FILES_PER_ENVELOPE {
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "Detached editor file picker listing exceeds limit.",
-            ));
-        }
-        for tab in &self.tabs {
-            if tab.host_id != self.host_id {
+        if let Some(recovery) = &tab.conflict_recovery {
+            if recovery.host_id != envelope.host_id || recovery.document_id != tab.id {
                 return Err(AppError::new(
                     ErrorCode::Policy,
-                    "Detached editor envelope attempted to mix documents from another host.",
+                    "Detached editor conflict recovery scope mismatch.",
                 ));
             }
-            if let Some(recovery) = &tab.conflict_recovery {
-                if recovery.host_id != self.host_id || recovery.document_id != tab.id {
-                    return Err(AppError::new(
-                        ErrorCode::Policy,
-                        "Detached editor conflict recovery scope mismatch.",
-                    ));
-                }
-                if recovery.resolution_draft.choices.len() > MAX_CONFLICT_RESOLUTION_CHOICES {
-                    return Err(AppError::new(
-                        ErrorCode::Validation,
-                        "Detached editor conflict resolution draft exceeds choice limit.",
-                    ));
-                }
-                if let Some(merge_result) = &recovery.merge_result {
-                    reject_forbidden_json_keys(merge_result, 0)?;
-                }
-            }
-        }
-        for pending in &self.pending_opens {
-            if pending.host_id != self.host_id {
-                return Err(AppError::new(
-                    ErrorCode::Policy,
-                    "Detached editor pending open belongs to a different host.",
-                ));
-            }
-        }
-        for (doc_id, versions) in &self.history_by_doc_id {
-            if !self.tabs.iter().any(|t| &t.id == doc_id) {
-                return Err(AppError::new(
-                    ErrorCode::Policy,
-                    "Detached editor history projection must match open host documents.",
-                ));
-            }
-            if versions.len() > MAX_HISTORY_VERSIONS_PER_DOC {
+            if recovery.resolution_draft.choices.len() > MAX_CONFLICT_RESOLUTION_CHOICES {
                 return Err(AppError::new(
                     ErrorCode::Validation,
-                    "Detached editor history projection exceeds per-document limit.",
+                    "Detached editor conflict resolution draft exceeds choice limit.",
                 ));
             }
-            for version in versions {
-                if version.host_id != self.host_id || &version.document_id != doc_id {
-                    return Err(AppError::new(
-                        ErrorCode::Policy,
-                        "Detached editor history entry scope mismatch.",
-                    ));
-                }
+            if let Some(merge_result) = &recovery.merge_result {
+                reject_forbidden_json_keys(merge_result, 0)?;
             }
         }
-        if self.view_state_by_doc_id.len() > MAX_TABS_PER_ENVELOPE {
+    }
+    for pending in &envelope.pending_opens {
+        if pending.host_id != envelope.host_id {
             return Err(AppError::new(
-                ErrorCode::Validation,
-                "Detached editor view state map exceeds the eight-document quota.",
+                ErrorCode::Policy,
+                "Detached editor pending open belongs to a different host.",
             ));
         }
-        for (doc_id, view_state) in &self.view_state_by_doc_id {
-            validate_non_empty_id(doc_id, "document")?;
-            if !self.tabs.iter().any(|t| &t.id == doc_id) {
+    }
+    for (doc_id, versions) in &envelope.history_by_doc_id {
+        if !envelope.tabs.iter().any(|t| &t.id == doc_id) {
+            return Err(AppError::new(
+                ErrorCode::Policy,
+                "Detached editor history projection must match open host documents.",
+            ));
+        }
+        if versions.len() > MAX_HISTORY_VERSIONS_PER_DOC {
+            return Err(AppError::new(
+                ErrorCode::Validation,
+                "Detached editor history projection exceeds per-document limit.",
+            ));
+        }
+        for version in versions {
+            if version.host_id != envelope.host_id || &version.document_id != doc_id {
                 return Err(AppError::new(
                     ErrorCode::Policy,
-                    "Detached editor view state must match open host documents.",
+                    "Detached editor history entry scope mismatch.",
                 ));
             }
-            validate_view_state(&Some(view_state.clone()))?;
         }
-        ensure_serialized_size_within(
-            self,
-            MAX_STATE_ENVELOPE_BYTES,
-            "Detached editor state payload exceeds safety bound.",
-        )?;
-        Ok(())
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedDocumentFlushEntry {
-    pub document_id: String,
-    pub host_session_id: String,
-    pub sftp_session_id: String,
-    pub draft_text_lf: String,
-    pub base_buffer_generation: u64,
-    pub can_undo: bool,
-    pub can_redo: bool,
-    pub view_state: Option<serde_json::Value>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum DetachedEditorIntent {
-    ActivationAck {
-        flush_id: Option<String>,
-    },
-    SyncDraftBuffer {
-        document_id: String,
-        host_session_id: String,
-        sftp_session_id: String,
-        draft_text_lf: String,
-        base_buffer_generation: u64,
-        can_undo: bool,
-        can_redo: bool,
-        view_state: Option<serde_json::Value>,
-        flush_id: Option<String>,
-    },
-    FlushResponse {
-        flush_id: String,
-        documents: Vec<DetachedDocumentFlushEntry>,
-        active_tab_id: Option<String>,
-        view_mode: Option<String>,
-        font_size: Option<u16>,
-        word_wrap: Option<String>,
-    },
-    SelectTab {
-        document_id: String,
-    },
-    ChangeLanguage {
-        document_id: String,
-        language_id: String,
-    },
-    PromoteToEditable {
-        document_id: String,
-        host_session_id: String,
-        sftp_session_id: String,
-    },
-    PrepareSave {
-        document_id: String,
-        host_session_id: String,
-        sftp_session_id: String,
-        expected_buffer_generation: u64,
-        flush_id: String,
-        draft_text_lf: String,
-        can_undo: bool,
-        can_redo: bool,
-    },
-    CancelSaveApproval {
-        document_id: String,
-    },
-    ApproveSave {
-        document_id: String,
-        host_session_id: String,
-        sftp_session_id: String,
-        expected_buffer_generation: u64,
-    },
-    ReloadDocument {
-        document_id: String,
-        host_session_id: String,
-        sftp_session_id: String,
-        allow_dirty_discard: bool,
-    },
-    DiscardChanges {
-        document_id: String,
-        expected_buffer_generation: u64,
-    },
-    CloseTab {
-        document_id: String,
-        force_discard: bool,
-        expected_buffer_generation: Option<u64>,
-    },
-    CloseAllHostTabs {
-        force_discard: bool,
-    },
-    StartConflictRecovery {
-        document_id: String,
-        host_session_id: String,
-        sftp_session_id: String,
-        expected_buffer_generation: u64,
-    },
-    UpdateConflictRecoveryDraft {
-        document_id: String,
-        recovery_id: String,
-        patch: serde_json::Value,
-    },
-    ApplyConflictRecovery {
-        document_id: String,
-        recovery_id: String,
-        resolved_text: String,
-        unresolved_count: u32,
-        expected_buffer_generation: u64,
-        expected_host_session_id: Option<String>,
-        expected_sftp_session_id: Option<String>,
-        expected_remote_document_id: Option<String>,
-    },
-    CancelConflictRecovery {
-        document_id: String,
-    },
-    RestoreHistoryVersion {
-        document_id: String,
-        version_id: String,
-        expected_buffer_generation: u64,
-        expected_host_session_id: Option<String>,
-        expected_sftp_session_id: Option<String>,
-    },
-    OpenQuickFile {
-        path: String,
-    },
-    CancelPendingOpen {
-        request_id: String,
-    },
-    DismissError,
-    DismissAuditWarning {
-        document_id: String,
-    },
-    RevealFilesInMain,
-    ReportConfirmDialogOpen {
-        open: bool,
-    },
-    RequestReattach {
-        reason: String,
-        flush_id: String,
-        documents: Vec<DetachedDocumentFlushEntry>,
-        active_tab_id: Option<String>,
-        view_mode: Option<String>,
-        font_size: Option<u16>,
-        word_wrap: Option<String>,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DetachedEditorIntentEnvelope {
-    pub window_epoch: u64,
-    pub seq: u64,
-    pub intent: DetachedEditorIntent,
-}
-
-impl DetachedEditorIntentEnvelope {
-    fn validate(&self) -> Result<(), AppError> {
-        if self.window_epoch == 0 || self.window_epoch > MAX_JS_SAFE_INTEGER {
+    if envelope.view_state_by_doc_id.len() > MAX_TABS_PER_ENVELOPE {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "Detached editor view state map exceeds the eight-document quota.",
+        ));
+    }
+    for (doc_id, view_state) in &envelope.view_state_by_doc_id {
+        validate_non_empty_id(doc_id, "document")?;
+        if !envelope.tabs.iter().any(|t| &t.id == doc_id) {
             return Err(AppError::new(
-                ErrorCode::Validation,
-                "Detached editor intent epoch is out of bounds.",
+                ErrorCode::Policy,
+                "Detached editor view state must match open host documents.",
             ));
         }
-        if self.seq == 0 || self.seq > MAX_JS_SAFE_INTEGER {
-            return Err(AppError::new(
-                ErrorCode::Validation,
-                "Detached editor intent sequence is out of bounds.",
-            ));
-        }
-        match &self.intent {
-            DetachedEditorIntent::ActivationAck { flush_id } => {
-                if let Some(id) = flush_id {
-                    validate_non_empty_id(id, "flush")?;
-                }
-            }
-            DetachedEditorIntent::SyncDraftBuffer {
-                document_id,
-                host_session_id,
-                sftp_session_id,
-                view_state,
-                flush_id,
-                ..
-            } => {
-                validate_non_empty_id(document_id, "document")?;
-                validate_non_empty_id(host_session_id, "host session")?;
-                validate_non_empty_id(sftp_session_id, "SFTP session")?;
-                if let Some(id) = flush_id {
-                    validate_non_empty_id(id, "flush")?;
-                }
-                validate_view_state(view_state)?;
-            }
-            DetachedEditorIntent::FlushResponse {
-                flush_id,
-                documents,
-                active_tab_id,
-                ..
-            } => {
-                validate_non_empty_id(flush_id, "flush")?;
-                if let Some(id) = active_tab_id {
-                    validate_non_empty_id(id, "document")?;
-                }
-                if documents.len() > MAX_TABS_PER_ENVELOPE {
-                    return Err(AppError::new(
-                        ErrorCode::Validation,
-                        "Flush payload exceeds document limit.",
-                    ));
-                }
-                for doc in documents {
-                    validate_non_empty_id(&doc.document_id, "document")?;
-                    validate_non_empty_id(&doc.host_session_id, "host session")?;
-                    validate_non_empty_id(&doc.sftp_session_id, "SFTP session")?;
-                    validate_view_state(&doc.view_state)?;
-                }
-            }
-            DetachedEditorIntent::RequestReattach {
-                reason,
-                flush_id,
-                documents,
-                active_tab_id,
-                ..
-            } => {
-                validate_non_empty_id(reason, "reattach reason")?;
-                validate_non_empty_id(flush_id, "flush")?;
-                if let Some(id) = active_tab_id {
-                    validate_non_empty_id(id, "document")?;
-                }
-                if documents.len() > MAX_TABS_PER_ENVELOPE {
-                    return Err(AppError::new(
-                        ErrorCode::Validation,
-                        "Flush payload exceeds document limit.",
-                    ));
-                }
-                for doc in documents {
-                    validate_non_empty_id(&doc.document_id, "document")?;
-                    validate_non_empty_id(&doc.host_session_id, "host session")?;
-                    validate_non_empty_id(&doc.sftp_session_id, "SFTP session")?;
-                    validate_view_state(&doc.view_state)?;
-                }
-            }
-            DetachedEditorIntent::SelectTab { document_id }
-            | DetachedEditorIntent::CancelSaveApproval { document_id }
-            | DetachedEditorIntent::DiscardChanges { document_id, .. }
-            | DetachedEditorIntent::CloseTab { document_id, .. }
-            | DetachedEditorIntent::CancelConflictRecovery { document_id }
-            | DetachedEditorIntent::DismissAuditWarning { document_id } => {
-                validate_non_empty_id(document_id, "document")?;
-            }
-            DetachedEditorIntent::ChangeLanguage {
-                document_id,
-                language_id,
-            } => {
-                validate_non_empty_id(document_id, "document")?;
-                validate_non_empty_id(language_id, "language")?;
-            }
-            DetachedEditorIntent::PromoteToEditable {
-                document_id,
-                host_session_id,
-                sftp_session_id,
-            }
-            | DetachedEditorIntent::ApproveSave {
-                document_id,
-                host_session_id,
-                sftp_session_id,
-                ..
-            }
-            | DetachedEditorIntent::ReloadDocument {
-                document_id,
-                host_session_id,
-                sftp_session_id,
-                ..
-            }
-            | DetachedEditorIntent::StartConflictRecovery {
-                document_id,
-                host_session_id,
-                sftp_session_id,
-                ..
-            } => {
-                validate_non_empty_id(document_id, "document")?;
-                validate_non_empty_id(host_session_id, "host session")?;
-                validate_non_empty_id(sftp_session_id, "SFTP session")?;
-            }
-            DetachedEditorIntent::PrepareSave {
-                document_id,
-                host_session_id,
-                sftp_session_id,
-                flush_id,
-                ..
-            } => {
-                validate_non_empty_id(document_id, "document")?;
-                validate_non_empty_id(host_session_id, "host session")?;
-                validate_non_empty_id(sftp_session_id, "SFTP session")?;
-                validate_non_empty_id(flush_id, "flush")?;
-            }
-            DetachedEditorIntent::UpdateConflictRecoveryDraft {
-                document_id,
-                recovery_id,
-                patch,
-            } => {
-                validate_non_empty_id(document_id, "document")?;
-                validate_non_empty_id(recovery_id, "recovery")?;
-                if !patch.is_object() {
-                    return Err(AppError::new(
-                        ErrorCode::Validation,
-                        "Conflict recovery draft patch must be an object.",
-                    ));
-                }
-                reject_forbidden_json_keys(patch, 0)?;
-            }
-            DetachedEditorIntent::ApplyConflictRecovery {
-                document_id,
-                recovery_id,
-                expected_host_session_id,
-                expected_sftp_session_id,
-                expected_remote_document_id,
-                ..
-            } => {
-                validate_non_empty_id(document_id, "document")?;
-                validate_non_empty_id(recovery_id, "recovery")?;
-                if let Some(id) = expected_host_session_id {
-                    validate_non_empty_id(id, "host session")?;
-                }
-                if let Some(id) = expected_sftp_session_id {
-                    validate_non_empty_id(id, "SFTP session")?;
-                }
-                if let Some(id) = expected_remote_document_id {
-                    validate_non_empty_id(id, "remote document")?;
-                }
-            }
-            DetachedEditorIntent::RestoreHistoryVersion {
-                document_id,
-                version_id,
-                expected_host_session_id,
-                expected_sftp_session_id,
-                ..
-            } => {
-                validate_non_empty_id(document_id, "document")?;
-                validate_non_empty_id(version_id, "version")?;
-                if let Some(id) = expected_host_session_id {
-                    validate_non_empty_id(id, "host session")?;
-                }
-                if let Some(id) = expected_sftp_session_id {
-                    validate_non_empty_id(id, "SFTP session")?;
-                }
-            }
-            DetachedEditorIntent::OpenQuickFile { path } => {
-                if path.is_empty() || path.len() > 4_096 || path.contains('\0') {
-                    return Err(AppError::new(
-                        ErrorCode::Validation,
-                        "Invalid quick-open remote file path.",
-                    ));
-                }
-            }
-            DetachedEditorIntent::CancelPendingOpen { request_id } => {
-                validate_non_empty_id(request_id, "pending open request")?;
-            }
-            DetachedEditorIntent::CloseAllHostTabs { .. }
-            | DetachedEditorIntent::DismissError
-            | DetachedEditorIntent::RevealFilesInMain
-            | DetachedEditorIntent::ReportConfirmDialogOpen { .. } => {}
-        }
-        ensure_serialized_size_within(
-            self,
-            MAX_INTENT_PAYLOAD_BYTES,
-            "Detached editor intent payload exceeds safety bound.",
-        )?;
-        Ok(())
+        validate_view_state(&Some(view_state.clone()))?;
     }
+    ensure_serialized_size_within(
+        envelope,
+        MAX_STATE_ENVELOPE_BYTES,
+        "Detached editor state payload exceeds safety bound.",
+    )?;
+    Ok(())
+}
+
+fn validate_intent_envelope(envelope: &DetachedEditorIntentEnvelope) -> Result<(), AppError> {
+    if envelope.window_epoch == 0 || envelope.window_epoch > MAX_JS_SAFE_INTEGER {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "Detached editor intent epoch is out of bounds.",
+        ));
+    }
+    if envelope.seq == 0 || envelope.seq > MAX_JS_SAFE_INTEGER {
+        return Err(AppError::new(
+            ErrorCode::Validation,
+            "Detached editor intent sequence is out of bounds.",
+        ));
+    }
+    match &envelope.intent {
+        DetachedEditorIntent::ActivationAck { flush_id } => {
+            if let Some(id) = flush_id {
+                validate_non_empty_id(id, "flush")?;
+            }
+        }
+        DetachedEditorIntent::SyncDraftBuffer {
+            document_id,
+            host_session_id,
+            sftp_session_id,
+            view_state,
+            flush_id,
+            ..
+        } => {
+            validate_non_empty_id(document_id, "document")?;
+            validate_non_empty_id(host_session_id, "host session")?;
+            validate_non_empty_id(sftp_session_id, "SFTP session")?;
+            if let Some(id) = flush_id {
+                validate_non_empty_id(id, "flush")?;
+            }
+            validate_view_state(view_state)?;
+        }
+        DetachedEditorIntent::FlushResponse {
+            flush_id,
+            documents,
+            active_tab_id,
+            ..
+        } => {
+            validate_non_empty_id(flush_id, "flush")?;
+            if let Some(id) = active_tab_id {
+                validate_non_empty_id(id, "document")?;
+            }
+            if documents.len() > MAX_TABS_PER_ENVELOPE {
+                return Err(AppError::new(
+                    ErrorCode::Validation,
+                    "Flush payload exceeds document limit.",
+                ));
+            }
+            for doc in documents {
+                validate_non_empty_id(&doc.document_id, "document")?;
+                validate_non_empty_id(&doc.host_session_id, "host session")?;
+                validate_non_empty_id(&doc.sftp_session_id, "SFTP session")?;
+                validate_view_state(&doc.view_state)?;
+            }
+        }
+        DetachedEditorIntent::RequestReattach {
+            reason,
+            flush_id,
+            documents,
+            active_tab_id,
+            ..
+        } => {
+            validate_non_empty_id(reason, "reattach reason")?;
+            validate_non_empty_id(flush_id, "flush")?;
+            if let Some(id) = active_tab_id {
+                validate_non_empty_id(id, "document")?;
+            }
+            if documents.len() > MAX_TABS_PER_ENVELOPE {
+                return Err(AppError::new(
+                    ErrorCode::Validation,
+                    "Flush payload exceeds document limit.",
+                ));
+            }
+            for doc in documents {
+                validate_non_empty_id(&doc.document_id, "document")?;
+                validate_non_empty_id(&doc.host_session_id, "host session")?;
+                validate_non_empty_id(&doc.sftp_session_id, "SFTP session")?;
+                validate_view_state(&doc.view_state)?;
+            }
+        }
+        DetachedEditorIntent::SelectTab { document_id }
+        | DetachedEditorIntent::CancelSaveApproval { document_id }
+        | DetachedEditorIntent::DiscardChanges { document_id, .. }
+        | DetachedEditorIntent::CloseTab { document_id, .. }
+        | DetachedEditorIntent::CancelConflictRecovery { document_id }
+        | DetachedEditorIntent::DismissAuditWarning { document_id } => {
+            validate_non_empty_id(document_id, "document")?;
+        }
+        DetachedEditorIntent::ChangeLanguage {
+            document_id,
+            language_id,
+        } => {
+            validate_non_empty_id(document_id, "document")?;
+            validate_non_empty_id(language_id, "language")?;
+        }
+        DetachedEditorIntent::PromoteToEditable {
+            document_id,
+            host_session_id,
+            sftp_session_id,
+        }
+        | DetachedEditorIntent::ApproveSave {
+            document_id,
+            host_session_id,
+            sftp_session_id,
+            ..
+        }
+        | DetachedEditorIntent::ReloadDocument {
+            document_id,
+            host_session_id,
+            sftp_session_id,
+            ..
+        }
+        | DetachedEditorIntent::StartConflictRecovery {
+            document_id,
+            host_session_id,
+            sftp_session_id,
+            ..
+        } => {
+            validate_non_empty_id(document_id, "document")?;
+            validate_non_empty_id(host_session_id, "host session")?;
+            validate_non_empty_id(sftp_session_id, "SFTP session")?;
+        }
+        DetachedEditorIntent::PrepareSave {
+            document_id,
+            host_session_id,
+            sftp_session_id,
+            flush_id,
+            ..
+        } => {
+            validate_non_empty_id(document_id, "document")?;
+            validate_non_empty_id(host_session_id, "host session")?;
+            validate_non_empty_id(sftp_session_id, "SFTP session")?;
+            validate_non_empty_id(flush_id, "flush")?;
+        }
+        DetachedEditorIntent::UpdateConflictRecoveryDraft {
+            document_id,
+            recovery_id,
+            patch,
+        } => {
+            validate_non_empty_id(document_id, "document")?;
+            validate_non_empty_id(recovery_id, "recovery")?;
+            if !patch.is_object() {
+                return Err(AppError::new(
+                    ErrorCode::Validation,
+                    "Conflict recovery draft patch must be an object.",
+                ));
+            }
+            reject_forbidden_json_keys(patch, 0)?;
+        }
+        DetachedEditorIntent::ApplyConflictRecovery {
+            document_id,
+            recovery_id,
+            expected_host_session_id,
+            expected_sftp_session_id,
+            expected_remote_document_id,
+            ..
+        } => {
+            validate_non_empty_id(document_id, "document")?;
+            validate_non_empty_id(recovery_id, "recovery")?;
+            if let Some(id) = expected_host_session_id {
+                validate_non_empty_id(id, "host session")?;
+            }
+            if let Some(id) = expected_sftp_session_id {
+                validate_non_empty_id(id, "SFTP session")?;
+            }
+            if let Some(id) = expected_remote_document_id {
+                validate_non_empty_id(id, "remote document")?;
+            }
+        }
+        DetachedEditorIntent::RestoreHistoryVersion {
+            document_id,
+            version_id,
+            expected_host_session_id,
+            expected_sftp_session_id,
+            ..
+        } => {
+            validate_non_empty_id(document_id, "document")?;
+            validate_non_empty_id(version_id, "version")?;
+            if let Some(id) = expected_host_session_id {
+                validate_non_empty_id(id, "host session")?;
+            }
+            if let Some(id) = expected_sftp_session_id {
+                validate_non_empty_id(id, "SFTP session")?;
+            }
+        }
+        DetachedEditorIntent::OpenQuickFile { path } => {
+            if path.is_empty() || path.len() > 4_096 || path.contains('\0') {
+                return Err(AppError::new(
+                    ErrorCode::Validation,
+                    "Invalid quick-open remote file path.",
+                ));
+            }
+        }
+        DetachedEditorIntent::CancelPendingOpen { request_id } => {
+            validate_non_empty_id(request_id, "pending open request")?;
+        }
+        DetachedEditorIntent::CloseAllHostTabs { .. }
+        | DetachedEditorIntent::DismissError
+        | DetachedEditorIntent::RevealFilesInMain
+        | DetachedEditorIntent::ReportConfirmDialogOpen { .. } => {}
+    }
+    ensure_serialized_size_within(
+        envelope,
+        MAX_INTENT_PAYLOAD_BYTES,
+        "Detached editor intent payload exceeds safety bound.",
+    )?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1064,51 +658,6 @@ fn validate_intent_against_snapshot(
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OpenDetachedEditorWindowRequest {
-    pub host_id: String,
-    pub host_display_name: String,
-    pub initial_state: DetachedEditorStateEnvelope,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OpenDetachedEditorWindowResult {
-    pub window_epoch: u64,
-    pub title: String,
-    pub created: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DetachedEditorReadyAck {
-    pub window_epoch: u64,
-    pub initial_state: DetachedEditorStateEnvelope,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EditorWindowLifecycleKind {
-    Ready,
-    CloseRequested,
-    Closed,
-    DestroyedUnexpectedly,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EditorWindowLifecycleEvent {
-    pub window_epoch: u64,
-    pub kind: EditorWindowLifecycleKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EditorWindowCloseRequestedPayload {
-    pub window_epoch: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowReusePolicy {
     #[cfg_attr(all(not(test), target_os = "linux"), allow(dead_code))]
@@ -1273,7 +822,7 @@ impl EditorWindowCoordinator {
         let mut envelope = request.initial_state;
         envelope.window_epoch = next_epoch;
         envelope.state_seq = 1;
-        envelope.validate()?;
+        validate_state_envelope(&envelope)?;
 
         let title = sanitize_editor_window_title(&request.host_display_name);
         let reuse_existing =
@@ -1380,7 +929,7 @@ impl EditorWindowCoordinator {
                 "Only the main desktop window may synchronize detached editor state.",
             ));
         }
-        envelope.validate()?;
+        validate_state_envelope(&envelope)?;
         let mut guard = self.lock_state()?;
         if !guard.logical_active
             || guard.active_epoch == 0
@@ -1425,7 +974,7 @@ impl EditorWindowCoordinator {
                 "Only the detached editor window may dispatch editor intents.",
             ));
         }
-        envelope.validate()?;
+        validate_intent_envelope(&envelope)?;
         let mut guard = self.lock_state()?;
         if !guard.logical_active
             || guard.active_epoch == 0
@@ -1812,6 +1361,15 @@ pub fn close_or_hide_editor_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use ubgops_model::{
+        DetachedHistoryBudgetProjection, DetachedHistoryVersionProjection,
+        DetachedQuickOpenFileProjection, TextNewline,
+    };
+
+    fn json_val(value: serde_json::Value) -> DetachedJsonValue {
+        serde_json::from_value(value).unwrap()
+    }
 
     fn sample_envelope(host_id: &str, epoch: u64, seq: u64) -> DetachedEditorStateEnvelope {
         DetachedEditorStateEnvelope {
@@ -2068,9 +1626,10 @@ mod tests {
 
         // Credential key inside view_state JSON rejected fail-closed
         let mut poison = sample_envelope("host-a", 1, 2);
-        poison
-            .view_state_by_doc_id
-            .insert("doc-1".into(), serde_json::json!({ "password": "secret" }));
+        poison.view_state_by_doc_id.insert(
+            "doc-1".into(),
+            json_val(serde_json::json!({ "password": "secret" })),
+        );
         let secret_err = coord
             .validate_and_record_state_sync(MAIN_WINDOW_LABEL, poison, false)
             .unwrap_err();
@@ -2095,7 +1654,9 @@ mod tests {
             },
         };
         assert_eq!(
-            oversized_intent.validate().unwrap_err().code,
+            validate_intent_envelope(&oversized_intent)
+                .unwrap_err()
+                .code,
             ErrorCode::Validation
         );
 
@@ -2525,7 +2086,7 @@ mod tests {
         env.tabs[0].stale_revision = true;
         env.tabs[0].edit_document_id = None;
         env.tabs[0].baseline_content_sha256 = Some("a".repeat(64));
-        env.validate().unwrap();
+        validate_state_envelope(&env).unwrap();
         let json = serde_json::to_string(&env).unwrap();
         let decoded: DetachedEditorStateEnvelope = serde_json::from_str(&json).unwrap();
         assert!(decoded.tabs[0].authority_expired);
@@ -2543,7 +2104,7 @@ mod tests {
 
         let warning = "The save was accepted, but the local audit record could not be persisted.";
         env.tabs[0].audit_warning = Some(warning.into());
-        env.validate().unwrap();
+        validate_state_envelope(&env).unwrap();
         let json = serde_json::to_string(&env).unwrap();
         let decoded: DetachedEditorStateEnvelope = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.tabs[0].audit_warning.as_deref(), Some(warning));
@@ -2707,7 +2268,9 @@ mod tests {
                             base_buffer_generation: 2,
                             can_undo: false,
                             can_redo: false,
-                            view_state: Some(serde_json::json!({ "private_key": "nope" })),
+                            view_state: Some(json_val(
+                                serde_json::json!({ "private_key": "nope" })
+                            )),
                             flush_id: None,
                         },
                     },
@@ -2736,7 +2299,7 @@ mod tests {
                             base_buffer_generation: 2,
                             can_undo: false,
                             can_redo: false,
-                            view_state: Some(deep),
+                            view_state: Some(json_val(deep)),
                             flush_id: None,
                         },
                     },
@@ -2762,18 +2325,21 @@ mod tests {
         let mut unknown_vs = sample_envelope("host-a", 1, 2);
         unknown_vs
             .view_state_by_doc_id
-            .insert("doc-other".into(), serde_json::json!({}));
-        assert_eq!(unknown_vs.validate().unwrap_err().code, ErrorCode::Policy);
+            .insert("doc-other".into(), json_val(serde_json::json!({})));
+        assert_eq!(
+            validate_state_envelope(&unknown_vs).unwrap_err().code,
+            ErrorCode::Policy
+        );
 
         // State envelope view_state_by_doc_id > MAX_TABS_PER_ENVELOPE rejected
         let mut too_many_vs = sample_envelope("host-a", 1, 2);
         for i in 0..=MAX_TABS_PER_ENVELOPE {
             too_many_vs
                 .view_state_by_doc_id
-                .insert(format!("doc-{i}"), serde_json::json!({}));
+                .insert(format!("doc-{i}"), json_val(serde_json::json!({})));
         }
         assert_eq!(
-            too_many_vs.validate().unwrap_err().code,
+            validate_state_envelope(&too_many_vs).unwrap_err().code,
             ErrorCode::Validation
         );
     }
