@@ -1067,7 +1067,11 @@ function SshWorkspace({
           hostSessionId={hostSessionId}
           connected={connected}
           visible={hostVisible && !chromeFocus}
-          discovery={connection.data?.discovery ?? null}
+          discovery={
+            connected && connection.data?.hostSessionId === hostSessionId
+              ? (connection.data?.discovery ?? null)
+              : null
+          }
           hostLabel={host.displayName}
         />
       )}

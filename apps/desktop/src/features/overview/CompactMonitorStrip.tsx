@@ -52,8 +52,9 @@ export function CompactMonitorStrip({
   const monitor = useHostMonitoring(props);
   if (!props.visible) return null;
   const { sample } = monitor;
+  const activeDiscovery = props.connected ? discovery : null;
 
-  const hostname = discovery?.hostname ?? hostLabel ?? null;
+  const hostname = activeDiscovery?.hostname ?? hostLabel ?? null;
   const cpuPercent = sample?.cpuUsagePercent ?? null;
   const cpuText = monitor.cpuUnavailable
     ? 'n/a'
@@ -61,8 +62,8 @@ export function CompactMonitorStrip({
       ? '…'
       : `${cpuPercent.toFixed(1)}%`;
 
-  const memUsed = sample?.memoryUsedBytes ?? discovery?.memoryUsedBytes ?? null;
-  const memTotal = sample?.memoryTotalBytes ?? discovery?.memoryTotalBytes ?? null;
+  const memUsed = sample?.memoryUsedBytes ?? activeDiscovery?.memoryUsedBytes ?? null;
+  const memTotal = sample?.memoryTotalBytes ?? activeDiscovery?.memoryTotalBytes ?? null;
   const memPercent = percentage(memUsed, memTotal);
   const memText = monitor.memoryUnavailable
     ? 'n/a'
@@ -75,8 +76,8 @@ export function CompactMonitorStrip({
   const swapPercent = percentage(swapUsed, swapTotal);
   const showSwap = !monitor.swapUnavailable && swapTotal !== null && swapTotal > 0 && swapPercent !== null;
 
-  const rootUsed = sample?.rootUsedBytes ?? discovery?.rootUsedBytes ?? null;
-  const rootTotal = sample?.rootTotalBytes ?? discovery?.rootTotalBytes ?? null;
+  const rootUsed = sample?.rootUsedBytes ?? activeDiscovery?.rootUsedBytes ?? null;
+  const rootTotal = sample?.rootTotalBytes ?? activeDiscovery?.rootTotalBytes ?? null;
   const rootPercent = percentage(rootUsed, rootTotal);
   const mounts: readonly DiskMountSummary[] =
     sample?.filesystems && sample.filesystems.length > 0
@@ -114,8 +115,27 @@ export function CompactMonitorStrip({
   const txText = formatCompactRate(sample?.networkTxBytesPerSecond, monitor.networkUnavailable);
   const rxText = formatCompactRate(sample?.networkRxBytesPerSecond, monitor.networkUnavailable);
 
-  const uptimeSeconds = discovery?.uptimeSeconds ?? null;
-  const loadOne = discovery?.loadOne ?? null;
+  const discoveryObservedMs = activeDiscovery?.observedAt ? Date.parse(activeDiscovery.observedAt) : NaN;
+  const sampleObservedMs = sample?.observedAt ? Date.parse(sample.observedAt) : NaN;
+  const refNowMs = Math.max(
+    monitor.now,
+    Number.isFinite(sampleObservedMs) ? sampleObservedMs : 0,
+  );
+  const uptimeSeconds =
+    activeDiscovery?.uptimeSeconds !== null && activeDiscovery?.uptimeSeconds !== undefined
+      ? Number.isFinite(discoveryObservedMs) && refNowMs >= discoveryObservedMs
+        ? activeDiscovery.uptimeSeconds + Math.floor((refNowMs - discoveryObservedMs) / 1000)
+        : activeDiscovery.uptimeSeconds
+      : null;
+  const loadOne = activeDiscovery?.loadOne ?? null;
+  const loadAgeSeconds =
+    Number.isFinite(discoveryObservedMs) && monitor.now >= discoveryObservedMs
+      ? Math.floor((monitor.now - discoveryObservedMs) / 1000)
+      : null;
+  const loadTitle =
+    loadAgeSeconds !== null
+      ? `1-minute load average (discovery snapshot, updated ${loadAgeSeconds} ${loadAgeSeconds === 1 ? 'second' : 'seconds'} ago)`
+      : '1-minute load average';
 
   const dotClass = monitor.error
     ? 'compact-monitor-dot--error'
@@ -130,6 +150,7 @@ export function CompactMonitorStrip({
       className="compact-monitor"
       aria-label="SSH workspace monitoring"
       title={monitor.freshness}
+      tabIndex={0}
     >
       <span className="sr-only" role="status">
         {monitor.freshness}
@@ -213,7 +234,11 @@ export function CompactMonitorStrip({
       })}
 
       {uptimeSeconds !== null && (
-        <span className="compact-monitor-item" title={`System uptime: ${uptime(uptimeSeconds)}`}>
+        <span
+          className="compact-monitor-item"
+          data-testid="compact-monitor-uptime"
+          title={`System uptime: ${uptime(uptimeSeconds)}${Number.isFinite(discoveryObservedMs) ? ' (live projection from discovery)' : ''}`}
+        >
           <span className="compact-monitor-label">Up</span>
           <strong>{uptime(uptimeSeconds)}</strong>
         </span>
@@ -254,7 +279,11 @@ export function CompactMonitorStrip({
       )}
 
       {loadOne !== null && Number.isFinite(loadOne) && (
-        <span className="compact-monitor-item" title="1-minute load average">
+        <span
+          className="compact-monitor-item"
+          data-testid="compact-monitor-load"
+          title={loadTitle}
+        >
           <span className="compact-monitor-label">Load</span>
           <strong>{loadOne.toFixed(2)}</strong>
         </span>

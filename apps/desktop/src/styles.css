@@ -131,11 +131,27 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  scrollbar-width: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
-.navigation.nav-rail-list::-webkit-scrollbar {
-  display: none;
+@supports not (scrollbar-color: auto) {
+  .navigation.nav-rail-list {
+    scrollbar-width: auto;
+  }
+
+  .navigation.nav-rail-list::-webkit-scrollbar {
+    width: 4px;
+  }
+
+  .navigation.nav-rail-list::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .navigation.nav-rail-list::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
 }
 
 .nav-item {
@@ -2389,14 +2405,17 @@ input[type='checkbox'] {
   flex-wrap: nowrap;
   align-items: center;
   flex: 0 0 auto;
-  height: 28px;
+  height: auto;
   min-height: 28px;
   gap: 0;
   overflow-x: auto;
-  scrollbar-width: none;
+  overflow-y: hidden;
+  scroll-behavior: smooth;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--bg-elevated);
   border-top: 1px solid var(--border);
   background: var(--bg-elevated);
-  padding: 0 8px;
+  padding: 5px 8px;
   color: var(--muted);
   font-family: var(--mono);
   font-size: 11px;
@@ -2404,8 +2423,28 @@ input[type='checkbox'] {
   white-space: nowrap;
 }
 
-.compact-monitor::-webkit-scrollbar {
-  display: none;
+.compact-monitor:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+@supports not (scrollbar-color: auto) {
+  .compact-monitor {
+    scrollbar-width: auto;
+  }
+
+  .compact-monitor::-webkit-scrollbar {
+    height: 5px;
+  }
+
+  .compact-monitor::-webkit-scrollbar-track {
+    background: var(--bg-elevated);
+  }
+
+  .compact-monitor::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
 }
 
 .compact-monitor-dot {
@@ -2587,6 +2626,10 @@ input[type='checkbox'] {
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+
+.files-toolbar {
+  flex-wrap: wrap;
 }
 
 .files-nav-group {
@@ -2789,8 +2832,8 @@ input[type='checkbox'] {
 
 .files-address {
   display: flex;
-  flex: 1;
-  min-width: 0;
+  flex: 1 1 120px;
+  min-width: 110px;
   gap: 8px;
 }
 
@@ -2953,7 +2996,7 @@ input[type='checkbox'] {
 .files-actions--consolidated {
   position: relative;
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   min-width: 0;
@@ -3056,14 +3099,14 @@ input[type='checkbox'] {
 
 .files-view-options--compact {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
 }
 
 .files-view-options--compact .files-filter-field {
-  flex: 1 1 0;
+  flex: 1 1 96px;
   min-width: 0;
 }
 
@@ -5730,6 +5773,7 @@ dialog.modal:has(.save-review-diff-shell) {
 }
 
 .files-toolbar--compact-path {
+  flex-wrap: wrap;
   gap: 4px;
   padding: 2px 0;
 }
