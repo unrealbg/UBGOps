@@ -1,5 +1,6 @@
 //! Transport-independent domain and IPC data. Credentials deliberately live elsewhere.
 mod containers;
+mod detached_editor;
 mod error;
 mod host;
 mod logs;
@@ -12,6 +13,7 @@ mod sftp;
 mod terminal;
 mod update;
 pub use containers::*;
+pub use detached_editor::*;
 pub use error::*;
 pub use host::*;
 pub use logs::*;
