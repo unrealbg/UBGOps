@@ -359,9 +359,29 @@ export function ServicesWorkspace({ host }: { host: Host }) {
               <p>Observed <time dateTime={validSnapshot.observedAt}>{validSnapshot.observedAt}</time> · {rows.length} of {validSnapshot.entries.length} services</p>
               <label htmlFor="service-filter">Filter services</label>
               <input id="service-filter" type="search" value={filter} onChange={(event) => setFilter(event.target.value)} />
-              {validSnapshot.entries.length === 0 ? <p>No loaded system services were returned.</p>
-                : rows.length === 0 ? <p>No services match this filter.</p>
-                : <div className="files-table-wrap"><table className="files-table"><thead><tr><th scope="col">Service</th><th scope="col">Load</th><th scope="col">Active</th><th scope="col">Sub</th><th scope="col">Description</th><th scope="col">Action</th></tr></thead><tbody>
+              {validSnapshot.entries.length === 0 || validSnapshot.inventoryStatus === 'emptyOutput' ? (
+                <Notice tone="warning" data-testid="services-empty-diagnostic">
+                  <p>No loaded system services were returned.</p>
+                  <p>
+                    The remote <code>systemctl</code> query completed with empty output for loaded{' '}
+                    <code>*.service</code> units. Verify that systemd is active on this host and
+                    that this SSH account is permitted to list system services, or refresh to
+                    re-query.
+                  </p>
+                </Notice>
+              ) : rows.length === 0 ? (
+                <Notice tone="neutral" data-testid="services-filtered-diagnostic">
+                  <p>No services match this filter.</p>
+                  <p>
+                    Showing 0 of {validSnapshot.entries.length} loaded services for{' '}
+                    <code>{filter.trim()}</code>.
+                  </p>
+                  <div className="notice-action">
+                    <Button onClick={() => setFilter('')}>Clear filter</Button>
+                  </div>
+                </Notice>
+              ) : (
+                <div className="files-table-wrap"><table className="files-table"><thead><tr><th scope="col">Service</th><th scope="col">Load</th><th scope="col">Active</th><th scope="col">Sub</th><th scope="col">Description</th><th scope="col">Action</th></tr></thead><tbody>
                     {rows.map((entry) => <tr key={entry.unit}><td>{entry.unit}</td><td>{entry.loadState}</td><td>{entry.activeState}</td><td>{entry.subState}</td><td>{entry.description}</td><td><div className="service-actions">
                       {entry.resetFailedObservationId && <Button disabled={visiblePlanningObservation !== null || executing || livePlan !== null} onClick={() => planResetFailed(entry.resetFailedObservationId!)}>{visiblePlanningObservation?.kind === 'resetFailed' && visiblePlanningObservation.id === entry.resetFailedObservationId ? 'Preparing…' : 'Reset failed state'}</Button>}
                       {entry.tryRestartObservationId && <Button variant="danger" disabled={visiblePlanningObservation !== null || executing || livePlan !== null} onClick={() => planTryRestart(entry.tryRestartObservationId!)}>{visiblePlanningObservation?.kind === 'tryRestart' && visiblePlanningObservation.id === entry.tryRestartObservationId ? 'Preparing…' : 'Restart active service'}</Button>}
@@ -369,7 +389,8 @@ export function ServicesWorkspace({ host }: { host: Host }) {
                       {entry.startObservationId && <Button variant="danger" disabled={visiblePlanningObservation !== null || executing || livePlan !== null} onClick={() => planStart(entry.startObservationId!)}>{visiblePlanningObservation?.kind === 'start' && visiblePlanningObservation.id === entry.startObservationId ? 'Preparing…' : 'Start service'}</Button>}
                       {!entry.resetFailedObservationId && !entry.tryRestartObservationId && !entry.reloadObservationId && !entry.startObservationId && '—'}
                     </div></td></tr>)}
-                  </tbody></table></div>}
+                  </tbody></table></div>
+              )}
             </>
           )}
           {livePlan && <Modal title="Approve systemd operation" onClose={cancelPlan}>

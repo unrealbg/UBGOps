@@ -339,4 +339,93 @@ describe('ReadOnlyEditorRegistry and ReadOnlyEditorPanel', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Focus' }));
     expect(toggleFocus).toHaveBeenCalledOnce();
   });
+
+  it('renders Show Files only when Files is hidden and never duplicates it in the empty state', () => {
+    const baseProps = {
+      hostDisplayName: 'host-a',
+      tabs: [],
+      totalOpenCount: 0,
+      activeTab: null,
+      pendingOpens: [],
+      error: null,
+      browseFilesLabel: 'Show Files',
+      onSelectTab: vi.fn(),
+      onCloseTab: vi.fn(),
+      onCloseAllHostTabs: vi.fn(),
+      onCancelPending: vi.fn(),
+      onDismissError: vi.fn(),
+      onBrowseFiles: vi.fn(),
+    };
+
+    const hiddenEmpty = render(<ReadOnlyEditorPanel {...baseProps} filesPanelVisible={false} />);
+    expect(screen.getAllByRole('button', { name: 'Show Files' })).toHaveLength(1);
+    hiddenEmpty.unmount();
+
+    const visibleEmpty = render(<ReadOnlyEditorPanel {...baseProps} filesPanelVisible={true} />);
+    expect(screen.queryByRole('button', { name: 'Show Files' })).not.toBeInTheDocument();
+    visibleEmpty.unmount();
+
+    const openTab = {
+      id: 'tab-1',
+      hostId: 'host-a',
+      hostSessionId: 'sess-a',
+      sftpSessionId: 'sftp-a',
+      path: '/etc/app.conf',
+      displayName: '/etc/app.conf',
+      text: 'ok\n',
+      originalBytes: 3,
+      newline: 'lf' as const,
+      bom: false,
+      maxBytes: 1_048_576,
+      modifiedAt: null,
+      permissions: '-rw-r--r--',
+      languageId: 'plaintext',
+      languageLabel: 'Plain Text',
+      disconnected: false,
+      editable: false,
+      editState: 'readOnly' as const,
+      lastSaveOutcome: 'none' as const,
+      activeSaveOpId: null,
+      refreshPending: false,
+      reloadPending: false,
+      editDocumentId: null,
+      retainedAuthority: null,
+      baselineText: 'ok\n',
+      draftText: 'ok\n',
+      dirty: false,
+      bufferGeneration: 0,
+      modelRevision: 0,
+      savePlan: null,
+      activeTransferJobId: null,
+      editError: null,
+      staleRevision: false,
+      canUndo: false,
+      canRedo: false,
+      lastSavedAt: null,
+      lastSettledSave: null,
+    };
+
+    const visibleWithTab = render(
+      <ReadOnlyEditorPanel
+        {...baseProps}
+        filesPanelVisible={true}
+        tabs={[openTab]}
+        totalOpenCount={1}
+        activeTab={openTab}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Show Files' })).not.toBeInTheDocument();
+    visibleWithTab.unmount();
+
+    render(
+      <ReadOnlyEditorPanel
+        {...baseProps}
+        filesPanelVisible={false}
+        tabs={[openTab]}
+        totalOpenCount={1}
+        activeTab={openTab}
+      />,
+    );
+    expect(screen.getAllByRole('button', { name: 'Show Files' })).toHaveLength(1);
+  });
 });

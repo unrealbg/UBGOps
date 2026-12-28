@@ -692,6 +692,7 @@
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: nowrap;
   gap: 8px;
   min-width: 0;
 }
@@ -723,11 +724,20 @@
   border: 1px solid var(--border-soft);
 }
 
-.update-install-confirmation {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  max-width: 46rem;
+.update-install-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.update-install-modal .dialog-description {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.update-install-modal .modal-actions {
+  margin-top: 4px;
 }
 
 .topbar-label {

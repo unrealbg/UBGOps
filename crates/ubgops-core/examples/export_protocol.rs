@@ -63,6 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ContainerEntry::decl(&config),
         ContainerSnapshot::decl(&config),
         ServiceEntry::decl(&config),
+        ServiceInventoryStatus::decl(&config),
         ServiceSnapshot::decl(&config),
         ServiceObservationId::decl(&config),
         RemoteOperationPlanId::decl(&config),

@@ -981,7 +981,7 @@ export function verifyRemoteOperationsSourceText({
   const readOnlyDeclaration = /#\[derive\(([^)]*)\)\]\s*pub enum ReadOnlyCommand/.exec(
     readOnlyCommandSource,
   );
-  const serviceInventoryCommand = 'LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_URLIFY=0 systemctl --system --no-pager --all --type=service --property=Id --property=LoadState --property=ActiveState --property=SubState --property=CanStart --property=CanReload --property=Description show';
+  const serviceInventoryCommand = "LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_URLIFY=0 systemctl --system --no-pager --all --type=service --property=Id --property=LoadState --property=ActiveState --property=SubState --property=CanStart --property=CanReload --property=Description show -- '*.service'";
   const readOnlyProduction = readOnlyCommandSource.split('#[cfg(test)]')[0];
   if (!readOnlyProduction.includes(serviceInventoryCommand)
       || readOnlyProduction.indexOf(serviceInventoryCommand)

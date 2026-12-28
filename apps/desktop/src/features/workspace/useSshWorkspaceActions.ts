@@ -216,22 +216,29 @@ export function useSshWorkspaceActions({
   }, [attentionTabId, hostId, onSelectEditorDocument, revealEditor]);
 
   const revealFiles = useCallback(() => {
+    const isAutoCollapsedAtNarrowWidth =
+      !effectivePanels.files &&
+      layoutState.requestedPanels.files &&
+      layoutState.maximizedPane === null;
     const nextPanels: WorkspaceVisibility = { ...layoutState.requestedPanels, files: true };
-    const nextMaximized: WorkspacePaneId | null =
-      layoutState.maximizedPane !== null && layoutState.maximizedPane !== 'files'
+    const nextMaximized: WorkspacePaneId | null = isAutoCollapsedAtNarrowWidth
+      ? 'files'
+      : layoutState.maximizedPane !== null && layoutState.maximizedPane !== 'files'
         ? null
         : layoutState.maximizedPane;
     if (!guardTransition(nextPanels, nextMaximized)) return;
     onUpdateLayout(hostId, (current) => ({
       ...current,
       requestedPanels: { ...current.requestedPanels, files: true },
-      maximizedPane:
-        current.maximizedPane !== null && current.maximizedPane !== 'files'
+      maximizedPane: isAutoCollapsedAtNarrowWidth
+        ? 'files'
+        : current.maximizedPane !== null && current.maximizedPane !== 'files'
           ? null
           : current.maximizedPane,
       filesVisited: true,
     }));
   }, [
+    effectivePanels.files,
     guardTransition,
     hostId,
     layoutState.maximizedPane,

@@ -154,6 +154,7 @@ export function SshWorkspace(props: SshWorkspaceProps) {
             hostViewerError={ctrl.hostViewerError}
             hiddenEditorSummary={ctrl.hiddenEditorSummary}
             visible={hostVisible && ctrl.effectivePanels.editor}
+            filesPanelVisible={ctrl.effectivePanels.files}
             canMutateEditor={ctrl.canMutateEditor}
             sftp={ctrl.sftp}
             editingFrozenInDocked={ctrl.editingFrozenInDocked}
