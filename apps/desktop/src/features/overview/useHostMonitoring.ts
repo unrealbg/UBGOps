@@ -119,6 +119,6 @@ export function useHostMonitoring({ hostId, hostSessionId, connected, visible }:
   const swapPercent = percentage(sample?.swapUsedBytes ?? null, sample?.swapTotalBytes ?? null);
   const diskPercent = percentage(sample?.rootUsedBytes ?? null, sample?.rootTotalBytes ?? null);
 
-  return { visibleHistory, error, sample, age, freshness, cpuUnavailable, networkUnavailable,
+  return { visibleHistory, error, sample, age, now, freshness, cpuUnavailable, networkUnavailable,
     memoryUnavailable, swapUnavailable, diskUnavailable, diskIoUnavailable, memoryPercent, swapPercent, diskPercent };
 }

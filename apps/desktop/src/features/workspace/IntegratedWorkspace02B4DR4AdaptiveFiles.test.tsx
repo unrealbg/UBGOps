@@ -699,4 +699,46 @@ describe('DEF-02B4D-01 R4 adaptive Files workspace regressions', () => {
     expect(terminalApi.open).toHaveBeenCalledTimes(1);
     expect(filesApi.open).toHaveBeenCalledTimes(1);
   });
+
+  it('keeps narrow compact Files controls accessible including filter toggle and overflow trigger', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    render(
+      <QueryClientProvider client={client}>
+        <App />
+      </QueryClientProvider>,
+    );
+
+    await userEvent.click(await screen.findByRole('button', { name: `Open ${hostA.displayName}` }));
+    await userEvent.click(screen.getByRole('button', { name: 'Terminal' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Open terminal' }));
+    await userEvent.click(screen.getByRole('button', { name: '3-pane' }));
+
+    const filesRegion = await screen.findByRole('region', { name: `Files on ${hostA.displayName}` });
+    await screen.findByRole('checkbox', { name: 'Select app.conf' });
+
+    const grid = screen.getByTestId('workspace-split-grid');
+    await act(async () => {
+      triggerResize(grid, 960, 640);
+      triggerResize(filesRegion, 250, 560);
+    });
+    expect(filesRegion).toHaveClass('files-workspace--consolidated');
+    expect(filesRegion).toHaveClass('files-workspace--very-narrow');
+
+    const filesActions = filesRegion.querySelector<HTMLElement>('.files-actions')!;
+    expect(within(filesActions).getByRole('button', { name: 'Upload files' })).toBeInTheDocument();
+    expect(within(filesActions).getByRole('button', { name: 'Edit in Monaco' })).toBeInTheDocument();
+    expect(within(filesActions).getByRole('button', { name: 'More file actions' })).toBeInTheDocument();
+    expect(within(filesActions).getByRole('button', { name: 'Follow terminal folder' })).toBeInTheDocument();
+
+    const filterBtn = within(filesActions).getByRole('button', { name: 'Toggle filter' });
+    expect(within(filesRegion).getByRole('textbox', { name: 'Filter loaded entries' })).toBeInTheDocument();
+    await userEvent.click(filterBtn);
+    expect(within(filesRegion).queryByRole('textbox', { name: 'Filter loaded entries' })).not.toBeInTheDocument();
+    await userEvent.click(filterBtn);
+    expect(within(filesRegion).getByRole('textbox', { name: 'Filter loaded entries' })).toBeInTheDocument();
+    expect(within(filesRegion).getByRole('checkbox', { name: 'Show hidden' })).toBeInTheDocument();
+  });
 });

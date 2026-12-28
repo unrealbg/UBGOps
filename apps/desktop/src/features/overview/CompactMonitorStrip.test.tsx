@@ -168,7 +168,7 @@ describe('compact monitoring ownership and cadence', () => {
     expect(mocks.sample).toHaveBeenCalledTimes(1);
   });
 
-  it('renders dense MobaXterm metrics with tooltip freshness and >=80% warning highlights', async () => {
+  it('renders dense workspace metrics with tooltip freshness and >=80% warning highlights', async () => {
     const discovery: DiscoverySnapshot = {
       hostname: 'edge-01',
       os: 'Ubuntu',
@@ -328,5 +328,67 @@ describe('compact monitoring ownership and cadence', () => {
     expect(vi.getTimerCount()).toBe(0);
     await advance(20_000);
     expect(mocks.sample).toHaveBeenCalledTimes(3);
+  });
+
+  it('projects live uptime forward as time advances and reports discovery freshness for load', async () => {
+    const discovery: DiscoverySnapshot = {
+      hostname: 'edge-01',
+      os: 'Ubuntu',
+      osVersion: '24.04',
+      kernel: '6.8.0',
+      architecture: 'x86_64',
+      uptimeSeconds: 3_590, // 59m50s at observation time
+      loadOne: 0.75,
+      memoryTotalBytes: 2 * 1024 ** 3,
+      memoryUsedBytes: 1024 ** 3,
+      rootTotalBytes: 100 * 1024 ** 3,
+      rootUsedBytes: 20 * 1024 ** 3,
+      observedAt: '2026-10-22T12:00:00Z',
+      warnings: [],
+    };
+    mocks.sample.mockImplementation(async () => sample({ observedAt: new Date().toISOString() }));
+
+    render(<CompactMonitorStrip {...props} discovery={discovery} />);
+    await flush();
+
+    const upEl = screen.getByTestId('compact-monitor-uptime');
+    const loadEl = screen.getByTestId('compact-monitor-load');
+    expect(upEl).toHaveTextContent('Up59m');
+    expect(upEl.getAttribute('title')).toMatch(/live projection from discovery/i);
+    expect(loadEl).toHaveTextContent('Load0.75');
+    expect(loadEl.getAttribute('title')).toMatch(/discovery snapshot, updated 0 seconds ago/i);
+
+    // Advance 120 seconds -> uptime ticks past 1h and load tooltip reflects elapsed age.
+    await advance(120_000);
+    expect(upEl).toHaveTextContent('Up1h 1m');
+    expect(loadEl.getAttribute('title')).toMatch(/discovery snapshot, updated 120 seconds ago/i);
+  });
+
+  it('clears discovery fallbacks when disconnected', async () => {
+    const discovery: DiscoverySnapshot = {
+      hostname: 'edge-01',
+      os: 'Ubuntu',
+      osVersion: '24.04',
+      kernel: '6.8.0',
+      architecture: 'x86_64',
+      uptimeSeconds: 185_400,
+      loadOne: 0.42,
+      memoryTotalBytes: 2 * 1024 ** 3,
+      memoryUsedBytes: 1024 ** 3,
+      rootTotalBytes: 100 * 1024 ** 3,
+      rootUsedBytes: 20 * 1024 ** 3,
+      observedAt: '2026-10-22T12:00:00Z',
+      warnings: [],
+    };
+
+    const view = render(<CompactMonitorStrip {...props} discovery={discovery} hostLabel="Fallback" />);
+    await flush();
+    expect(screen.getByTestId('compact-monitor-uptime')).toBeInTheDocument();
+    expect(screen.getByTestId('compact-monitor-load')).toBeInTheDocument();
+
+    view.rerender(<CompactMonitorStrip {...props} connected={false} discovery={discovery} hostLabel="Fallback" />);
+    expect(screen.queryByTestId('compact-monitor-uptime')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('compact-monitor-load')).not.toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'SSH workspace monitoring' })).not.toHaveTextContent('edge-01');
   });
 });
