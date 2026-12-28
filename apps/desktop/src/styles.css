@@ -6091,6 +6091,57 @@ dialog.modal:has(.save-review-diff-shell) {
   overflow-wrap: anywhere;
 }
 
+.files-transfer-unknown-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  border-radius: 6px;
+  background: var(--warning-bg);
+}
+
+.files-transfer-strip--unknown .files-transfer-unknown-banner {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.files-transfer-strip-icon--unknown {
+  color: var(--warning-text);
+}
+
+.files-transfer-unknown-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding-left: 16px;
+  list-style: disc;
+  color: var(--warning-text);
+}
+
+.files-transfer-unknown-item {
+  min-width: 0;
+}
+
+.files-transfer-unknown-item .files-transfer-strip-name {
+  display: block;
+  color: var(--text);
+}
+
+.files-transfer-strip-active-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.files-transfer-strip-active {
+  border-color: rgba(56, 189, 248, 0.35);
+  color: var(--text);
+}
+
 .field-label-row {
   display: flex;
   align-items: center;

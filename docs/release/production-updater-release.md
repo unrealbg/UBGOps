@@ -1,6 +1,6 @@
 # Production updater release runbook
 
-Goal 04I established the reviewed production updater tooling. All release mutations on `unrealbg/UBGOps` require explicit owner authorization; `v0.2.1` is published and immutable on `unrealbg/UBGOps`, and no `v0.2.2` GitHub Release or tag has been published yet.
+Goal 04I established the reviewed production updater tooling. All release mutations on `unrealbg/UBGOps` require explicit owner authorization; check [GitHub Releases](https://github.com/unrealbg/UBGOps/releases) for the live publication status of any release version.
 
 ## Identity and version
 
@@ -97,5 +97,5 @@ The accepted flow observed `0.1.2` as downloaded and verified against the UBGOps
 ## Current state
 
 - Product metadata is `0.2.2`.
-- GitHub Release `v0.2.1` and tag `v0.2.1` are published and immutable on `unrealbg/UBGOps`, serving the verified seven-asset release set including `latest.json`; no `v0.2.2` GitHub Release or tag has been published yet.
+- Live publication status for tagged immutable GitHub Releases (including the verified seven-asset release set and `latest.json`) is maintained on [GitHub Releases](https://github.com/unrealbg/UBGOps/releases) rather than tracked as mutable state in this runbook.
 - Historical pre-rename Windows `0.1.1 → 0.1.2` acceptance is recorded in the [Goal 04S production release report](../validation/goal-04s-production-release-report.md).
