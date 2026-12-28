@@ -54,7 +54,7 @@ Application-owned terminal shortcuts are:
 
 All other terminal key events, including `Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `Ctrl+L`, `Ctrl+R`, Tab, Shift+Tab, navigation keys, Escape, function keys, and Alt combinations, remain available to xterm and the remote application.
 
-Pointer ergonomics default to MobaXterm-style operation while keeping explicit clipboard safety:
+Pointer ergonomics default to SSH-native controls while keeping explicit clipboard safety:
 - **Drag-to-copy:** Completing a left-button pointer drag selection auto-copies the selected plain text to the clipboard (when **Auto-copy selection** is enabled) and flashes a non-focus-stealing **Copied** chip. Programmatic `selectAll()` and search matches never trigger auto-copy.
 - **Plain right-click paste:** When **Right-click pastes** is enabled (default ON), a plain right-click pastes clean single-line clipboard text (<= 4 KiB) immediately.
 - **Context menu:** `Shift+Right-Click` and the compact `⋮` toolbar button open the full context menu (Copy, Paste, Select all, Clear, Search, plus local toggles for **Auto-copy selection** and **Right-click pastes**).
