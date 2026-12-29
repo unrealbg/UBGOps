@@ -368,6 +368,7 @@ mod tests {
             host_id: host,
             host_session_id: session,
             observed_at: "2026-10-04T00:00:00Z".into(),
+            inventory_status: Some(ubgops_model::ServiceInventoryStatus::Populated),
             entries: vec![ServiceEntry {
                 unit: unit.into(),
                 load_state: "loaded".into(),

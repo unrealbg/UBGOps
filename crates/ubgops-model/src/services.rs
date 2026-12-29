@@ -56,12 +56,23 @@ pub struct ServiceEntry {
     pub start_observation_id: Option<ServiceObservationId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum ServiceInventoryStatus {
+    #[default]
+    Populated,
+    EmptyOutput,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSnapshot {
     pub host_id: HostId,
     pub host_session_id: HostSessionId,
     pub observed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub inventory_status: Option<ServiceInventoryStatus>,
     pub entries: Vec<ServiceEntry>,
 }
 

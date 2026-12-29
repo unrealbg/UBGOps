@@ -243,11 +243,17 @@ p {
   box-shadow: var(--shadow-lg);
 }
 
+.modal:modal {
+  overscroll-behavior: contain;
+}
+
 .modal--wide {
   width: min(600px, calc(100vw - 32px));
 }
 
 .modal::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
   background: rgba(4, 9, 18, 0.76);
   backdrop-filter: blur(4px);
 }

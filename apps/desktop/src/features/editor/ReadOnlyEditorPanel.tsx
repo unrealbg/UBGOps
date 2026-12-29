@@ -300,6 +300,7 @@ export function ReadOnlyEditorPanel({
   pendingOpens,
   error,
   visible = true,
+  filesPanelVisible = false,
   hostConnected = true,
   canPromoteToEditable = true,
   browseFilesLabel = 'Browse files',
@@ -362,6 +363,7 @@ export function ReadOnlyEditorPanel({
   pendingOpens: readonly PendingReadOnlyOpen[];
   error: string | null;
   visible?: boolean;
+  filesPanelVisible?: boolean;
   hostConnected?: boolean;
   canPromoteToEditable?: boolean;
   browseFilesLabel?: string;
@@ -892,6 +894,9 @@ export function ReadOnlyEditorPanel({
     }
     onCloseAllHostTabs();
   }
+
+  const isEmptyState = !activeTab && pendingOpens.length === 0 && !error;
+  const showBrowseFilesAction = !filesPanelVisible;
 
   const limitReached = totalOpenCount >= MAX_READONLY_DOCUMENTS;
   const activeStatus = activeTab ? getAuthorityStatusLabel(activeTab) : null;
@@ -1427,7 +1432,9 @@ export function ReadOnlyEditorPanel({
               Transfers ({activeTransferCount})
             </Button>
           )}
-          <Button onClick={onBrowseFiles}>{browseFilesLabel}</Button>
+          {showBrowseFilesAction && !isEmptyState && (
+            <Button onClick={onBrowseFiles}>{browseFilesLabel}</Button>
+          )}
           {tabs.length > 1 && (
             <Button variant="ghost" onClick={requestCloseAllTabs}>
               Close all
@@ -1675,14 +1682,16 @@ export function ReadOnlyEditorPanel({
               autoFocus
               onChange={(event) => setPickerFilter(event.target.value)}
             />
-            <Button
-              onClick={() => {
-                setPickerOpen(false);
-                onBrowseFiles();
-              }}
-            >
-              Browse directories…
-            </Button>
+            {showBrowseFilesAction && (
+              <Button
+                onClick={() => {
+                  setPickerOpen(false);
+                  onBrowseFiles();
+                }}
+              >
+                Browse directories…
+              </Button>
+            )}
             <Button variant="ghost" onClick={() => setPickerOpen(false)}>
               Close
             </Button>
@@ -1695,7 +1704,9 @@ export function ReadOnlyEditorPanel({
           <div className="readonly-quick-open-list">
             {filteredFiles.length === 0 ? (
               <div className="readonly-quick-open-empty">
-                No matching regular files in this directory. Use Browse directories… to navigate elsewhere.
+                {showBrowseFilesAction
+                  ? 'No matching regular files in this directory. Use Browse directories… to navigate elsewhere.'
+                  : 'No matching regular files in this directory. Use the Files panel to navigate elsewhere.'}
               </div>
             ) : (
               filteredFiles.map((file) => {
@@ -1742,7 +1753,9 @@ export function ReadOnlyEditorPanel({
             Select a file in the Files panel and choose <strong>Edit in Monaco</strong> or{' '}
             <strong>View</strong> to open it here.
           </p>
-          <Button onClick={onBrowseFiles}>{browseFilesLabel}</Button>
+          {showBrowseFilesAction && (
+            <Button onClick={onBrowseFiles}>{browseFilesLabel}</Button>
+          )}
         </div>
       )}
 

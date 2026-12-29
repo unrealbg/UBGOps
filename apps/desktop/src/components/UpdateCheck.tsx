@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { UpdateOperationSnapshot } from '@ubgops/protocol';
-import { Button } from '@ubgops/ui';
+import { Button, Modal, Notice } from '@ubgops/ui';
 import { applicationError, updateApi } from '../api/client';
 
 type PendingAction = 'hydrate' | 'check' | 'download' | 'install' | null;
@@ -151,7 +151,7 @@ export function UpdateCheck() {
           Download and verify
         </Button>
       )}
-      {canInstall && !confirmInstall && (
+      {canInstall && (
         <Button
           className="update-check-button"
           variant="ghost"
@@ -162,35 +162,43 @@ export function UpdateCheck() {
         </Button>
       )}
       {canInstall && confirmInstall && (
-        <div
-          className="update-install-confirmation"
-          role="group"
-          aria-label="Confirm update installation"
+        <Modal
+          title="Confirm update installation"
+          onClose={() => setConfirmInstall(false)}
         >
-          <span className="update-check-detail">
-            UBGOps will close active SSH and terminal sessions, safely stop active transfers,
-            and launch the verified Windows installer. UBGOps will not reopen automatically;
-            reopen it manually after installation finishes.
-          </span>
-          <Button
-            className="update-check-button"
-            variant="ghost"
-            type="button"
-            onClick={() => setConfirmInstall(false)}
-          >
-            Cancel
-          </Button>
-          <Button
-            className="update-check-button"
-            variant="ghost"
-            type="button"
-            onClick={() => {
-              void install();
-            }}
-          >
-            Install and close UBGOps
-          </Button>
-        </div>
+          <div className="update-install-modal">
+            {snapshot?.availableVersion && (
+              <p className="dialog-description">
+                Update <strong>{snapshot.availableVersion}</strong> was downloaded and verified
+                against the UBGOps updater key.
+              </p>
+            )}
+            <Notice tone="warning">
+              UBGOps will close active SSH and terminal sessions, safely stop active transfers,
+              and launch the verified Windows installer. UBGOps will not reopen automatically;
+              reopen it manually after installation finishes.
+            </Notice>
+            <div className="modal-actions">
+              <Button
+                data-initial-focus
+                variant="secondary"
+                type="button"
+                onClick={() => setConfirmInstall(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                type="button"
+                onClick={() => {
+                  void install();
+                }}
+              >
+                Install and close UBGOps
+              </Button>
+            </div>
+          </div>
+        </Modal>
       )}
       <Button
         className="update-check-button"

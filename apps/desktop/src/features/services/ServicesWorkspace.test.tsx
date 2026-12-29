@@ -123,6 +123,47 @@ describe('session-bound Services workspace', () => {
     expect(await screen.findByText('Service inventory is unavailable on this host.')).toBeInTheDocument();
   });
 
+  it('shows explicit diagnostic state for empty systemctl output and lets users clear non-matching filters', async () => {
+    mocks.state = 'connected'; mocks.sessionId = A;
+    mocks.list.mockResolvedValueOnce({
+      ...snapshot(),
+      inventoryStatus: 'emptyOutput',
+      entries: [],
+    });
+    const emptyView = render(<ServicesWorkspace host={host} />);
+    const diagnostic = await screen.findByTestId('services-empty-diagnostic');
+    expect(diagnostic).toHaveTextContent('No loaded system services were returned.');
+    expect(diagnostic).toHaveTextContent('systemctl');
+    expect(diagnostic).toHaveTextContent('*.service');
+    expect(screen.queryByRole('button', { name: 'Clear filter' })).not.toBeInTheDocument();
+    emptyView.unmount();
+
+    mocks.list.mockResolvedValueOnce({
+      ...snapshot(),
+      inventoryStatus: 'populated',
+      entries: [
+        { unit: 'ssh.service', loadState: 'loaded', activeState: 'active', subState: 'running', description: 'OpenSSH server', canStart: false, canReload: true, resetFailedObservationId: null, tryRestartObservationId: null, reloadObservationId: null, startObservationId: null },
+        { unit: 'docker.service', loadState: 'loaded', activeState: 'active', subState: 'running', description: 'Docker Engine', canStart: false, canReload: true, resetFailedObservationId: null, tryRestartObservationId: null, reloadObservationId: null, startObservationId: null },
+        { unit: 'caddy.service', loadState: 'loaded', activeState: 'active', subState: 'running', description: 'Caddy', canStart: false, canReload: true, resetFailedObservationId: null, tryRestartObservationId: null, reloadObservationId: null, startObservationId: null },
+        { unit: 'postgresql.service', loadState: 'loaded', activeState: 'active', subState: 'running', description: 'PostgreSQL RDBMS', canStart: false, canReload: true, resetFailedObservationId: null, tryRestartObservationId: null, reloadObservationId: null, startObservationId: null },
+      ],
+    });
+    render(<ServicesWorkspace host={host} />);
+    expect(await screen.findByText(/4 of 4 services/)).toBeInTheDocument();
+    expect(screen.getByText('ssh.service')).toBeInTheDocument();
+    expect(screen.getByText('docker.service')).toBeInTheDocument();
+    expect(screen.getByText('caddy.service')).toBeInTheDocument();
+    expect(screen.getByText('postgresql.service')).toBeInTheDocument();
+
+    await userEvent.type(screen.getByRole('searchbox', { name: 'Filter services' }), 'nonexistent-unit');
+    const filtered = screen.getByTestId('services-filtered-diagnostic');
+    expect(filtered).toHaveTextContent('No services match this filter.');
+    expect(filtered).toHaveTextContent('Showing 0 of 4 loaded services for nonexistent-unit.');
+    await userEvent.click(within(filtered).getByRole('button', { name: 'Clear filter' }));
+    expect(screen.getByText(/4 of 4 services/)).toBeInTheDocument();
+    expect(screen.getByText('ssh.service')).toBeInTheDocument();
+  });
+
   it('drops delayed old-session and old-host responses across reconnect, switch and unmount', async () => {
     mocks.state = 'connected'; mocks.sessionId = A;
     const old = deferred<ServiceSnapshot>();

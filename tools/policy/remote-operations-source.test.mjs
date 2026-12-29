@@ -784,7 +784,17 @@ test('policy pins the exact CanStart/CanReload inventory command and operation b
     () => verifyRemoteOperationsSourceText({
       ...fixture,
       readOnlyCommandSource: fixture.readOnlyCommandSource.replace(
-        ' --property=CanReload --property=Description show',
+        " --property=CanReload --property=Description show -- '*.service'",
+        " --property=Description show -- '*.service'",
+      ),
+    }),
+    /service inventory command must remain fixed/,
+  );
+  assert.throws(
+    () => verifyRemoteOperationsSourceText({
+      ...fixture,
+      readOnlyCommandSource: fixture.readOnlyCommandSource.replace(
+        " --property=Description show -- '*.service'",
         ' --property=Description show',
       ),
     }),

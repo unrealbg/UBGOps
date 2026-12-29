@@ -23,6 +23,7 @@ export function SshWorkspaceEditorSlot({
   hostViewerError,
   hiddenEditorSummary,
   visible,
+  filesPanelVisible,
   canMutateEditor,
   sftp,
   editingFrozenInDocked,
@@ -50,6 +51,7 @@ export function SshWorkspaceEditorSlot({
   hostViewerError: string | null;
   hiddenEditorSummary: HostHiddenEditorSummary;
   visible: boolean;
+  filesPanelVisible: boolean;
   canMutateEditor: boolean;
   sftp: SftpSessionInfo | null;
   editingFrozenInDocked: boolean;
@@ -112,6 +114,7 @@ export function SshWorkspaceEditorSlot({
       pendingOpens={hostPending}
       error={hostViewerError}
       visible={visible}
+      filesPanelVisible={filesPanelVisible}
       hostConnected={canMutateEditor}
       canPromoteToEditable={canMutateEditor}
       browseFilesLabel="Show Files"

@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 use tokio_util::sync::CancellationToken;
-use ubgops_model::{AppError, ErrorCode, HostId, HostSessionId, ServiceEntry, ServiceSnapshot};
+use ubgops_model::{
+    AppError, ErrorCode, HostId, HostSessionId, ServiceEntry, ServiceInventoryStatus,
+    ServiceSnapshot,
+};
 use ubgops_operations::{OperationEngine, ReadOnlyCommand, RemoteSession};
 
 const MAX_SERVICES: usize = 512;
@@ -160,10 +163,16 @@ pub async fn observe_services(
     let plan = engine.plan(ReadOnlyCommand::SystemServices);
     let output = engine.execute(session, &plan, cancellation).await?;
     let entries = parse_services(&output)?;
+    let inventory_status = if entries.is_empty() {
+        Some(ServiceInventoryStatus::EmptyOutput)
+    } else {
+        Some(ServiceInventoryStatus::Populated)
+    };
     Ok(ServiceSnapshot {
         host_id,
         host_session_id,
         observed_at: chrono::Utc::now().to_rfc3339(),
+        inventory_status,
         entries,
     })
 }
@@ -388,5 +397,91 @@ mod tests {
         ] {
             assert_invalid(&output);
         }
+    }
+
+    struct StaticServiceSession {
+        output: String,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteSession for StaticServiceSession {
+        async fn execute(
+            &self,
+            command: ReadOnlyCommand,
+            _: CancellationToken,
+        ) -> Result<String, AppError> {
+            assert_eq!(command, ReadOnlyCommand::SystemServices);
+            Ok(self.output.clone())
+        }
+
+        async fn disconnect(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn observe_services_reports_populated_and_empty_output_status() {
+        let output = [
+            block(
+                "ssh.service",
+                "loaded",
+                "active",
+                "running",
+                "OpenSSH server daemon",
+            ),
+            block(
+                "docker.service",
+                "loaded",
+                "active",
+                "running",
+                "Docker Application Container Engine",
+            ),
+            block("caddy.service", "loaded", "active", "running", "Caddy"),
+            block(
+                "postgresql.service",
+                "loaded",
+                "active",
+                "running",
+                "PostgreSQL RDBMS",
+            ),
+        ]
+        .join("\n");
+        let populated = observe_services(
+            &StaticServiceSession { output },
+            CancellationToken::new(),
+            HostId::new(),
+            HostSessionId::new(),
+        )
+        .await
+        .expect("populated inventory");
+        assert_eq!(populated.entries.len(), 4);
+        assert_eq!(
+            populated.inventory_status,
+            Some(ServiceInventoryStatus::Populated)
+        );
+        assert_eq!(populated.entries[0].unit, "ssh.service");
+        assert_eq!(populated.entries[1].unit, "docker.service");
+        assert_eq!(populated.entries[2].unit, "caddy.service");
+        assert_eq!(populated.entries[3].unit, "postgresql.service");
+
+        let empty = observe_services(
+            &StaticServiceSession {
+                output: String::new(),
+            },
+            CancellationToken::new(),
+            HostId::new(),
+            HostSessionId::new(),
+        )
+        .await
+        .expect("empty inventory");
+        assert!(empty.entries.is_empty());
+        assert_eq!(
+            empty.inventory_status,
+            Some(ServiceInventoryStatus::EmptyOutput)
+        );
     }
 }

@@ -532,16 +532,25 @@ describe('manual update availability check', () => {
     const install = await screen.findByRole('button', { name: 'Install update' });
     await userEvent.click(install);
     expect(updateApi.install).not.toHaveBeenCalled();
-    expect(screen.getByRole('group', { name: 'Confirm update installation' })).toHaveTextContent(
-      'UBGOps will not reopen automatically',
-    );
-    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(document.querySelector('.topbar .update-install-confirmation')).toBeNull();
+    const dialog = screen.getByRole('dialog', { name: 'Confirm update installation' });
+    expect(dialog).toHaveTextContent('UBGOps will not reopen automatically');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog', { name: 'Confirm update installation' })).not.toBeInTheDocument();
     expect(updateApi.install).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: 'Install update' })).toBeEnabled();
 
     await userEvent.click(screen.getByRole('button', { name: 'Install update' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Install and close UBGOps' }));
+    const reopened = screen.getByRole('dialog', { name: 'Confirm update installation' });
+    fireEvent(reopened, new Event('cancel', { cancelable: true }));
+    expect(screen.queryByRole('dialog', { name: 'Confirm update installation' })).not.toBeInTheDocument();
+    expect(updateApi.install).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Install update' }));
+    const finalDialog = screen.getByRole('dialog', { name: 'Confirm update installation' });
+    await userEvent.click(within(finalDialog).getByRole('button', { name: 'Install and close UBGOps' }));
     expect(updateApi.install).toHaveBeenCalledExactlyOnceWith('verified-1');
+    expect(screen.queryByRole('dialog', { name: 'Confirm update installation' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Preparing installer…' })).toBeDisabled();
   });
 
@@ -1218,9 +1227,16 @@ describe('workspace flows', () => {
     });
     expect(within(screen.getByRole('banner', { name: `${host.displayName} workspace toolbar` })).getByRole('button', { name: 'Exit focus' })).toBeInTheDocument();
 
-    // Clicking Show Files ensures Files stays visible without unmounting the editor tab.
+    // While Files is already visible, Show Files must not be rendered as a no-op.
+    const filesRegion = screen.getByRole('region', { name: `Files on ${host.displayName}` });
+    expect(screen.queryByRole('button', { name: 'Show Files' })).not.toBeInTheDocument();
+    // Hide Files; Show Files now appears once in the editor and restores Files without unmounting the tab.
+    await userEvent.click(screen.getByRole('button', { name: 'Files panel' }));
+    expect(filesRegion).not.toBeVisible();
+    expect(screen.getAllByRole('button', { name: 'Show Files' })).toHaveLength(1);
     await userEvent.click(screen.getByRole('button', { name: 'Show Files' }));
-    expect(screen.getByRole('region', { name: `Files on ${host.displayName}` })).toBeVisible();
+    expect(filesRegion).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Show Files' })).not.toBeInTheDocument();
 
     // Switching hosts keeps chromeFocus scoped or exits cleanly without leaking host-1 viewer to host-2.
     await userEvent.click(within(screen.getByRole('banner', { name: `${host.displayName} workspace toolbar` })).getByRole('button', { name: 'Exit focus' }));
