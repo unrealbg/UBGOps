@@ -157,7 +157,37 @@ describe('filesWorkspaceSync (Task D protection, breadcrumbs, and clipboard safe
       session,
     });
     expect(fencedRes.blocked).toBe(true);
+    expect(fencedRes.hasRetainedUnresolvedBlocker).toBe(true);
     expect(fencedRes.blockingReasons[0]).toContain('unresolved mutation fence');
+
+    const retainedRes = evaluateFileMutationProtection({
+      operation: 'delete',
+      targets: [{ sourcePath: '/data/www/admin/wwwroot/_framework', kind: 'directory' }],
+      snapshot: emptySnapshot({
+        retainedHostUnresolvedMutations: [
+          {
+            key: 'ret-1',
+            hostId: session.hostId,
+            hostSessionId: 'old-session',
+            sftpSessionId: 'old-sftp',
+            path: '/data/www/admin/wwwroot',
+            saveOpId: 2,
+            jobId: null,
+            expectedDestinationDisplay: null,
+            source: 'fileMutation',
+            operation: 'delete',
+            terminalOutcomeUnknown: true,
+            reason: 'Delete outcome unknown',
+            createdAtMs: 2,
+          },
+        ],
+      }),
+      transfers: [],
+      session,
+    });
+    expect(retainedRes.blocked).toBe(true);
+    expect(retainedRes.hasRetainedUnresolvedBlocker).toBe(true);
+    expect(retainedRes.blockingReasons[0]).toContain('retained unresolved mutation');
 
     const transferJob: TransferJob = {
       id: 'job-1',

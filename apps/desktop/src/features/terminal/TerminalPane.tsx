@@ -45,6 +45,7 @@ export function TerminalPane({
   syntaxHighlighting = true,
   allowedHostnames = [],
   menuRequestNonce = 0,
+  clearRequestNonce = 0,
   onToggleAutoCopySelection,
   onToggleRightClickPaste,
   onToggleSyntaxHighlighting,
@@ -65,6 +66,7 @@ export function TerminalPane({
   syntaxHighlighting?: boolean;
   allowedHostnames?: readonly string[];
   menuRequestNonce?: number;
+  clearRequestNonce?: number;
   onToggleAutoCopySelection?: () => void;
   onToggleRightClickPaste?: () => void;
   onToggleSyntaxHighlighting?: () => void;
@@ -101,6 +103,8 @@ export function TerminalPane({
   const contextActionTaken = useRef(false);
   const lastHandledFocusNonceRef = useRef(0);
   const lastHandledMenuNonceRef = useRef(0);
+  const lastHandledClearNonceRef = useRef(0);
+  const endedLineWrittenRef = useRef(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; canCopy: boolean } | null>(null);
   const [pendingPaste, setPendingPaste] = useState<PasteInspection | null>(null);
   const [copiedChipVisible, setCopiedChipVisible] = useState(false);
@@ -228,6 +232,7 @@ export function TerminalPane({
     if (!element) return;
     stopped.current = false;
     hasExplicitCwdRef.current = false;
+    endedLineWrittenRef.current = false;
     highlighterRef.current = new TerminalSyntaxHighlighter();
     inputQueue.current = new BoundedTerminalInput();
     inputAbort.current = new AbortController();
@@ -581,6 +586,15 @@ export function TerminalPane({
   }, [active, menuRequestNonce, visible]);
 
   useEffect(() => {
+    if (clearRequestNonce <= 0 || clearRequestNonce === lastHandledClearNonceRef.current) {
+      return;
+    }
+    lastHandledClearNonceRef.current = clearRequestNonce;
+    if (stopped.current || sessionRef.current.state !== 'open') return;
+    terminalRef.current?.clear();
+  }, [clearRequestNonce]);
+
+  useEffect(() => {
     if (!active || !visible) return;
     return () => setContextMenu(null);
   }, [active, visible]);
@@ -605,11 +619,27 @@ export function TerminalPane({
   }, [active, contextMenu, visible]);
 
   const ended = ['closed', 'failed', 'disconnected'].includes(session.state);
+
+  useEffect(() => {
+    if (!ended || endedLineWrittenRef.current) return;
+    const terminal = terminalRef.current;
+    if (!terminal) return;
+    endedLineWrittenRef.current = true;
+    if (terminal.options) {
+      terminal.options.cursorBlink = false;
+    }
+    terminal.writeln?.('\r\n\x1b[2;33m[Session ended — read-only]\x1b[0m');
+  }, [ended, session.id]);
+
   return (
-    <div className="terminal-pane" hidden={!active} aria-label={`${session.label} terminal`}>
+    <div
+      className={`terminal-pane${ended ? ' terminal-pane--ended' : ''}`}
+      hidden={!active}
+      aria-label={`${session.label} terminal`}
+    >
       <div
         ref={containerRef}
-        className="terminal-canvas"
+        className={`terminal-canvas${ended ? ' terminal-canvas--ended' : ''}`}
         data-terminal-id={session.id}
         onPointerDown={(event) => {
           if (event.button === 0) {
@@ -621,7 +651,10 @@ export function TerminalPane({
         <div className="terminal-ended" role="status">
           <strong>{session.state === 'failed' ? 'Terminal failed' : 'Connection lost'}</strong>
           <span>{session.error?.message ?? 'This terminal session has ended.'}</span>
-          <button onClick={onNew}>Open new terminal</button>
+          <span className="terminal-ended-note">
+            Output remains read-only. New commands cannot be run in this tab.
+          </span>
+          <button type="button" onClick={onNew}>Open new terminal</button>
         </div>
       )}
       {copiedChipVisible && active && visible && (
@@ -657,7 +690,11 @@ export function TerminalPane({
           <button role="menuitem" onClick={() => runContextAction(() => terminalRef.current?.selectAll())}>
             Select all
           </button>
-          <button role="menuitem" onClick={() => runContextAction(() => terminalRef.current?.clear())}>
+          <button
+            role="menuitem"
+            disabled={session.state !== 'open'}
+            onClick={() => runContextAction(() => terminalRef.current?.clear())}
+          >
             Clear
           </button>
           <button role="menuitem" onClick={() => runContextAction(onOpenSearch, false)}>

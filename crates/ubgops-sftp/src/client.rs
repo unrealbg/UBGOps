@@ -354,20 +354,54 @@ impl RawSftpClient {
         if status.status_code == StatusCode::Ok {
             Ok(())
         } else {
-            Err(map_status(status.status_code))
+            Err(map_status_for_operation(SftpOperation::Generic, &status))
         }
     }
 
-    async fn mutation_status(
+    async fn mutation_status_for_operation(
+        op: SftpOperation,
         result: Result<russh_sftp::protocol::Status, SftpError>,
         unknown_message: &'static str,
     ) -> Result<(), AppError> {
         match result {
             Ok(status) if status.status_code == StatusCode::Ok => Ok(()),
-            Ok(status) => Err(map_status(status.status_code)),
-            Err(SftpError::Status(status)) => Err(map_status(status.status_code)),
+            Ok(status) => Err(map_status_for_operation(op, &status)),
+            Err(SftpError::Status(status)) => Err(map_status_for_operation(op, &status)),
             Err(_) => Err(AppError::new(ErrorCode::OutcomeUnknown, unknown_message)),
         }
+    }
+
+    async fn directory_has_entries(&self, path: &str) -> Result<bool, AppError> {
+        let handle = self
+            .raw
+            .opendir(path)
+            .await
+            .map_err(|error| map_error_for_operation(SftpOperation::List, error))?
+            .handle;
+        let result = loop {
+            match self.raw.readdir(handle.clone()).await {
+                Ok(batch) => {
+                    if batch.files.is_empty() {
+                        break Ok(false);
+                    }
+                    if batch
+                        .files
+                        .iter()
+                        .any(|file| file.filename != "." && file.filename != "..")
+                    {
+                        break Ok(true);
+                    }
+                }
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                    break Ok(false);
+                }
+                Err(error) => {
+                    break Err(map_error_for_operation(SftpOperation::List, error));
+                }
+            }
+        };
+        let _ = self.close_handle_bounded(handle).await;
+        result
     }
 
     async fn close_handle(&self, handle: String) -> Result<(), AppError> {
@@ -685,7 +719,9 @@ impl SftpClient for RawSftpClient {
             opened = &mut open_fut => {
                 match opened {
                     Ok(opened) => opened.handle,
-                    Err(SftpError::Status(status)) => return Err(map_status(status.status_code)),
+                    Err(SftpError::Status(status)) => {
+                        return Err(map_status_for_operation(SftpOperation::OpenRead, &status));
+                    }
                     Err(error) => {
                         if dispatched.load(Ordering::Acquire)
                             && matches!(
@@ -902,7 +938,8 @@ impl SftpClient for RawSftpClient {
                 "Entries with setuid, setgid, or sticky bits cannot be edited here.",
             ));
         }
-        Self::mutation_status(
+        Self::mutation_status_for_operation(
+            SftpOperation::SetPermissions,
             self.raw
                 .setstat(
                     path,
@@ -926,7 +963,8 @@ impl SftpClient for RawSftpClient {
             permissions: Some(0o040755),
             ..FileAttributes::default()
         };
-        Self::mutation_status(
+        Self::mutation_status_for_operation(
+            SftpOperation::CreateDir,
             self.raw.mkdir(path, attrs).await,
             "The create-directory reply was lost; refresh before taking another action.",
         )
@@ -952,7 +990,9 @@ impl SftpClient for RawSftpClient {
             .await
         {
             Ok(value) => value.handle,
-            Err(SftpError::Status(status)) => return Err(map_status(status.status_code)),
+            Err(SftpError::Status(status)) => {
+                return Err(map_status_for_operation(SftpOperation::CreateFile, &status));
+            }
             Err(_) => {
                 return Err(AppError::new(
                     ErrorCode::OutcomeUnknown,
@@ -1025,7 +1065,8 @@ impl SftpClient for RawSftpClient {
                 "Only regular files and symbolic links can be deleted as files.",
             ));
         }
-        Self::mutation_status(
+        Self::mutation_status_for_operation(
+            SftpOperation::RemoveFile,
             self.raw.remove(path).await,
             "The delete reply was lost; refresh before taking another action.",
         )
@@ -1040,11 +1081,48 @@ impl SftpClient for RawSftpClient {
                 "Only a directory can be removed with this action.",
             ));
         }
-        Self::mutation_status(
-            self.raw.rmdir(path).await,
-            "The remove-directory reply was lost; refresh before taking another action.",
-        )
-        .await
+        match self.raw.rmdir(path).await {
+            Ok(status) if status.status_code == StatusCode::Ok => Ok(()),
+            Ok(status) | Err(SftpError::Status(status))
+                if status.status_code == StatusCode::Failure =>
+            {
+                let hint = classify_failure_hint(&status.error_message);
+                if hint == Some(FailureHint::NotEmpty) {
+                    return Err(AppError::new(
+                        ErrorCode::FilePolicy,
+                        "Cannot delete this directory because it is not empty. Delete or move its contents first (SFTP status: Failure).",
+                    ));
+                }
+                match self.directory_has_entries(path).await {
+                    Ok(true) => Err(AppError::new(
+                        ErrorCode::FilePolicy,
+                        "Cannot delete this directory because it is not empty. Delete or move its contents first (SFTP status: Failure).",
+                    )),
+                    Ok(false) => Err(match hint {
+                        Some(FailureHint::ReadOnly) => AppError::new(
+                            ErrorCode::SftpProtocol,
+                            "Cannot delete this directory because the remote filesystem is read-only (SFTP status: Failure).",
+                        ),
+                        Some(FailureHint::Busy) => AppError::new(
+                            ErrorCode::SftpProtocol,
+                            "Cannot delete this directory because it is currently in use (SFTP status: Failure).",
+                        ),
+                        _ => AppError::new(
+                            ErrorCode::SftpProtocol,
+                            "Cannot delete this directory: the SFTP server returned Failure. The directory is empty, so it may be in use, mounted, on a read-only filesystem, or protected by parent directory permissions.",
+                        ),
+                    }),
+                    Err(_) => Err(map_status_for_operation(SftpOperation::RemoveDir, &status)),
+                }
+            }
+            Ok(status) | Err(SftpError::Status(status)) => {
+                Err(map_status_for_operation(SftpOperation::RemoveDir, &status))
+            }
+            Err(_) => Err(AppError::new(
+                ErrorCode::OutcomeUnknown,
+                "The remove-directory reply was lost; refresh before taking another action.",
+            )),
+        }
     }
 
     async fn rename_noclobber(&self, source: &str, destination: &str) -> Result<(), AppError> {
@@ -1068,12 +1146,14 @@ impl SftpClient for RawSftpClient {
         if self.identity(destination).await?.is_some() {
             return Err(conflict());
         }
-        Self::mutation_status(
+        Self::mutation_status_for_operation(
+            SftpOperation::Rename,
             self.raw.hardlink(source, destination).await,
             "The rename reply was lost; refresh before taking another action.",
         )
         .await?;
-        match Self::mutation_status(
+        match Self::mutation_status_for_operation(
+            SftpOperation::RemoveFile,
             self.raw.remove(source).await,
             "The new name exists, but removal of the old name could not be confirmed.",
         )
@@ -1113,8 +1193,9 @@ impl SftpClient for RawSftpClient {
         {
             Ok(value) => value.handle,
             Err(SftpError::Status(status)) => {
-                return Err(StagedUploadFailure::NotCreated(map_status(
-                    status.status_code,
+                return Err(StagedUploadFailure::NotCreated(map_status_for_operation(
+                    SftpOperation::CreateFile,
+                    &status,
                 )));
             }
             Err(_) => {
@@ -1261,12 +1342,14 @@ impl SftpClient for RawSftpClient {
         if self.identity(destination).await?.is_some() {
             return Err(conflict());
         }
-        Self::mutation_status(
+        Self::mutation_status_for_operation(
+            SftpOperation::Rename,
             self.raw.hardlink(staging, destination).await,
             "The new-file commit reply was lost; refresh before taking another action.",
         )
         .await?;
-        match Self::mutation_status(
+        match Self::mutation_status_for_operation(
+            SftpOperation::RemoveFile,
             self.raw.remove(staging).await,
             "The final file exists, but staging cleanup could not be confirmed.",
         )
@@ -1292,7 +1375,9 @@ impl SftpClient for RawSftpClient {
         encode_string(&mut data, destination)?;
         match self.raw.extended("posix-rename@openssh.com", data).await {
             Ok(Packet::Status(status)) if status.status_code == StatusCode::Ok => Ok(()),
-            Ok(Packet::Status(status)) => Err(map_status(status.status_code)),
+            Ok(Packet::Status(status)) => {
+                Err(map_status_for_operation(SftpOperation::Rename, &status))
+            }
             Ok(_) | Err(_) => Err(AppError::new(
                 ErrorCode::OutcomeUnknown,
                 "The Replace reply could not confirm the final destination; refresh before taking another action.",
@@ -1309,7 +1394,9 @@ impl SftpClient for RawSftpClient {
             Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
                 Ok(StagingCleanup::AlreadyAbsent)
             }
-            Ok(status) | Err(SftpError::Status(status)) => Err(map_status(status.status_code)),
+            Ok(status) | Err(SftpError::Status(status)) => {
+                Err(map_status_for_operation(SftpOperation::RemoveFile, &status))
+            }
             Err(_) => Err(AppError::new(
                 ErrorCode::SftpProtocol,
                 "Owned staging cleanup could not be confirmed; inspect the remote directory.",
@@ -1432,9 +1519,74 @@ fn initialization_error(error: SftpError) -> AppError {
         ),
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SftpOperation {
+    Generic,
+    List,
+    OpenRead,
+    CreateDir,
+    CreateFile,
+    RemoveFile,
+    RemoveDir,
+    Rename,
+    SetPermissions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureHint {
+    NotEmpty,
+    ReadOnly,
+    Busy,
+    NoSpace,
+    AlreadyExists,
+    IsDirectory,
+    NotDirectory,
+}
+
+fn status_code_label(code: StatusCode) -> &'static str {
+    match code {
+        StatusCode::Ok => "Ok",
+        StatusCode::Eof => "Eof",
+        StatusCode::NoSuchFile => "NoSuchFile",
+        StatusCode::PermissionDenied => "PermissionDenied",
+        StatusCode::Failure => "Failure",
+        StatusCode::BadMessage => "BadMessage",
+        StatusCode::NoConnection => "NoConnection",
+        StatusCode::ConnectionLost => "ConnectionLost",
+        StatusCode::OpUnsupported => "OpUnsupported",
+    }
+}
+
+/// Classifies strictly against an allowlist of generic ASCII POSIX/SFTP phrases.
+/// Raw server strings are never copied into user-visible errors.
+fn classify_failure_hint(message: &str) -> Option<FailureHint> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("directory not empty") || lower.contains("not empty") {
+        Some(FailureHint::NotEmpty)
+    } else if lower.contains("read-only") || lower.contains("read only") {
+        Some(FailureHint::ReadOnly)
+    } else if lower.contains("busy") || lower.contains("in use") {
+        Some(FailureHint::Busy)
+    } else if lower.contains("no space") || lower.contains("quota") {
+        Some(FailureHint::NoSpace)
+    } else if lower.contains("already exists") {
+        Some(FailureHint::AlreadyExists)
+    } else if lower.contains("is a directory") {
+        Some(FailureHint::IsDirectory)
+    } else if lower.contains("not a directory") {
+        Some(FailureHint::NotDirectory)
+    } else {
+        None
+    }
+}
+
 fn map_error(error: SftpError) -> AppError {
+    map_error_for_operation(SftpOperation::Generic, error)
+}
+
+fn map_error_for_operation(op: SftpOperation, error: SftpError) -> AppError {
     match error {
-        SftpError::Status(status) => map_status(status.status_code),
+        SftpError::Status(status) => map_status_for_operation(op, &status),
         SftpError::Timeout => AppError::new(
             ErrorCode::Timeout,
             "The SFTP server did not respond in time.",
@@ -1446,23 +1598,191 @@ fn map_error(error: SftpError) -> AppError {
         _ => AppError::new(ErrorCode::SftpProtocol, "The SFTP request failed."),
     }
 }
-fn map_status(status: StatusCode) -> AppError {
-    match status {
-        StatusCode::NoSuchFile => not_found(),
-        StatusCode::PermissionDenied => AppError::new(
-            ErrorCode::SftpDenied,
-            "The remote account denied this file operation.",
-        ),
+
+fn map_status_for_operation(op: SftpOperation, status: &russh_sftp::protocol::Status) -> AppError {
+    let code = status.status_code;
+    let label = status_code_label(code);
+    match code {
+        StatusCode::NoSuchFile => match op {
+            SftpOperation::RemoveDir | SftpOperation::RemoveFile => AppError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "Cannot delete the remote entry because it no longer exists (SFTP status: {label})."
+                ),
+            ),
+            _ => not_found(),
+        },
+        StatusCode::PermissionDenied => match op {
+            SftpOperation::RemoveDir => AppError::new(
+                ErrorCode::SftpDenied,
+                format!(
+                    "Permission denied while deleting this directory. Check write permissions on its parent directory (SFTP status: {label})."
+                ),
+            ),
+            SftpOperation::RemoveFile => AppError::new(
+                ErrorCode::SftpDenied,
+                format!(
+                    "Permission denied while deleting this file. Check write permissions on its parent directory (SFTP status: {label})."
+                ),
+            ),
+            _ => AppError::new(
+                ErrorCode::SftpDenied,
+                format!("The remote account denied this file operation (SFTP status: {label})."),
+            ),
+        },
         StatusCode::OpUnsupported => AppError::new(
             ErrorCode::SftpUnavailable,
-            "The SFTP server does not support this operation.",
+            format!("The SFTP server does not support this operation (SFTP status: {label})."),
         ),
-        StatusCode::NoConnection | StatusCode::ConnectionLost => {
-            AppError::new(ErrorCode::Connection, "The SFTP connection was lost.")
-        }
-        _ => AppError::new(
+        StatusCode::BadMessage => AppError::new(
             ErrorCode::SftpProtocol,
-            "The SFTP server rejected the operation.",
+            format!("The SFTP server rejected the request as malformed (SFTP status: {label})."),
+        ),
+        StatusCode::NoConnection | StatusCode::ConnectionLost => AppError::new(
+            ErrorCode::Connection,
+            format!("The SFTP connection was lost (SFTP status: {label})."),
+        ),
+        StatusCode::Failure => {
+            map_failure_for_operation(op, classify_failure_hint(&status.error_message), label)
+        }
+        StatusCode::Ok | StatusCode::Eof => AppError::new(
+            ErrorCode::SftpProtocol,
+            format!("The SFTP server rejected the operation (SFTP status: {label})."),
+        ),
+    }
+}
+
+fn map_failure_for_operation(
+    op: SftpOperation,
+    hint: Option<FailureHint>,
+    label: &'static str,
+) -> AppError {
+    match op {
+        SftpOperation::RemoveDir => match hint {
+            Some(FailureHint::NotEmpty) => AppError::new(
+                ErrorCode::FilePolicy,
+                format!(
+                    "Cannot delete this directory because it is not empty. Delete or move its contents first (SFTP status: {label})."
+                ),
+            ),
+            Some(FailureHint::ReadOnly) => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot delete this directory because the remote filesystem is read-only (SFTP status: {label})."
+                ),
+            ),
+            Some(FailureHint::Busy) => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot delete this directory because it is currently in use (SFTP status: {label})."
+                ),
+            ),
+            Some(FailureHint::NotDirectory) => AppError::new(
+                ErrorCode::FilePolicy,
+                format!(
+                    "Cannot delete this entry as a directory because it is not a directory (SFTP status: {label})."
+                ),
+            ),
+            _ => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot delete this directory: the SFTP server returned {label}. The directory may be non-empty, in use, on a read-only filesystem, or protected by parent directory permissions."
+                ),
+            ),
+        },
+        SftpOperation::RemoveFile => match hint {
+            Some(FailureHint::ReadOnly) => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot delete this file because the remote filesystem is read-only (SFTP status: {label})."
+                ),
+            ),
+            Some(FailureHint::Busy) => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot delete this file because it is currently in use (SFTP status: {label})."
+                ),
+            ),
+            Some(FailureHint::IsDirectory) => AppError::new(
+                ErrorCode::FilePolicy,
+                format!(
+                    "Cannot delete this entry as a file because it is a directory (SFTP status: {label})."
+                ),
+            ),
+            _ => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot delete this file: the SFTP server returned {label}. The file may be in use, on a read-only filesystem, or protected by parent directory permissions."
+                ),
+            ),
+        },
+        SftpOperation::CreateDir | SftpOperation::CreateFile => match hint {
+            Some(FailureHint::AlreadyExists) => AppError::new(
+                ErrorCode::Conflict,
+                format!("The destination already exists (SFTP status: {label})."),
+            ),
+            Some(FailureHint::NoSpace) => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot create the remote entry because disk space or quota is exhausted (SFTP status: {label})."
+                ),
+            ),
+            Some(FailureHint::ReadOnly) => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot create the remote entry because the remote filesystem is read-only (SFTP status: {label})."
+                ),
+            ),
+            _ => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot create the remote entry: the SFTP server returned {label}. The destination may already exist, the disk may be full, or the filesystem may be read-only."
+                ),
+            ),
+        },
+        SftpOperation::Rename => match hint {
+            Some(FailureHint::AlreadyExists) => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot complete rename because the destination already exists (SFTP status: {label})."
+                ),
+            ),
+            Some(FailureHint::ReadOnly) => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot rename this entry because the remote filesystem is read-only (SFTP status: {label})."
+                ),
+            ),
+            Some(FailureHint::NoSpace) => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot rename this entry because disk space or quota is exhausted (SFTP status: {label})."
+                ),
+            ),
+            _ => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot rename this entry: the SFTP server returned {label}. The destination may already exist, the path may be in use, or the filesystem may be read-only."
+                ),
+            ),
+        },
+        SftpOperation::SetPermissions => match hint {
+            Some(FailureHint::ReadOnly) => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot change permissions because the remote filesystem is read-only (SFTP status: {label})."
+                ),
+            ),
+            _ => AppError::new(
+                ErrorCode::SftpProtocol,
+                format!(
+                    "Cannot change permissions: the SFTP server returned {label}. Verify file ownership and that the filesystem is writable."
+                ),
+            ),
+        },
+        SftpOperation::Generic | SftpOperation::List | SftpOperation::OpenRead => AppError::new(
+            ErrorCode::SftpProtocol,
+            format!("The SFTP server rejected the operation (SFTP status: {label})."),
         ),
     }
 }
@@ -3798,5 +4118,187 @@ mod fault_tests {
                 "mode {mode:#o} should format as {expected}"
             );
         }
+    }
+
+    #[test]
+    fn sftp_status_mapping_returns_actionable_safe_messages_without_leaking_server_text() {
+        let status = |status_code: StatusCode, error_message: &str| Status {
+            id: 1,
+            status_code,
+            error_message: error_message.to_owned(),
+            language_tag: "en".to_owned(),
+        };
+        let raw_detail = "internal-remote-detail-do-not-expose";
+
+        let not_empty = map_status_for_operation(
+            SftpOperation::RemoveDir,
+            &status(
+                StatusCode::Failure,
+                &format!("Directory not empty {raw_detail}"),
+            ),
+        );
+        assert_eq!(not_empty.code, ErrorCode::FilePolicy);
+        assert!(not_empty.message.contains("not empty"));
+        assert!(not_empty.message.contains("Failure"));
+        assert!(!not_empty.message.contains(raw_detail));
+
+        let read_only = map_status_for_operation(
+            SftpOperation::RemoveDir,
+            &status(
+                StatusCode::Failure,
+                &format!("Read-only file system {raw_detail}"),
+            ),
+        );
+        assert_eq!(read_only.code, ErrorCode::SftpProtocol);
+        assert!(read_only.message.contains("read-only"));
+        assert!(!read_only.message.contains(raw_detail));
+
+        let denied_dir = map_status_for_operation(
+            SftpOperation::RemoveDir,
+            &status(StatusCode::PermissionDenied, raw_detail),
+        );
+        assert_eq!(denied_dir.code, ErrorCode::SftpDenied);
+        assert!(denied_dir.message.contains("Permission denied"));
+        assert!(denied_dir.message.contains("parent directory"));
+        assert!(denied_dir.message.contains("PermissionDenied"));
+        assert!(!denied_dir.message.contains(raw_detail));
+
+        let denied_file = map_status_for_operation(
+            SftpOperation::RemoveFile,
+            &status(StatusCode::PermissionDenied, raw_detail),
+        );
+        assert_eq!(denied_file.code, ErrorCode::SftpDenied);
+        assert!(denied_file.message.contains("file"));
+        assert!(!denied_file.message.contains(raw_detail));
+
+        let missing = map_status_for_operation(
+            SftpOperation::RemoveDir,
+            &status(StatusCode::NoSuchFile, raw_detail),
+        );
+        assert_eq!(missing.code, ErrorCode::NotFound);
+        assert!(missing.message.contains("NoSuchFile"));
+        assert!(!missing.message.contains(raw_detail));
+
+        let unsupported = map_status_for_operation(
+            SftpOperation::RemoveDir,
+            &status(StatusCode::OpUnsupported, raw_detail),
+        );
+        assert_eq!(unsupported.code, ErrorCode::SftpUnavailable);
+        assert!(unsupported.message.contains("OpUnsupported"));
+        assert!(!unsupported.message.contains(raw_detail));
+
+        let bad_message = map_status_for_operation(
+            SftpOperation::Generic,
+            &status(StatusCode::BadMessage, raw_detail),
+        );
+        assert_eq!(bad_message.code, ErrorCode::SftpProtocol);
+        assert!(bad_message.message.contains("BadMessage"));
+        assert!(!bad_message.message.contains(raw_detail));
+    }
+
+    #[tokio::test]
+    async fn remove_dir_distinguishes_non_empty_and_empty_failure_responses() {
+        struct RemoveDirHandler {
+            has_child: bool,
+        }
+
+        impl Handler for RemoveDirHandler {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+            async fn init(
+                &mut self,
+                _: u32,
+                _: HashMap<String, String>,
+            ) -> Result<Version, Self::Error> {
+                Ok(Version::new())
+            }
+            async fn realpath(&mut self, id: u32, _: String) -> Result<Name, Self::Error> {
+                Ok(Name {
+                    id,
+                    files: vec![File::new("/data", FileAttributes::default())],
+                })
+            }
+            async fn lstat(&mut self, id: u32, _: String) -> Result<Attrs, Self::Error> {
+                Ok(Attrs {
+                    id,
+                    attrs: FileAttributes {
+                        permissions: Some(0o040755),
+                        ..FileAttributes::default()
+                    },
+                })
+            }
+            async fn rmdir(&mut self, id: u32, _: String) -> Result<Status, Self::Error> {
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Failure,
+                    error_message: "Failure internal-remote-detail-abc".to_owned(),
+                    language_tag: String::new(),
+                })
+            }
+            async fn opendir(&mut self, id: u32, _: String) -> Result<Handle, Self::Error> {
+                Ok(Handle {
+                    id,
+                    handle: "dir-h".to_owned(),
+                })
+            }
+            async fn readdir(&mut self, id: u32, _: String) -> Result<Name, Self::Error> {
+                if self.has_child {
+                    self.has_child = false;
+                    Ok(Name {
+                        id,
+                        files: vec![
+                            File::new(".", FileAttributes::default()),
+                            File::new("..", FileAttributes::default()),
+                            File::new("app.log", FileAttributes::default()),
+                        ],
+                    })
+                } else {
+                    Err(StatusCode::Eof)
+                }
+            }
+            async fn close(&mut self, id: u32, _: String) -> Result<Status, Self::Error> {
+                Ok(ok(id))
+            }
+        }
+
+        // Non-empty directory with generic server "Failure" -> FilePolicy + non-empty message.
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(server::run(
+            server_stream,
+            RemoveDirHandler { has_child: true },
+        ));
+        let client = RawSftpClient::connect(client_stream, HostId::new(), HostSessionId::new())
+            .await
+            .unwrap();
+        let err = client.remove_dir("/data/www/admin/logs").await.unwrap_err();
+        client.close().await;
+        server_task.await.unwrap();
+        assert_eq!(err.code, ErrorCode::FilePolicy);
+        assert!(err.message.contains("not empty"));
+        assert!(err.message.contains("Failure"));
+        assert!(!err.message.contains("internal-remote-detail-abc"));
+
+        // Empty directory with generic server "Failure" -> SftpProtocol + actionable message.
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(server::run(
+            server_stream,
+            RemoveDirHandler { has_child: false },
+        ));
+        let client = RawSftpClient::connect(client_stream, HostId::new(), HostSessionId::new())
+            .await
+            .unwrap();
+        let err = client
+            .remove_dir("/data/www/admin/empty")
+            .await
+            .unwrap_err();
+        client.close().await;
+        server_task.await.unwrap();
+        assert_eq!(err.code, ErrorCode::SftpProtocol);
+        assert!(err.message.contains("Failure"));
+        assert!(err.message.contains("empty"));
+        assert!(err.message.contains("read-only"));
+        assert!(!err.message.contains("internal-remote-detail-abc"));
     }
 }

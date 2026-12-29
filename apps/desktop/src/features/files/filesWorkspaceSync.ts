@@ -22,6 +22,7 @@ export interface FileMutationProtectionResult {
   readonly blockingReasons: readonly string[];
   readonly warnings: readonly string[];
   readonly hasMonacoBlocker: boolean;
+  readonly hasRetainedUnresolvedBlocker: boolean;
   readonly affectedPaths: readonly string[];
 }
 
@@ -231,6 +232,7 @@ export function evaluateFileMutationProtection({
   const warnings: string[] = [];
   const affectedPaths: string[] = [];
   let hasMonacoBlocker = false;
+  let hasRetainedUnresolvedBlocker = false;
 
   const verb = operation === 'delete' ? 'delete' : 'rename';
   const retainedHostDocs = snapshot.retainedHostDocuments ?? [];
@@ -243,6 +245,7 @@ export function evaluateFileMutationProtection({
 
   if (retainedHostProtectionOverflow) {
     hasMonacoBlocker = true;
+    hasRetainedUnresolvedBlocker = true;
     addUnique(
       blockingReasons,
       snapshot.retainedHostProtectionOverflowReason ??
@@ -250,6 +253,7 @@ export function evaluateFileMutationProtection({
     );
   } else if (globalHostCapacityFull) {
     hasMonacoBlocker = true;
+    hasRetainedUnresolvedBlocker = true;
     addUnique(
       blockingReasons,
       `Cannot ${verb}: global retained unresolved-mutation host capacity is full across other hosts. Resolve or purge another host before dispatching mutations on this host.`,
@@ -271,6 +275,7 @@ export function evaluateFileMutationProtection({
       snapshot.retainedHostReservedSlots + requiredSlots > snapshot.retainedHostCapacityLimit
     ) {
       hasMonacoBlocker = true;
+      hasRetainedUnresolvedBlocker = true;
       addUnique(
         blockingReasons,
         `Cannot ${verb}: host unresolved-mutation protection capacity (${snapshot.retainedHostCapacityLimit}) is full (${snapshot.retainedHostReservedSlots} reserved). Resolve or purge unresolved mutations on this host before retrying.`,
@@ -444,6 +449,7 @@ export function evaluateFileMutationProtection({
     for (const retainedMutation of retainedHostUnresolvedMutations) {
       if (!matchesTargetOrAncestorOrDescendant(retainedMutation.path, target)) continue;
       addUnique(affectedPaths, retainedMutation.path);
+      hasRetainedUnresolvedBlocker = true;
       if (retainedMutation.source === 'editorSave') {
         hasMonacoBlocker = true;
       }
@@ -502,6 +508,7 @@ export function evaluateFileMutationProtection({
       if (!matchesTargetOrAncestorOrDescendant(fence.path, target)) continue;
       addUnique(affectedPaths, fence.path);
       hasMonacoBlocker = true;
+      hasRetainedUnresolvedBlocker = true;
       addUnique(
         blockingReasons,
         `Cannot ${verb} "${canonicalDisplayPath(target.sourcePath)}": "${canonicalDisplayPath(fence.path)}" has an unresolved mutation fence from an unconfirmed save. Reload or resolve the fenced document before retrying.`,
@@ -562,6 +569,7 @@ export function evaluateFileMutationProtection({
     blockingReasons,
     warnings,
     hasMonacoBlocker,
+    hasRetainedUnresolvedBlocker,
     affectedPaths,
   };
 }

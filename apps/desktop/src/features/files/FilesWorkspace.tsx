@@ -3,6 +3,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -93,6 +94,8 @@ function FilesWorkspaceInner({
 
   const [error, setError] = useState<string | null>(null);
   const [blockedByMonacoEditor, setBlockedByMonacoEditor] = useState(false);
+  const [blockedByRetainedMutation, setBlockedByRetainedMutation] = useState(false);
+  const [unresolvedModalOpen, setUnresolvedModalOpen] = useState(false);
   const [auditWarningState, setAuditWarningState] = useState<{
     hostId: string;
     message: string;
@@ -259,11 +262,12 @@ function FilesWorkspaceInner({
     approvalRef.current = null;
   }, []);
 
+  const hasOpenMenuRef = useRef(false);
   const nav = useFilesDirectoryNavigation({
     sftp, connected, ownsConnection, visible, hasEditor: !!editor, mounted, visibleNow,
     activeSession, registry, registryRef, onResetApprovalState: resetApprovalState, setApproval,
     setError, setBlockedByMonacoEditor, clearAuditWarning, setBreadcrumbMenuOpen,
-    reportFilesGuardNow, onDirectorySnapshotChange,
+    reportFilesGuardNow, onDirectorySnapshotChange, hasOpenMenuRef,
   });
 
   const xfer = useFilesTransferLifecycle({
@@ -292,7 +296,7 @@ function FilesWorkspaceInner({
     uploadAutoRefreshTimerRef: xfer.uploadAutoRefreshTimerRef,
     triggerCoalescedRefreshRef: nav.triggerCoalescedRefreshRef,
     setApproval, setConflictPolicy, setReplanningConflict, setError, setAuditWarning,
-    setBlockedByMonacoEditor, setSelected: nav.setSelected, setCreatedFileNotice,
+    setBlockedByMonacoEditor, setBlockedByRetainedMutation, setSelected: nav.setSelected, setCreatedFileNotice,
     setTransfers: xfer.setTransfers, setTransferSpeeds: xfer.setTransferSpeeds,
     setRecentTerminalStrip: xfer.setRecentTerminalStrip,
     setUnacknowledgedUnknownJobs: xfer.setUnacknowledgedUnknownJobs, setProperties, setPermDraftMode,
@@ -315,7 +319,7 @@ function FilesWorkspaceInner({
   });
 
   const filesGuardActive = Boolean(
-    liveApproval || dialog || planningFileOpCount > 0 || launchers.legacyEditorGuardActive || applyingPermissions,
+    liveApproval || dialog || planningFileOpCount > 0 || launchers.legacyEditorGuardActive || applyingPermissions || unresolvedModalOpen,
   );
   useLayoutEffect(() => { reportFilesGuardNow(); }, [filesGuardActive, reportFilesGuardNow]);
 
@@ -345,16 +349,39 @@ function FilesWorkspaceInner({
     xfer.transfers.length > 0 && (!viewerFocusedNow || launchers.focusTransfersExpanded);
   const displayedError = error ?? coordinator.sftpError;
 
+  const retainedUnresolved = useMemo(
+    () => registry.getHostRetainedUnresolvedMutations(host.id),
+    // protectedWorkVersion signals imperative map updates inside ReadOnlyEditorRegistry.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [host.id, registry, registry.protectedWorkVersion],
+  );
+  const hasRetainedUnresolved =
+    retainedUnresolved.entries.length > 0 || retainedUnresolved.overflowed;
+
   const hasBreadcrumbs = Boolean(nav.listing && nav.breadcrumbs.length > 0 && !showReadOnlyViewer);
   const hasNotices = Boolean(
     !connected ||
       ((stale || (!!nav.listing && !ownsConnection)) && connected) ||
       displayedError ||
+      hasRetainedUnresolved ||
       nav.refreshError ||
       auditWarning ||
       launchers.binaryOpenPrompt ||
       createdFileNotice ||
       copyStatus,
+  );
+
+  const handleResolveRetainedMutations = useCallback(
+    (keys?: readonly string[]) => {
+      registry.resolveHostRetainedUnresolvedMutations(host.id, keys);
+      setUnresolvedModalOpen(false);
+      setError(null);
+      setBlockedByRetainedMutation(false);
+      if (sftp && connected && ownsConnection && nav.currentPath) {
+        nav.refreshCurrentDirectory();
+      }
+    },
+    [connected, host.id, nav, ownsConnection, registry, sftp],
   );
   const copyTargetPath =
     nav.selectedEntries.length === 1 ? nav.selectedEntries[0]!.path : nav.currentPath;
@@ -376,6 +403,12 @@ function FilesWorkspaceInner({
     visible && rowContextMenu && rowContextMenu.path === nav.currentPath ? rowContextMenu : null;
   const activeEmptyContextMenu =
     visible && emptyContextMenu && emptyContextMenu.path === nav.currentPath ? emptyContextMenu : null;
+  const hasOpenMenuNow = Boolean(
+    activeRowContextMenu || activeEmptyContextMenu || breadcrumbMenuOpen || layout.actionsMenuOpen,
+  );
+  useLayoutEffect(() => {
+    hasOpenMenuRef.current = hasOpenMenuNow;
+  }, [hasOpenMenuNow]);
 
   useFilesFollowAndDragDrop({
     hostId: host.id, sftp, connected, ownsConnection, stale, visible,
@@ -452,13 +485,21 @@ function FilesWorkspaceInner({
               ownsConnection={ownsConnection} sftp={sftp}
               coordinatorOpening={coordinator.opening} coordinatorSftpError={coordinator.sftpError}
               displayedError={displayedError} blockedByMonacoEditor={blockedByMonacoEditor}
+              blockedByRetainedMutation={blockedByRetainedMutation}
+              retainedUnresolved={retainedUnresolved}
               hasEditor={!!editor} editorHoisted={editorHoisted} canMutate={canMutate}
               refreshError={nav.refreshError} auditWarning={auditWarning}
               binaryOpenPrompt={launchers.binaryOpenPrompt} copyStatus={copyStatus}
               createdFileNotice={createdFileNotice} onShowOverview={onShowOverview}
               onRetryOpenSftp={coordinator.retryOpen}
               onRevealEditor={() => { if (editorHoisted) onRevealEditor?.(); else launchers.updateViewerOpen(true); }}
-              onDismissError={() => { setError(null); setBlockedByMonacoEditor(false); coordinator.clearError(); }}
+              onOpenUnresolvedModal={() => setUnresolvedModalOpen(true)}
+              onDismissError={() => {
+                setError(null);
+                setBlockedByMonacoEditor(false);
+                setBlockedByRetainedMutation(false);
+                coordinator.clearError();
+              }}
               onRetryRefresh={(path) => { if (sftp) nav.triggerCoalescedRefresh(sftp, path, 0, { force: true }); }}
               onDismissRefreshError={() => nav.setRefreshError(null)}
               onDismissAuditWarning={clearAuditWarning}
@@ -541,10 +582,11 @@ function FilesWorkspaceInner({
           workspaceRef={workspaceRef} loading={nav.loading} listing={nav.listing}
           entries={nav.entries} parentPath={nav.parentPath} currentPath={nav.currentPath}
           sftp={sftp} stale={stale} compact={compact} editorHoisted={editorHoisted}
-          hasEditor={!!editor} canMutate={canMutate} sort={nav.sort} descending={nav.descending}
+          hasEditor={!!editor} canMutate={canMutate} dragHoverActive={dragHoverCount !== null} sort={nav.sort} descending={nav.descending}
           selected={nav.selected} rowContextMenu={rowContextMenu} emptyContextMenu={emptyContextMenu}
           onSetSort={(nextSort, nextDescending) => { nav.setSort(nextSort); nav.setDescending(nextDescending); }}
-          onUp={nav.up} onToggleEntry={nav.toggle} onSetSelected={nav.setSelected}
+          onUp={nav.up} onSelectEntry={nav.selectEntry} onClearSelection={nav.clearSelection}
+          onSetSelectedWithAnchor={nav.setSelectedWithAnchor}
           onEntryDoubleClick={launchers.handleEntryDoubleClick}
           onSetRowContextMenu={setRowContextMenu} onSetEmptyContextMenu={setEmptyContextMenu}
           onViewReadOnly={(entry) => { void launchers.viewReadOnly(entry); }}
@@ -592,6 +634,11 @@ function FilesWorkspaceInner({
         propertiesPermReadOnlyReason={actions.propertiesPermReadOnlyReason}
         propertiesPermEditable={actions.propertiesPermEditable}
         propertiesCurrentMode={actions.propertiesCurrentMode}
+        unresolvedModalOpen={unresolvedModalOpen}
+        retainedUnresolved={retainedUnresolved}
+        currentSftp={sftp}
+        onResolveUnresolved={handleResolveRetainedMutations}
+        onCloseUnresolvedModal={() => setUnresolvedModalOpen(false)}
         onChangeDialog={setDialog} onCloseDialog={closeEntryDialog}
         onSubmitDialog={() => { void actions.prepareEntryDialog(); }}
         onReplanConflictPolicy={(nextPolicy) => { void actions.replanConflictPolicy(nextPolicy); }}

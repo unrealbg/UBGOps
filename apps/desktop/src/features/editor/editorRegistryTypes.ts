@@ -121,9 +121,16 @@ export interface RetainedHostMutationProtection {
   readonly reservationId?: string | null;
   readonly expectedDestinationDisplay: string | null;
   readonly source: 'editorSave' | 'fileMutation';
+  readonly operation?: 'delete' | 'rename' | 'editorSave';
   terminalOutcomeUnknown: boolean;
   readonly reason: string;
   readonly createdAtMs: number;
+}
+
+export interface HostRetainedUnresolvedState {
+  readonly entries: readonly RetainedHostMutationProtection[];
+  readonly overflowed: boolean;
+  readonly overflowReason: string | null;
 }
 
 export interface ActiveFileMutationReservation {
@@ -590,7 +597,13 @@ export interface RegistryApi {
     sourcePath: string,
     destinationPath: string | undefined,
     reason: string,
+    operation?: 'delete' | 'rename',
   ) => void;
+  readonly getHostRetainedUnresolvedMutations: (hostId: string) => HostRetainedUnresolvedState;
+  readonly resolveHostRetainedUnresolvedMutations: (
+    hostId: string,
+    keys?: readonly string[],
+  ) => number;
   readonly canCloseTab: (documentId: string) => { allowed: boolean; reason: string | null };
   readonly canPurgeHost: (hostId: string) => { allowed: boolean; reason: string | null };
   readonly getUnsavedWorkSummary: () => UnsavedWorkSummary;

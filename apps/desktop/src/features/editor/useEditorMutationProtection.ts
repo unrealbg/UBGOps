@@ -531,6 +531,7 @@ export function useEditorMutationProtection({ core }: UseEditorMutationProtectio
         jobId,
         expectedDestinationDisplay,
         source: 'editorSave',
+        operation: 'editorSave',
         terminalOutcomeUnknown,
         reason,
       };
@@ -973,6 +974,7 @@ export function useEditorMutationProtection({ core }: UseEditorMutationProtectio
             ? canonicalDisplayPath(mutRes.destinationPath)
             : null,
           source: 'fileMutation',
+          operation: mutRes.operation,
           terminalOutcomeUnknown,
           reason,
         },
@@ -990,6 +992,7 @@ export function useEditorMutationProtection({ core }: UseEditorMutationProtectio
           reservationId: mutRes.reservationId,
           expectedDestinationDisplay: canonicalDisplayPath(mutRes.destinationPath),
           source: 'fileMutation',
+          operation: mutRes.operation,
           terminalOutcomeUnknown,
           reason,
         });
@@ -1272,6 +1275,7 @@ export function useEditorMutationProtection({ core }: UseEditorMutationProtectio
       sourcePath: string,
       destinationPath: string | undefined,
       reason: string,
+      operation: 'delete' | 'rename' = destinationPath ? 'rename' : 'delete',
     ) => {
       const saveOpId = ++nextSaveOpIdRef.current;
       recordRetainedHostUnresolvedMutation({
@@ -1286,6 +1290,7 @@ export function useEditorMutationProtection({ core }: UseEditorMutationProtectio
         reservationId: null,
         expectedDestinationDisplay: destinationPath ? canonicalDisplayPath(destinationPath) : null,
         source: 'fileMutation',
+        operation,
         terminalOutcomeUnknown: true,
         reason,
       });
@@ -1302,6 +1307,7 @@ export function useEditorMutationProtection({ core }: UseEditorMutationProtectio
           reservationId: null,
           expectedDestinationDisplay: canonicalDisplayPath(destinationPath),
           source: 'fileMutation',
+          operation,
           terminalOutcomeUnknown: true,
           reason,
         });
@@ -1311,6 +1317,55 @@ export function useEditorMutationProtection({ core }: UseEditorMutationProtectio
       }
     },
     [mountedRef, nextSaveOpIdRef, recordRetainedHostUnresolvedMutation, setProtectedWorkVersion],
+  );
+
+  const getHostRetainedUnresolvedMutations = useCallback(
+    (hostId: string) => {
+      const bucket = retainedHostUnresolvedByHostRef.current.get(hostId);
+      return {
+        entries: bucket ? Array.from(bucket.entries.values()) : [],
+        overflowed: bucket?.overflowed === true,
+        overflowReason: bucket?.overflowReason ?? null,
+      };
+    },
+    [retainedHostUnresolvedByHostRef],
+  );
+
+  const resolveHostRetainedUnresolvedMutations = useCallback(
+    (hostId: string, keys?: readonly string[]): number => {
+      const bucket = retainedHostUnresolvedByHostRef.current.get(hostId);
+      if (!bucket) return 0;
+      const targetKeys =
+        keys !== undefined
+          ? keys.filter((key) => bucket.entries.has(key))
+          : Array.from(bucket.entries.keys());
+      let removed = 0;
+      for (const entryKey of targetKeys) {
+        const entry = bucket.entries.get(entryKey);
+        if (!entry) continue;
+        bucket.entries.delete(entryKey);
+        removed += 1;
+        for (const [fenceKey, fence] of unresolvedMutationFencesRef.current.entries()) {
+          if (
+            fence.hostId === entry.hostId &&
+            fence.hostSessionId === entry.hostSessionId &&
+            fence.sftpSessionId === entry.sftpSessionId &&
+            fence.path === entry.path &&
+            fence.saveOpId === entry.saveOpId
+          ) {
+            unresolvedMutationFencesRef.current.delete(fenceKey);
+          }
+        }
+      }
+      if (keys === undefined || bucket.entries.size === 0) {
+        bucket.overflowed = false;
+        bucket.overflowReason = null;
+      }
+      pruneEmptyHostBucketIfUnused(hostId);
+      syncMutationFenceState();
+      return removed;
+    },
+    [pruneEmptyHostBucketIfUnused, retainedHostUnresolvedByHostRef, syncMutationFenceState, unresolvedMutationFencesRef],
   );
 
   const hasUnresolvedMutationFence = useCallback(
@@ -1368,6 +1423,8 @@ export function useEditorMutationProtection({ core }: UseEditorMutationProtectio
     settleFileMutationExecution,
     endFileMutationExecution,
     recordHostUnresolvedFileMutation,
+    getHostRetainedUnresolvedMutations,
+    resolveHostRetainedUnresolvedMutations,
     hasUnresolvedMutationFence,
   };
 }
