@@ -6120,7 +6120,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ubgops-audit"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "serde",
@@ -6131,7 +6131,7 @@ dependencies = [
 
 [[package]]
 name = "ubgops-core"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6158,7 +6158,7 @@ dependencies = [
 
 [[package]]
 name = "ubgops-desktop"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -6185,7 +6185,7 @@ dependencies = [
 
 [[package]]
 name = "ubgops-discovery"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6200,7 +6200,7 @@ dependencies = [
 
 [[package]]
 name = "ubgops-model"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6210,7 +6210,7 @@ dependencies = [
 
 [[package]]
 name = "ubgops-operations"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "tokio",
@@ -6221,7 +6221,7 @@ dependencies = [
 
 [[package]]
 name = "ubgops-remote-operations"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "tokio",
@@ -6232,7 +6232,7 @@ dependencies = [
 
 [[package]]
 name = "ubgops-secrets"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "getrandom 0.4.4",
@@ -6249,7 +6249,7 @@ dependencies = [
 
 [[package]]
 name = "ubgops-sftp"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6267,7 +6267,7 @@ dependencies = [
 
 [[package]]
 name = "ubgops-ssh"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6293,7 +6293,7 @@ dependencies = [
 
 [[package]]
 name = "ubgops-terminal"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
