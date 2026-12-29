@@ -9,7 +9,7 @@ publish = false
 async-trait.workspace = true
 chrono.workspace = true
 ubgops-model.workspace = true
-russh-sftp = "=3.0.0"
+russh-sftp = "=4.0.0"
 serde.workspace = true
 sha2 = "0.10"
 tokio = { workspace = true, features = ["fs"] }
