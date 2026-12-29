@@ -96,7 +96,9 @@ export function FilesRowContextMenu({
             onClick={() => {
               const target = menu.entry;
               const targetPaths = selected.has(target.path)
-                ? selectedEntries.filter((e) => e.kind === 'file').map((e) => e.path)
+                ? selectedEntries
+                    .filter((e) => e.kind === 'file' || e.kind === 'directory')
+                    .map((e) => e.path)
                 : [target.path];
               onClose();
               onDownload(targetPaths.length > 0 ? targetPaths : [target.path]);

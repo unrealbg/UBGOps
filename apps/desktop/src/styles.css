@@ -3189,6 +3189,7 @@ input[type='checkbox'] {
 }
 
 .files-table-wrap {
+  position: relative;
   flex: 1 1 0;
   min-height: 0;
   overflow: auto;
@@ -3197,6 +3198,96 @@ input[type='checkbox'] {
   background: linear-gradient(180deg, rgba(18, 35, 56, 0.92) 0%, rgba(14, 27, 45, 0.96) 100%);
   box-shadow: var(--shadow-sm);
   margin-top: 8px;
+}
+
+.files-table-wrap--selecting {
+  user-select: none;
+}
+
+.files-selection-marquee {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  border: 1px solid rgba(34, 211, 238, 0.85);
+  border-radius: 2px;
+  background: rgba(34, 211, 238, 0.16);
+}
+
+.files-retained-summary {
+  line-height: 1.4;
+}
+
+.files-unresolved-list {
+  display: grid;
+  max-height: 300px;
+  gap: 8px;
+  overflow: auto;
+  margin: 12px 0;
+}
+
+.files-unresolved-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  background: rgba(12, 24, 40, 0.72);
+  cursor: pointer;
+}
+
+.files-unresolved-item input[type='checkbox'] {
+  margin-top: 3px;
+}
+
+.files-unresolved-item-body {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 4px;
+}
+
+.files-unresolved-item-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
+.files-unresolved-path {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.files-unresolved-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.files-unresolved-reason {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.files-unresolved-meta {
+  color: var(--subtle);
+  font-size: 10px;
+}
+
+.files-unresolved-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 4px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
 }
 
 .files-table {
@@ -3252,6 +3343,10 @@ input[type='checkbox'] {
 
 .files-table tr.is-selected {
   background: rgba(34, 211, 238, 0.14);
+}
+
+.files-table tbody tr.is-selected:hover td {
+  background: rgba(34, 211, 238, 0.18);
 }
 
 .service-actions {
@@ -3541,6 +3636,7 @@ input[type='checkbox'] {
 }
 
 .terminal-workspace {
+  position: relative;
   display: flex;
   flex: 1;
   min-width: 0;
@@ -3675,6 +3771,49 @@ input[type='checkbox'] {
   background: var(--bg-terminal);
   box-shadow: inset 0 2px 0 var(--accent);
   font-weight: 600;
+}
+
+.terminal-tab--ended {
+  color: var(--subtle);
+  opacity: 0.78;
+}
+
+.terminal-tab--ended:hover {
+  opacity: 0.95;
+}
+
+.terminal-tab--active.terminal-tab--ended {
+  box-shadow: inset 0 2px 0 var(--subtle);
+  opacity: 0.9;
+}
+
+.terminal-tab--active.terminal-tab--failed {
+  box-shadow: inset 0 2px 0 var(--danger);
+}
+
+.terminal-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-tab-status {
+  flex: 0 0 auto;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  padding: 1px 6px;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: rgba(91, 114, 140, 0.18);
+}
+
+.terminal-tab--failed .terminal-tab-status {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.16);
 }
 
 .terminal-tab:focus-visible,
@@ -3831,19 +3970,23 @@ input[type='checkbox'] {
   scrollbar-width: thin;
 }
 
+.terminal-canvas--ended {
+  opacity: 0.74;
+}
+
 .terminal-ended {
   position: absolute;
   z-index: 2;
   right: 22px;
   bottom: 20px;
   display: grid;
-  max-width: 360px;
+  max-width: 380px;
   gap: 6px;
-  border: 1px solid var(--border);
+  border: 1px solid rgba(251, 191, 36, 0.35);
   border-radius: var(--radius);
   padding: 14px 16px;
   color: var(--muted);
-  background: rgba(13, 25, 43, 0.94);
+  background: rgba(13, 25, 43, 0.96);
   box-shadow: var(--shadow-md);
   font-size: 11px;
 }
@@ -3851,6 +3994,11 @@ input[type='checkbox'] {
 .terminal-ended strong {
   color: var(--text);
   font-size: 12px;
+}
+
+.terminal-ended-note {
+  color: var(--subtle);
+  font-size: 11px;
 }
 
 .terminal-ended button {
@@ -3862,6 +4010,10 @@ input[type='checkbox'] {
   color: var(--accent);
   background: var(--accent-dim);
   font-weight: 600;
+}
+
+.terminal-tab-context-menu {
+  z-index: 12;
 }
 
 .terminal-context-menu {

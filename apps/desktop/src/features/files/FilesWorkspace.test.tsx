@@ -2932,4 +2932,196 @@ describe('Files workspace boundaries', () => {
     );
     await waitFor(() => expect(filesApi.open).toHaveBeenCalledWith(otherHost.id));
   });
+
+  it('SFTP-03: shows retained unresolved mutation diagnostics and requires confirmation to resolve and clear', async () => {
+    const subDirListing: DirectoryListing = {
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      path: '/data/www/admin/wwwroot',
+      partial: false,
+      entryCap: 5000,
+      entries: [
+        {
+          name: '_framework',
+          displayName: '_framework',
+          path: '/data/www/admin/wwwroot/_framework',
+          kind: 'directory',
+          sizeBytes: null,
+          modifiedAt: null,
+          permissions: '0755',
+          uid: 1000,
+          gid: 1000,
+        },
+      ],
+    };
+    vi.mocked(filesApi.list).mockImplementation(async () => subDirListing);
+    vi.mocked(filesApi.planDelete).mockResolvedValue({
+      id: 'plan-del-fw',
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      kind: 'delete',
+      risk: 'destructive',
+      conflictPolicy: null,
+      items: [{ sourceDisplay: '_framework', destinationDisplay: 'Permanent deletion', sizeBytes: null }],
+      expiresAt: '2026-10-01T20:00:00Z',
+    });
+
+    let registryRef!: ReturnType<typeof useReadOnlyEditor>;
+    function Probe() {
+      registryRef = useReadOnlyEditor();
+      return null;
+    }
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ReadOnlyEditorProvider>
+          <Probe />
+          <FilesWorkspace host={host} visible onShowOverview={vi.fn()} />
+        </ReadOnlyEditorProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole('button', { name: '_framework' });
+
+    act(() => {
+      registryRef.recordHostUnresolvedFileMutation(
+        { hostId: host.id, hostSessionId: 'old-hs', id: 'old-sftp' },
+        'plan-old',
+        '/data/www/admin/wwwroot',
+        undefined,
+        'The remove-directory reply was lost.',
+        'delete',
+      );
+    });
+
+    const banner = await screen.findByTestId('files-retained-mutations-notice');
+    expect(banner).toHaveAttribute('role', 'status');
+    expect(banner).toHaveTextContent('/data/www/admin/wwwroot');
+    expect(banner).toHaveTextContent(/delete/i);
+    expect(banner).toHaveTextContent(/earlier session/i);
+
+    // Attempting delete is blocked with Resolve / Clear action.
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Select _framework' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    const errorAlert = await screen.findByRole('alert');
+    expect(errorAlert).toHaveTextContent(/retained unresolved mutation/i);
+    await userEvent.click(within(errorAlert).getByRole('button', { name: 'Resolve / Clear…' }));
+
+    const modal = await screen.findByRole('dialog', { name: 'Resolve retained unresolved mutations' });
+    const resolveButton = within(modal).getByRole('button', { name: 'Resolve & clear' });
+    expect(resolveButton).toBeDisabled();
+    expect(modal).toHaveTextContent('/data/www/admin/wwwroot');
+    expect(modal).toHaveTextContent('Delete');
+    expect(modal).toHaveTextContent('Earlier session');
+    expect(modal).toHaveTextContent('Outcome unknown');
+
+    await userEvent.click(
+      within(modal).getByRole('checkbox', {
+        name: /I have checked the remote server state/i,
+      }),
+    );
+    expect(resolveButton).toBeEnabled();
+    await userEvent.click(resolveButton);
+
+    await waitFor(() =>
+      expect(screen.queryByTestId('files-retained-mutations-notice')).not.toBeInTheDocument(),
+    );
+    expect(registryRef.getHostRetainedUnresolvedMutations(host.id).entries).toHaveLength(0);
+
+    // Delete can now proceed to approval dialog.
+    await userEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await screen.findByRole('dialog', { name: 'Approve file operation' });
+  });
+
+  it('SFTP-05: supports Windows-style Shift range, Ctrl/Meta toggle, Ctrl+A, Escape clear, and marquee selection excluding ..', async () => {
+    const multiListing: DirectoryListing = {
+      hostId: host.id,
+      hostSessionId: session.hostSessionId,
+      sftpSessionId: session.id,
+      path: '/home/test/sub',
+      partial: false,
+      entryCap: 5000,
+      entries: [
+        { name: 'alpha.txt', displayName: 'alpha.txt', path: '/home/test/sub/alpha.txt', kind: 'file', sizeBytes: '10', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+        { name: 'beta.txt', displayName: 'beta.txt', path: '/home/test/sub/beta.txt', kind: 'file', sizeBytes: '20', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+        { name: 'gamma.txt', displayName: 'gamma.txt', path: '/home/test/sub/gamma.txt', kind: 'file', sizeBytes: '30', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+        { name: 'delta.txt', displayName: 'delta.txt', path: '/home/test/sub/delta.txt', kind: 'file', sizeBytes: '40', modifiedAt: null, permissions: '0644', uid: 1000, gid: 1000 },
+      ],
+    };
+    vi.mocked(filesApi.list).mockResolvedValue(multiListing);
+    renderFiles();
+
+    const alphaBtn = await screen.findByRole('button', { name: 'alpha.txt' });
+    const betaBtn = screen.getByRole('button', { name: 'beta.txt' });
+    const gammaBtn = screen.getByRole('button', { name: 'gamma.txt' });
+    const deltaBtn = screen.getByRole('button', { name: 'delta.txt' });
+
+    const cb = (name: string) => screen.getByRole('checkbox', { name: `Select ${name}` });
+
+    // Alphabetical sort order is alpha.txt, beta.txt, delta.txt, gamma.txt.
+    // Plain click selects single row and sets anchor.
+    fireEvent.click(alphaBtn);
+    expect(cb('alpha.txt')).toBeChecked();
+    expect(cb('beta.txt')).not.toBeChecked();
+
+    // Shift+Click selects inclusive range alpha..delta.
+    fireEvent.click(deltaBtn, { shiftKey: true });
+    expect(cb('alpha.txt')).toBeChecked();
+    expect(cb('beta.txt')).toBeChecked();
+    expect(cb('delta.txt')).toBeChecked();
+    expect(cb('gamma.txt')).not.toBeChecked();
+
+    // Ctrl+Click toggles gamma on without clearing existing selection.
+    fireEvent.click(gammaBtn, { ctrlKey: true });
+    expect(cb('alpha.txt')).toBeChecked();
+    expect(cb('gamma.txt')).toBeChecked();
+
+    // Meta+Click toggles beta off.
+    fireEvent.click(betaBtn, { metaKey: true });
+    expect(cb('beta.txt')).not.toBeChecked();
+    expect(cb('delta.txt')).toBeChecked();
+    expect(cb('gamma.txt')).toBeChecked();
+
+    // Escape clears selection.
+    const workspace = screen.getByRole('region', { name: `Files on ${host.displayName}` });
+    fireEvent.keyDown(workspace, { key: 'Escape' });
+    expect(cb('alpha.txt')).not.toBeChecked();
+    expect(cb('delta.txt')).not.toBeChecked();
+    expect(cb('gamma.txt')).not.toBeChecked();
+
+    // Ctrl+A selects all entries excluding '..'.
+    fireEvent.keyDown(workspace, { key: 'a', ctrlKey: true });
+    expect(cb('alpha.txt')).toBeChecked();
+    expect(cb('beta.txt')).toBeChecked();
+    expect(cb('delta.txt')).toBeChecked();
+    expect(cb('gamma.txt')).toBeChecked();
+    expect(screen.getByRole('button', { name: 'Parent directory (..)' }).closest('tr')).not.toHaveClass(
+      'is-selected',
+    );
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled();
+
+    // Rubber-band drag on empty space inside table wrapper selects intersected rows only.
+    const wrap = workspace.querySelector('.files-table-wrap') as HTMLDivElement;
+    const alphaRow = alphaBtn.closest('tr')!;
+    const betaRow = betaBtn.closest('tr')!;
+    const deltaRow = deltaBtn.closest('tr')!;
+    const gammaRow = gammaBtn.closest('tr')!;
+    vi.spyOn(wrap, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 500, 400));
+    vi.spyOn(alphaRow, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 40, 400, 30));
+    vi.spyOn(betaRow, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 75, 400, 30));
+    vi.spyOn(deltaRow, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 110, 400, 30));
+    vi.spyOn(gammaRow, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 145, 400, 30));
+
+    fireEvent.pointerDown(wrap, { button: 0, clientX: 20, clientY: 60 });
+    fireEvent.pointerMove(window, { clientX: 200, clientY: 120 });
+    expect(screen.getByTestId('files-selection-marquee')).toBeVisible();
+    fireEvent.pointerUp(window, { clientX: 200, clientY: 120 });
+    expect(cb('alpha.txt')).toBeChecked();
+    expect(cb('beta.txt')).toBeChecked();
+    expect(cb('delta.txt')).toBeChecked();
+    expect(cb('gamma.txt')).not.toBeChecked();
+  });
 });

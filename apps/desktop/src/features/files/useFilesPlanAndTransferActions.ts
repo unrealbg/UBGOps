@@ -84,6 +84,7 @@ export interface UseFilesPlanAndTransferActionsParams {
   setError: Dispatch<SetStateAction<string | null>>;
   setAuditWarning: (message: string | null) => void;
   setBlockedByMonacoEditor: Dispatch<SetStateAction<boolean>>;
+  setBlockedByRetainedMutation: Dispatch<SetStateAction<boolean>>;
   setSelected: Dispatch<SetStateAction<Set<string>>>;
   setCreatedFileNotice: Dispatch<SetStateAction<CreatedFileNoticeState | null>>;
   setTransfers: Dispatch<SetStateAction<TransferJob[]>>;
@@ -145,6 +146,7 @@ export function useFilesPlanAndTransferActions({
   setError,
   setAuditWarning,
   setBlockedByMonacoEditor,
+  setBlockedByRetainedMutation,
   setSelected,
   setCreatedFileNotice,
   setTransfers,
@@ -672,6 +674,7 @@ export function useFilesPlanAndTransferActions({
     let generation = approvalGeneration.current;
     setError(null);
     setBlockedByMonacoEditor(false);
+    setBlockedByRetainedMutation(false);
     const next: FileOperationPlan[] = [];
     const planTargets: Array<{ plan: FileOperationPlan; target: FileMutationTarget }> = [];
     beginPlanningFileOp();
@@ -691,6 +694,7 @@ export function useFilesPlanAndTransferActions({
       });
       if (protection.blocked) {
         setBlockedByMonacoEditor(protection.hasMonacoBlocker);
+        setBlockedByRetainedMutation(protection.hasRetainedUnresolvedBlocker);
         setError(protection.blockingReasons.join(' '));
         return;
       }
@@ -716,6 +720,7 @@ export function useFilesPlanAndTransferActions({
         if (postPlanProtection.blocked) {
           discardStale(session, next);
           setBlockedByMonacoEditor(postPlanProtection.hasMonacoBlocker);
+          setBlockedByRetainedMutation(postPlanProtection.hasRetainedUnresolvedBlocker);
           setError(postPlanProtection.blockingReasons.join(' '));
           return;
         }
@@ -730,6 +735,7 @@ export function useFilesPlanAndTransferActions({
       if (session) discardStale(session, next);
       if (session && isCurrent(session, generation)) {
         setBlockedByMonacoEditor(false);
+        setBlockedByRetainedMutation(false);
         setError(applicationError(reason).message);
       }
     } finally {
@@ -740,6 +746,7 @@ export function useFilesPlanAndTransferActions({
   async function prepareEntryDialog() {
     setError(null);
     setBlockedByMonacoEditor(false);
+    setBlockedByRetainedMutation(false);
     let session: SftpSessionInfo | null = null;
     let generation = approvalGeneration.current;
     let createdRenamePlan: FileOperationPlan | null = null;
@@ -766,6 +773,7 @@ export function useFilesPlanAndTransferActions({
         if (protection.blocked) {
           if (isCurrent(session, generation)) closeEntryDialog();
           setBlockedByMonacoEditor(protection.hasMonacoBlocker);
+          setBlockedByRetainedMutation(protection.hasRetainedUnresolvedBlocker);
           setError(protection.blockingReasons.join(' '));
           return;
         }
@@ -786,6 +794,7 @@ export function useFilesPlanAndTransferActions({
           discardStale(session, [plan]);
           if (isCurrent(session, generation)) closeEntryDialog();
           setBlockedByMonacoEditor(postPlanProtection.hasMonacoBlocker);
+          setBlockedByRetainedMutation(postPlanProtection.hasRetainedUnresolvedBlocker);
           setError(postPlanProtection.blockingReasons.join(' '));
           return;
         }
@@ -893,6 +902,7 @@ export function useFilesPlanAndTransferActions({
           if (revalidation.blocked) {
             discardStale(pending.session, remainingPlans);
             setBlockedByMonacoEditor(revalidation.hasMonacoBlocker);
+            setBlockedByRetainedMutation(revalidation.hasRetainedUnresolvedBlocker);
             setError(
               completedTargets.length > 0
                 ? `${formatCompletedPrefix()}stopped before "${canonicalDisplayPath(stepTargets[0]!.sourcePath)}" and discarded remaining unexecuted plan${remainingPlans.length === 1 ? '' : 's'}: ${revalidation.blockingReasons.join(' ')}`
@@ -967,11 +977,16 @@ export function useFilesPlanAndTransferActions({
             discardStale(pending.session, pending.plans.slice(index + 1));
             if (isCurrent(pending.session, pending.generation)) {
               setBlockedByMonacoEditor(false);
+              setBlockedByRetainedMutation(outcome === 'unestablished');
+              const displayPath = canonicalDisplayPath(targetForReservation.sourcePath);
+              const detailMessage = appErr.message.includes(displayPath)
+                ? appErr.message
+                : `${operation === 'delete' ? 'Delete' : 'Rename'} "${displayPath}" failed: ${appErr.message}`;
               const suffix =
                 pending.plans.length - 1 > index
                   ? ` Remaining unexecuted plan${pending.plans.length - 1 - index === 1 ? '' : 's'} discarded without automatic replay.`
                   : '';
-              setError(`${formatCompletedPrefix()}${appErr.message}${suffix}`);
+              setError(`${formatCompletedPrefix()}${detailMessage}${suffix}`);
             }
             if (completedTargets.length > 0 && listing && isCurrent(liveSession, pending.generation)) {
               await loadDirectory(liveSession, listing.path, { type: 'history', preserveError: true });

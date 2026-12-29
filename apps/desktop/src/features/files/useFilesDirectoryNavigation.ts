@@ -45,6 +45,7 @@ export interface UseFilesDirectoryNavigationParams {
   readonly setBreadcrumbMenuOpen: (next: boolean) => void;
   readonly reportFilesGuardNow: (forcedActive?: boolean) => void;
   readonly onDirectorySnapshotChange?: FilesWorkspaceProps['onDirectorySnapshotChange'];
+  readonly hasOpenMenuRef?: MutableRefObject<boolean>;
 }
 
 export function useFilesDirectoryNavigation({
@@ -66,6 +67,7 @@ export function useFilesDirectoryNavigation({
   setBreadcrumbMenuOpen,
   reportFilesGuardNow,
   onDirectorySnapshotChange,
+  hasOpenMenuRef,
 }: UseFilesDirectoryNavigationParams) {
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [address, setAddress] = useState('');
@@ -74,6 +76,7 @@ export function useFilesDirectoryNavigation({
   const historyRef = useRef<string[]>([]);
   const historyIndexRef = useRef(-1);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const selectionAnchorRef = useRef<string | null>(null);
   const [filter, setFilter] = useState('');
   const [filterOpen, setFilterOpen] = useState(true);
   const [showHidden, setShowHidden] = useState(false);
@@ -165,6 +168,9 @@ export function useFilesDirectoryNavigation({
             setAddress(result.path);
           }
           const presentPaths = new Set(result.entries.map((entry) => entry.path));
+          if (selectionAnchorRef.current && !presentPaths.has(selectionAnchorRef.current)) {
+            selectionAnchorRef.current = null;
+          }
           setSelected((current) => {
             if (current.size === 0) return current;
             const next = new Set<string>();
@@ -174,6 +180,7 @@ export function useFilesDirectoryNavigation({
             return next.size === current.size ? current : next;
           });
         } else {
+          selectionAnchorRef.current = null;
           setAddress(result.path);
           setSelected(new Set());
           setBreadcrumbMenuOpen(false);
@@ -308,6 +315,7 @@ export function useFilesDirectoryNavigation({
 
   const selectedEntries = (listing?.entries ?? []).filter((entry) => selected.has(entry.path));
   const toggle = useCallback((path: string, checked: boolean) => {
+    selectionAnchorRef.current = path;
     setSelected((current) => {
       const next = new Set(current);
       if (checked) next.add(path);
@@ -315,6 +323,89 @@ export function useFilesDirectoryNavigation({
       return next;
     });
   }, []);
+
+  const selectEntry = useCallback(
+    (
+      path: string,
+      options?: {
+        shiftKey?: boolean;
+        ctrlKey?: boolean;
+        metaKey?: boolean;
+        fromCheckbox?: boolean;
+      },
+    ) => {
+      const clickedIndex = entries.findIndex((entry) => entry.path === path);
+      if (clickedIndex === -1) return;
+      if (options?.shiftKey) {
+        const additive = Boolean(options.ctrlKey || options.metaKey);
+        setSelected((current) => {
+          let anchorPath = selectionAnchorRef.current;
+          let anchorIndex = anchorPath
+            ? entries.findIndex((entry) => entry.path === anchorPath)
+            : -1;
+          if (anchorIndex === -1) {
+            const firstSelected = entries.find((entry) => current.has(entry.path));
+            if (firstSelected) {
+              anchorPath = firstSelected.path;
+              anchorIndex = entries.findIndex((entry) => entry.path === anchorPath);
+            } else {
+              anchorPath = path;
+              anchorIndex = clickedIndex;
+            }
+          }
+          selectionAnchorRef.current = anchorPath;
+          const start = Math.min(anchorIndex, clickedIndex);
+          const end = Math.max(anchorIndex, clickedIndex);
+          const next = additive ? new Set(current) : new Set<string>();
+          for (let index = start; index <= end; index += 1) {
+            const item = entries[index];
+            if (item) next.add(item.path);
+          }
+          return next;
+        });
+        return;
+      }
+      if (options?.ctrlKey || options?.metaKey || options?.fromCheckbox) {
+        selectionAnchorRef.current = path;
+        setSelected((current) => {
+          const next = new Set(current);
+          if (next.has(path)) next.delete(path);
+          else next.add(path);
+          return next;
+        });
+        return;
+      }
+      selectionAnchorRef.current = path;
+      setSelected(new Set([path]));
+    },
+    [entries],
+  );
+
+  const selectAllVisible = useCallback(() => {
+    const next = new Set(entries.map((entry) => entry.path));
+    if (
+      !selectionAnchorRef.current ||
+      !entries.some((entry) => entry.path === selectionAnchorRef.current)
+    ) {
+      selectionAnchorRef.current = entries[0]?.path ?? null;
+    }
+    setSelected(next);
+  }, [entries]);
+
+  const clearSelection = useCallback(() => {
+    selectionAnchorRef.current = null;
+    setSelected((current) => (current.size === 0 ? current : new Set()));
+  }, []);
+
+  const setSelectedWithAnchor = useCallback(
+    (next: Set<string>, anchor?: string | null) => {
+      if (anchor !== undefined) {
+        selectionAnchorRef.current = anchor;
+      }
+      setSelected(next);
+    },
+    [],
+  );
 
   const currentPath = listing?.path ?? null;
   const parentPath = currentPath ? parentRemotePath(currentPath) : null;
@@ -367,8 +458,21 @@ export function useFilesDirectoryNavigation({
 
   const handleWorkspaceKeyDown = useCallback((event: KeyboardEvent<HTMLElement>) => {
     if (hasEditor || !sftp) return;
+    if (document.querySelector('dialog[open]')) return;
     const target = event.target;
     if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"], .monaco-editor, .readonly-editor-panel')) {
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'a') {
+      event.preventDefault();
+      selectAllVisible();
+      return;
+    }
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key === 'Escape') {
+      if (!event.defaultPrevented && !hasOpenMenuRef?.current && selected.size > 0) {
+        event.preventDefault();
+        clearSelection();
+      }
       return;
     }
     if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
@@ -376,7 +480,7 @@ export function useFilesDirectoryNavigation({
       else if (event.key === 'ArrowRight' && canGoForward) { event.preventDefault(); visitHistory(historyIndex + 1); }
       else if (event.key === 'ArrowUp' && canGoParent) { event.preventDefault(); up(); }
     }
-  }, [canGoBack, canGoForward, canGoParent, hasEditor, historyIndex, sftp, up, visitHistory]);
+  }, [canGoBack, canGoForward, canGoParent, clearSelection, hasEditor, hasOpenMenuRef, historyIndex, selectAllVisible, selected.size, sftp, up, visitHistory]);
 
   useEffect(() => {
     onDirectorySnapshotChange?.({ currentPath, files: availableViewerFiles });
@@ -415,6 +519,10 @@ export function useFilesDirectoryNavigation({
     canGoParent,
     canRefresh,
     toggle,
+    selectEntry,
+    selectAllVisible,
+    clearSelection,
+    setSelectedWithAnchor,
     loadDirectory,
     triggerCoalescedRefresh,
     triggerCoalescedRefreshRef: coalesced.triggerCoalescedRefreshRef,

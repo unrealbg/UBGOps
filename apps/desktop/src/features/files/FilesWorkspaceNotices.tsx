@@ -1,6 +1,7 @@
 import type { RemoteEntry, SftpSessionInfo } from '@ubgops/protocol';
 import { Button, Notice } from '@ubgops/ui';
 import { canonicalDisplayPath } from '../editor/editorLifecycle';
+import type { HostRetainedUnresolvedState } from '../editor/ReadOnlyEditorRegistry';
 import type {
   BinaryOpenPrompt,
   CopyStatusState,
@@ -20,6 +21,8 @@ export interface FilesWorkspaceNoticesProps {
   coordinatorSftpError: string | null;
   displayedError: string | null;
   blockedByMonacoEditor: boolean;
+  blockedByRetainedMutation: boolean;
+  retainedUnresolved: HostRetainedUnresolvedState;
   hasEditor: boolean;
   editorHoisted: boolean;
   canMutate: boolean;
@@ -31,6 +34,7 @@ export interface FilesWorkspaceNoticesProps {
   onShowOverview: () => void;
   onRetryOpenSftp: () => void;
   onRevealEditor: () => void;
+  onOpenUnresolvedModal: () => void;
   onDismissError: () => void;
   onRetryRefresh: (path: string) => void;
   onDismissRefreshError: () => void;
@@ -54,6 +58,8 @@ export function FilesWorkspaceNotices({
   coordinatorSftpError,
   displayedError,
   blockedByMonacoEditor,
+  blockedByRetainedMutation,
+  retainedUnresolved,
   hasEditor,
   canMutate,
   refreshError,
@@ -64,6 +70,7 @@ export function FilesWorkspaceNotices({
   onShowOverview,
   onRetryOpenSftp,
   onRevealEditor,
+  onOpenUnresolvedModal,
   onDismissError,
   onRetryRefresh,
   onDismissRefreshError,
@@ -75,6 +82,25 @@ export function FilesWorkspaceNotices({
   onOpenCreatedFile,
   onDismissCreatedFile,
 }: FilesWorkspaceNoticesProps) {
+  const hasRetainedUnresolved =
+    retainedUnresolved.entries.length > 0 || retainedUnresolved.overflowed;
+  const firstRetained = retainedUnresolved.entries[0] ?? null;
+  const firstRetainedOp =
+    firstRetained?.operation === 'delete'
+      ? 'delete'
+      : firstRetained?.operation === 'rename'
+        ? 'rename'
+        : firstRetained?.operation === 'editorSave' || firstRetained?.source === 'editorSave'
+          ? 'editor save'
+          : 'mutation';
+  const firstRetainedSessionState =
+    firstRetained && sftp
+      ? firstRetained.hostSessionId === sftp.hostSessionId &&
+        firstRetained.sftpSessionId === sftp.id
+        ? 'current session'
+        : 'earlier session'
+      : 'earlier session';
+
   return (
     <div
       className="files-notices"
@@ -106,6 +132,9 @@ export function FilesWorkspaceNotices({
         <Notice>
           {displayedError}
           <div className="notice-action">
+            {(blockedByRetainedMutation || hasRetainedUnresolved) && (
+              <Button onClick={onOpenUnresolvedModal}>Resolve / Clear…</Button>
+            )}
             {blockedByMonacoEditor && !hasEditor && (
               <Button onClick={onRevealEditor}>Show Editor</Button>
             )}
@@ -115,6 +144,40 @@ export function FilesWorkspaceNotices({
               </Button>
             )}
             <Button onClick={onDismissError}>Dismiss</Button>
+          </div>
+        </Notice>
+      )}
+      {hasRetainedUnresolved && (
+        <Notice tone="warning" role="status" data-testid="files-retained-mutations-notice">
+          <div className="files-retained-summary">
+            <strong>
+              {retainedUnresolved.entries.length === 1
+                ? '1 retained unresolved mutation'
+                : retainedUnresolved.entries.length > 1
+                  ? `${retainedUnresolved.entries.length} retained unresolved mutations`
+                  : 'Retained mutation protection overflow'}
+            </strong>
+            {firstRetained ? (
+              <span>
+                {' '}
+                Blocking <code>{canonicalDisplayPath(firstRetained.path)}</code> ({firstRetainedOp},{' '}
+                {firstRetainedSessionState}
+                {firstRetained.terminalOutcomeUnknown ? ', outcome unknown' : ''})
+                {retainedUnresolved.entries.length > 1
+                  ? ` and ${retainedUnresolved.entries.length - 1} more`
+                  : ''}
+                . Check the remote server before clearing.
+              </span>
+            ) : (
+              <span>
+                {' '}
+                {retainedUnresolved.overflowReason ??
+                  'Capacity limit reached on this host. Check the remote server before clearing.'}
+              </span>
+            )}
+          </div>
+          <div className="notice-action">
+            <Button onClick={onOpenUnresolvedModal}>Inspect &amp; resolve…</Button>
           </div>
         </Notice>
       )}

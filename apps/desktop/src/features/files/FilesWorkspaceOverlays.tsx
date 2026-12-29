@@ -1,7 +1,9 @@
-import type { ConflictPolicy, RemoteEntry } from '@ubgops/protocol';
+import type { ConflictPolicy, RemoteEntry, SftpSessionInfo } from '@ubgops/protocol';
 import { Icon } from '../../components/Icon';
+import type { HostRetainedUnresolvedState } from '../editor/ReadOnlyEditorRegistry';
 import { EntryDialogModal, FileApprovalModal } from './FileApprovalModal';
 import { FilesEmptyContextMenu, FilesRowContextMenu } from './FilesContextMenus';
+import { FilesUnresolvedMutationsModal } from './FilesUnresolvedMutationsModal';
 import { RemotePropertiesModal } from './RemotePropertiesModal';
 import type {
   Approval,
@@ -38,6 +40,11 @@ export interface FilesWorkspaceOverlaysProps {
   readonly propertiesPermReadOnlyReason: string | null;
   readonly propertiesPermEditable: boolean;
   readonly propertiesCurrentMode: number | null;
+  readonly unresolvedModalOpen: boolean;
+  readonly retainedUnresolved: HostRetainedUnresolvedState;
+  readonly currentSftp: SftpSessionInfo | null;
+  readonly onResolveUnresolved: (keys?: readonly string[]) => void;
+  readonly onCloseUnresolvedModal: () => void;
   readonly onChangeDialog: (next: EntryDialog) => void;
   readonly onCloseDialog: () => void;
   readonly onSubmitDialog: () => void;
@@ -92,6 +99,11 @@ export function FilesWorkspaceOverlays({
   propertiesPermReadOnlyReason,
   propertiesPermEditable,
   propertiesCurrentMode,
+  unresolvedModalOpen,
+  retainedUnresolved,
+  currentSftp,
+  onResolveUnresolved,
+  onCloseUnresolvedModal,
   onChangeDialog,
   onCloseDialog,
   onSubmitDialog,
@@ -183,6 +195,17 @@ export function FilesWorkspaceOverlays({
           </strong>
           {currentPath && <span className="mono">{currentPath}</span>}
         </div>
+      )}
+      {visible && unresolvedModalOpen && (
+        <FilesUnresolvedMutationsModal
+          hostDisplayName={hostDisplayName}
+          entries={retainedUnresolved.entries}
+          overflowed={retainedUnresolved.overflowed}
+          overflowReason={retainedUnresolved.overflowReason}
+          currentSftp={currentSftp}
+          onResolve={onResolveUnresolved}
+          onClose={onCloseUnresolvedModal}
+        />
       )}
       {visible && properties && (
         <RemotePropertiesModal

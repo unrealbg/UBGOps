@@ -24,6 +24,16 @@ type SearchRequest = {
   nonce: number;
 };
 
+function isTerminalSessionEnded(state: TerminalSession['state']): boolean {
+  return state === 'closed' || state === 'failed' || state === 'disconnected';
+}
+
+function terminalEndedStatusLabel(state: TerminalSession['state']): string {
+  if (state === 'failed') return 'Failed';
+  if (state === 'disconnected') return 'Disconnected';
+  return 'Closed';
+}
+
 export function TerminalWorkspace({
   host,
   visible,
@@ -95,6 +105,15 @@ export function TerminalWorkspace({
     });
   }, [controlledOnToggleSyntaxHighlighting]);
   const [menuRequest, setMenuRequest] = useState<{ sessionId: string; nonce: number } | null>(null);
+  const [clearRequest, setClearRequest] = useState<{ sessionId: string; nonce: number } | null>(null);
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    sessionId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const workspaceRef = useRef<HTMLElement | null>(null);
+  const tabButtonRefs = useRef(new Map<string, HTMLButtonElement | null>());
+  const tabMenuRef = useRef<HTMLDivElement | null>(null);
   const mutationRevisions = useRef(new Map<string, number>());
   const cwdBySessionRef = useRef(new Map<string, TerminalCwdSignal>());
   const onActiveWorkingDirectoryChangeRef = useRef(onActiveWorkingDirectoryChange);
@@ -242,6 +261,7 @@ export function TerminalWorkspace({
   async function closeTerminal(session: TerminalSession) {
     mutationRevisions.current.set(session.id, (mutationRevisions.current.get(session.id) ?? 0) + 1);
     setError(null);
+    setTabContextMenu((current) => (current?.sessionId === session.id ? null : current));
     try {
       await terminalApi.close(session);
       cwdBySessionRef.current.delete(session.id);
@@ -254,6 +274,51 @@ export function TerminalWorkspace({
       setError(applicationError(reason).message);
     }
   }
+
+  async function closeOtherTerminals(keepSession: TerminalSession) {
+    setTabContextMenu(null);
+    setActiveId(keepSession.id);
+    const others = sessions.filter((item) => item.id !== keepSession.id);
+    for (const other of others) {
+      await closeTerminal(other);
+    }
+  }
+
+  const tabMenuSession =
+    visible && tabContextMenu
+      ? (sessions.find((session) => session.id === tabContextMenu.sessionId) ?? null)
+      : null;
+  const tabMenuEnded = tabMenuSession ? isTerminalSessionEnded(tabMenuSession.state) : false;
+
+  useEffect(() => {
+    if (!tabMenuSession) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      const firstItem = tabMenuRef.current?.querySelector<HTMLButtonElement>(
+        '[role="menuitem"]:not(:disabled)',
+      );
+      firstItem?.focus();
+    });
+    const closeMenu = () => setTabContextMenu(null);
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      const targetTab = tabButtonRefs.current.get(tabMenuSession.id);
+      setTabContextMenu(null);
+      targetTab?.focus();
+    };
+    window.addEventListener('pointerdown', closeMenu);
+    window.addEventListener('blur', closeMenu);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      active = false;
+      window.removeEventListener('pointerdown', closeMenu);
+      window.removeEventListener('blur', closeMenu);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [tabMenuSession]);
 
   async function commitRename(session: TerminalSession) {
     const revision = (mutationRevisions.current.get(session.id) ?? 0) + 1;
@@ -309,13 +374,31 @@ export function TerminalWorkspace({
         ) : (
           <button
             key={session.id}
+            ref={(element) => {
+              if (element) tabButtonRefs.current.set(session.id, element);
+              else tabButtonRefs.current.delete(session.id);
+            }}
             role="tab"
             aria-selected={session.id === activeId}
-            className={`terminal-tab ${session.id === activeId ? 'terminal-tab--active' : ''}`}
+            className={`terminal-tab ${session.id === activeId ? 'terminal-tab--active' : ''} ${isTerminalSessionEnded(session.state) ? `terminal-tab--ended terminal-tab--${session.state}` : ''}`}
             onClick={() => setActiveId(session.id)}
             onDoubleClick={() => {
               setRenameValue(session.label);
               setRenamingId(session.id);
+            }}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              const bounds = workspaceRef.current?.getBoundingClientRect();
+              const relX = bounds ? event.clientX - bounds.left : event.clientX;
+              const relY = bounds ? event.clientY - bounds.top : event.clientY;
+              const maxW = bounds ? Math.max(8, bounds.width - 210) : relX;
+              const maxH = bounds ? Math.max(8, bounds.height - 240) : relY;
+              setTabContextMenu({
+                sessionId: session.id,
+                x: Math.min(Math.max(8, relX), maxW),
+                y: Math.min(Math.max(8, relY), maxH),
+              });
             }}
             onKeyDown={(event) => {
               if (event.key === 'ArrowLeft') selectRelative(-1);
@@ -323,7 +406,12 @@ export function TerminalWorkspace({
             }}
           >
             <span className={`terminal-state terminal-state--${session.state}`} aria-hidden="true" />
-            {session.label}
+            <span className="terminal-tab-label">{session.label}</span>
+            {isTerminalSessionEnded(session.state) && (
+              <span className="terminal-tab-status">
+                {terminalEndedStatusLabel(session.state)}
+              </span>
+            )}
           </button>
         ),
       )}
@@ -419,6 +507,7 @@ export function TerminalWorkspace({
 
   return (
     <section
+      ref={workspaceRef}
       className={`terminal-workspace ${embedded ? 'terminal-workspace--embedded' : ''} ${focused ? 'terminal-workspace--focused' : ''}`}
       aria-label={`${host.displayName} terminal workspace`}
     >
@@ -545,6 +634,7 @@ export function TerminalWorkspace({
               syntaxHighlighting={syntaxHighlighting}
               allowedHostnames={allowedHostnames}
               menuRequestNonce={menuRequest && menuRequest.sessionId === session.id ? menuRequest.nonce : 0}
+              clearRequestNonce={clearRequest && clearRequest.sessionId === session.id ? clearRequest.nonce : 0}
               onToggleAutoCopySelection={() => setAutoCopySelection((current) => !current)}
               onToggleRightClickPaste={() => setRightClickPaste((current) => !current)}
               onToggleSyntaxHighlighting={handleToggleSyntaxHighlighting}
@@ -556,6 +646,115 @@ export function TerminalWorkspace({
               onClose={() => void closeTerminal(session)}
             />
           ))}
+        </div>
+      )}
+      {tabMenuSession && tabContextMenu && (
+        <div
+          ref={tabMenuRef}
+          className="terminal-context-menu terminal-tab-context-menu"
+          role="menu"
+          aria-label={`Actions for ${tabMenuSession.label}`}
+          style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
+          onPointerDown={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            const items = Array.from(
+              tabMenuRef.current?.querySelectorAll<HTMLButtonElement>(
+                '[role="menuitem"]:not(:disabled)',
+              ) ?? [],
+            );
+            if (!items.length) return;
+            const currentIndex = items.findIndex((item) => item === document.activeElement);
+            if (event.key === 'ArrowDown') {
+              event.preventDefault();
+              items[(currentIndex + 1 + items.length) % items.length]?.focus();
+            } else if (event.key === 'ArrowUp') {
+              event.preventDefault();
+              items[(currentIndex - 1 + items.length) % items.length]?.focus();
+            } else if (event.key === 'Home') {
+              event.preventDefault();
+              items[0]?.focus();
+            } else if (event.key === 'End') {
+              event.preventDefault();
+              items[items.length - 1]?.focus();
+            }
+          }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = tabMenuSession;
+              setTabContextMenu(null);
+              setActiveId(target.id);
+              setSearchOpen(true);
+            }}
+          >
+            Search
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = tabMenuSession;
+              setTabContextMenu(null);
+              setRenameValue(target.label);
+              setRenamingId(target.id);
+            }}
+          >
+            Rename
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={tabMenuEnded}
+            onClick={() => {
+              const target = tabMenuSession;
+              setTabContextMenu(null);
+              setActiveId(target.id);
+              setClearRequest((prev) => ({
+                sessionId: target.id,
+                nonce: (prev?.nonce ?? 0) + 1,
+              }));
+            }}
+          >
+            Clear buffer
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!connected || opening}
+            onClick={() => {
+              setTabContextMenu(null);
+              void openTerminal(true);
+            }}
+          >
+            New terminal
+          </button>
+          <div className="terminal-context-divider" role="separator" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = tabMenuSession;
+              setTabContextMenu(null);
+              void closeTerminal(target);
+            }}
+          >
+            Close
+          </button>
+          {sessions.length > 1 && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = tabMenuSession;
+                setTabContextMenu(null);
+                void closeOtherTerminals(target);
+              }}
+            >
+              Close other tabs
+            </button>
+          )}
         </div>
       )}
       <div className="terminal-shortcuts" aria-label="Terminal shortcut help">

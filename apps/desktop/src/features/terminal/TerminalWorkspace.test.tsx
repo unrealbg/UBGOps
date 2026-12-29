@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   readText: vi.fn(),
   writeText: vi.fn(),
   refresh: vi.fn(),
+  writeln: vi.fn(),
   selectionAvailable: false,
   bracketedPasteMode: false,
   xtermWrites: [] as Uint8Array[],
@@ -151,6 +152,9 @@ vi.mock('@xterm/xterm', () => ({
       mocks.xtermWrites.push(data.slice());
       mocks.xtermWriteCallbacks.push(callback);
     }
+    writeln(data: string) {
+      mocks.writeln(data);
+    }
     focus() {
       mocks.focus();
       this.textarea?.focus();
@@ -237,6 +241,7 @@ beforeEach(() => {
   mocks.readText.mockReset().mockResolvedValue('[clipboard]');
   mocks.writeText.mockReset().mockResolvedValue(undefined);
   mocks.refresh.mockReset();
+  mocks.writeln.mockReset();
   mocks.selectionAvailable = false;
   mocks.bracketedPasteMode = false;
   mocks.xtermWrites.length = 0;
@@ -1076,5 +1081,82 @@ describe('TerminalWorkspace', () => {
       'aria-checked',
       'false',
     );
+  });
+
+  test('TERM-01: marks closed/disconnected sessions in tab header, buffer, and card and recovers with Open new terminal', async () => {
+    const user = userEvent.setup();
+    const ended = terminal('host-a', 'term-ended', 'Terminal 1', 'closed');
+    mocks.sessions.set('host-a', [ended]);
+    render(<TerminalWorkspace host={host('host-a', 'Alpha')} visible onShowOverview={() => {}} />);
+
+    const tab = await screen.findByRole('tab', { name: /Terminal 1/i });
+    expect(tab).toHaveClass('terminal-tab--ended', 'terminal-tab--closed');
+    expect(within(tab).getByText('Closed')).toBeVisible();
+
+    expect(mocks.writeln).toHaveBeenCalledTimes(1);
+    expect(mocks.writeln).toHaveBeenCalledWith(
+      expect.stringContaining('[Session ended — read-only]'),
+    );
+
+    const card = await screen.findByText('Connection lost');
+    expect(card).toBeVisible();
+    expect(screen.getByText(/Output remains read-only\. New commands cannot be run in this tab\./i)).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: 'Open new terminal' }));
+    await waitFor(() => expect(mocks.openCount).toBe(1));
+    await waitFor(() => expect(screen.getAllByRole('tab')).toHaveLength(2));
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs[1]).not.toHaveClass('terminal-tab--ended');
+  });
+
+  test('TERM-02: right-click context menu on terminal tabs supports active and closed tab actions and Escape dismissal', async () => {
+    const user = userEvent.setup();
+    const openTab = terminal('host-a', 'term-1', 'Terminal 1', 'open');
+    const closedTab = terminal('host-a', 'term-2', 'Terminal 2', 'disconnected');
+    mocks.sessions.set('host-a', [openTab, closedTab]);
+    mocks.poll.mockImplementation(() => new Promise(() => {}));
+
+    render(<TerminalWorkspace host={host('host-a', 'Alpha')} visible onShowOverview={() => {}} />);
+    const tab1 = await screen.findByRole('tab', { name: /Terminal 1/i });
+    const tab2 = screen.getByRole('tab', { name: /Terminal 2/i });
+
+    // Right-click active tab and dismiss on Escape.
+    fireEvent.contextMenu(tab1, { clientX: 50, clientY: 20 });
+    const menu1 = await screen.findByRole('menu', { name: 'Actions for Terminal 1' });
+    expect(within(menu1).getByRole('menuitem', { name: 'Search' })).toBeEnabled();
+    expect(within(menu1).getByRole('menuitem', { name: 'Rename' })).toBeEnabled();
+    expect(within(menu1).getByRole('menuitem', { name: 'Clear buffer' })).toBeEnabled();
+    expect(within(menu1).getByRole('menuitem', { name: 'New terminal' })).toBeEnabled();
+    expect(within(menu1).getByRole('menuitem', { name: 'Close' })).toBeEnabled();
+    expect(within(menu1).getByRole('menuitem', { name: 'Close other tabs' })).toBeEnabled();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    // Right-click active tab and clear buffer.
+    fireEvent.contextMenu(tab1, { clientX: 50, clientY: 20 });
+    await user.click(await screen.findByRole('menuitem', { name: 'Clear buffer' }));
+    await waitFor(() => expect(mocks.clear).toHaveBeenCalledTimes(1));
+
+    // Right-click closed tab: Clear buffer is disabled; Search & Close stay enabled.
+    fireEvent.contextMenu(tab2, { clientX: 180, clientY: 20 });
+    const menu2 = await screen.findByRole('menu', { name: 'Actions for Terminal 2' });
+    expect(within(menu2).getByRole('menuitem', { name: 'Search' })).toBeEnabled();
+    expect(within(menu2).getByRole('menuitem', { name: 'Clear buffer' })).toBeDisabled();
+    expect(within(menu2).getByRole('menuitem', { name: 'Close' })).toBeEnabled();
+
+    // Outside click dismisses.
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    // Close other tabs leaves only Terminal 1 and hides "Close other tabs".
+    fireEvent.contextMenu(tab1, { clientX: 50, clientY: 20 });
+    await user.click(await screen.findByRole('menuitem', { name: 'Close other tabs' }));
+    await waitFor(() => expect(mocks.close).toHaveBeenCalledWith(closedTab));
+    await waitFor(() => expect(screen.queryByRole('tab', { name: /Terminal 2/i })).toBeNull());
+
+    fireEvent.contextMenu(tab1, { clientX: 50, clientY: 20 });
+    const menuSingle = await screen.findByRole('menu', { name: 'Actions for Terminal 1' });
+    expect(within(menuSingle).queryByRole('menuitem', { name: 'Close other tabs' })).toBeNull();
   });
 });

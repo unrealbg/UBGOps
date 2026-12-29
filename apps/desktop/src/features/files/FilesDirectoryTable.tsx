@@ -1,4 +1,4 @@
-import type { MutableRefObject } from 'react';
+import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import type { RemoteEntry, SftpSessionInfo } from '@ubgops/protocol';
 import { Notice, Spinner } from '@ubgops/ui';
 import { FileTypeIcon } from '../../components/FileTypeIcon';
@@ -9,6 +9,22 @@ import type {
   FilesSortKey,
   RowContextMenuState,
 } from './filesWorkspaceTypes';
+
+export interface EntrySelectOptions {
+  readonly shiftKey?: boolean;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly fromCheckbox?: boolean;
+}
+
+interface MarqueeRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+const MARQUEE_DRAG_THRESHOLD_PX = 5;
 
 export interface FilesDirectoryTableProps {
   workspaceRef: MutableRefObject<HTMLElement | null>;
@@ -23,6 +39,7 @@ export interface FilesDirectoryTableProps {
   editorHoisted: boolean;
   hasEditor: boolean;
   canMutate: boolean;
+  dragHoverActive?: boolean;
   sort: FilesSortKey;
   descending: boolean;
   selected: ReadonlySet<string>;
@@ -30,8 +47,9 @@ export interface FilesDirectoryTableProps {
   emptyContextMenu: EmptyContextMenuState | null;
   onSetSort: (nextSort: FilesSortKey, nextDescending: boolean) => void;
   onUp: () => void;
-  onToggleEntry: (path: string, checked: boolean) => void;
-  onSetSelected: (next: Set<string>) => void;
+  onSelectEntry: (path: string, options?: EntrySelectOptions) => void;
+  onClearSelection: () => void;
+  onSetSelectedWithAnchor: (next: Set<string>, anchor?: string | null) => void;
   onEntryDoubleClick: (entry: RemoteEntry) => void;
   onSetRowContextMenu: (next: RowContextMenuState | null) => void;
   onSetEmptyContextMenu: (next: EmptyContextMenuState | null) => void;
@@ -53,6 +71,7 @@ export function FilesDirectoryTable({
   editorHoisted,
   hasEditor,
   canMutate,
+  dragHoverActive = false,
   sort,
   descending,
   selected,
@@ -60,8 +79,9 @@ export function FilesDirectoryTable({
   emptyContextMenu,
   onSetSort,
   onUp,
-  onToggleEntry,
-  onSetSelected,
+  onSelectEntry,
+  onClearSelection,
+  onSetSelectedWithAnchor,
   onEntryDoubleClick,
   onSetRowContextMenu,
   onSetEmptyContextMenu,
@@ -69,9 +89,125 @@ export function FilesDirectoryTable({
   onOpenInMonaco,
   onShowProperties,
 }: FilesDirectoryTableProps) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [marquee, setMarquee] = useState<MarqueeRect | null>(null);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (dragHoverActive && cleanupDragRef.current) {
+      cleanupDragRef.current();
+    }
+  }, [dragHoverActive]);
+
+  useEffect(
+    () => () => {
+      cleanupDragRef.current?.();
+    },
+    [],
+  );
+
+  function handleWrapPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (event.button !== 0 || dragHoverActive || loading) return;
+    const target = event.target;
+    if (
+      target instanceof HTMLElement &&
+      target.closest('button, input, a, thead, th, tr[data-entry-path], .files-parent-row, .notice')
+    ) {
+      return;
+    }
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+    cleanupDragRef.current?.();
+
+    const startClientX = event.clientX;
+    const startClientY = event.clientY;
+    const additive = event.ctrlKey || event.metaKey;
+    const initialSelected = new Set(selected);
+    let dragging = false;
+
+    const finish = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('blur', onPointerCancel);
+      window.removeEventListener('keydown', onKeyDown, true);
+      cleanupDragRef.current = null;
+      setMarquee(null);
+    };
+
+    const onPointerCancel = () => {
+      finish();
+    };
+
+    const onKeyDown = (keyEvent: globalThis.KeyboardEvent) => {
+      if (keyEvent.key === 'Escape' && dragging) {
+        keyEvent.preventDefault();
+        keyEvent.stopPropagation();
+        finish();
+      }
+    };
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startClientX;
+      const dy = moveEvent.clientY - startClientY;
+      if (!dragging) {
+        if (Math.hypot(dx, dy) < MARQUEE_DRAG_THRESHOLD_PX) return;
+        dragging = true;
+      }
+      const bounds = wrap.getBoundingClientRect();
+      const boxLeft = Math.min(startClientX, moveEvent.clientX);
+      const boxRight = Math.max(startClientX, moveEvent.clientX);
+      const boxTop = Math.min(startClientY, moveEvent.clientY);
+      const boxBottom = Math.max(startClientY, moveEvent.clientY);
+
+      setMarquee({
+        left: boxLeft - bounds.left + wrap.scrollLeft,
+        top: boxTop - bounds.top + wrap.scrollTop,
+        width: boxRight - boxLeft,
+        height: boxBottom - boxTop,
+      });
+
+      const next = additive ? new Set(initialSelected) : new Set<string>();
+      let lastHitPath: string | null = null;
+      const rows = wrap.querySelectorAll<HTMLTableRowElement>('tbody tr[data-entry-path]');
+      for (const row of rows) {
+        const entryPath = row.dataset.entryPath;
+        if (!entryPath) continue;
+        const rect = row.getBoundingClientRect();
+        const intersects =
+          rect.right >= boxLeft &&
+          rect.left <= boxRight &&
+          rect.bottom >= boxTop &&
+          rect.top <= boxBottom;
+        if (intersects) {
+          next.add(entryPath);
+          lastHitPath = entryPath;
+        }
+      }
+      onSetSelectedWithAnchor(next, lastHitPath);
+    };
+
+    const onPointerUp = () => {
+      const wasDragging = dragging;
+      finish();
+      if (!wasDragging && !additive) {
+        onClearSelection();
+      }
+    };
+
+    cleanupDragRef.current = finish;
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('blur', onPointerCancel);
+    window.addEventListener('keydown', onKeyDown, true);
+  }
+
   return (
     <div
-      className="files-table-wrap"
+      ref={wrapRef}
+      className={`files-table-wrap${marquee ? ' files-table-wrap--selecting' : ''}`}
+      onPointerDown={handleWrapPointerDown}
       onScroll={() => {
         if (rowContextMenu) onSetRowContextMenu(null);
         if (emptyContextMenu) onSetEmptyContextMenu(null);
@@ -91,6 +227,19 @@ export function FilesDirectoryTable({
         });
       }}
     >
+      {marquee && (
+        <div
+          className="files-selection-marquee"
+          data-testid="files-selection-marquee"
+          aria-hidden="true"
+          style={{
+            left: marquee.left,
+            top: marquee.top,
+            width: marquee.width,
+            height: marquee.height,
+          }}
+        />
+      )}
       {loading && !listing ? (
         <Spinner label="Loading remote directory…" />
       ) : (
@@ -161,79 +310,128 @@ export function FilesDirectoryTable({
                 <td />
               </tr>
             )}
-            {entries.map((entry) => (
-              <tr
-                key={entry.path}
-                className={selected.has(entry.path) ? 'is-selected' : ''}
-                onDoubleClick={() => onEntryDoubleClick(entry)}
-                onContextMenu={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  const bounds = workspaceRef.current?.getBoundingClientRect();
-                  const relX = bounds ? event.clientX - bounds.left : event.clientX;
-                  const relY = bounds ? event.clientY - bounds.top : event.clientY;
-                  const maxW = bounds ? Math.max(8, bounds.width - 196) : event.clientX;
-                  const maxH = bounds ? Math.max(8, bounds.height - 230) : event.clientY;
-                  if (!selected.has(entry.path)) {
-                    onSetSelected(new Set([entry.path]));
-                  }
-                  onSetEmptyContextMenu(null);
-                  onSetRowContextMenu({
-                    x: Math.min(Math.max(8, relX), maxW),
-                    y: Math.min(Math.max(8, relY), maxH),
-                    path: currentPath,
-                    entry,
-                  });
-                }}
-              >
-                <td>
-                  <input
-                    aria-label={`Select ${entry.displayName}`}
-                    type="checkbox"
-                    checked={selected.has(entry.path)}
-                    onChange={(event) => onToggleEntry(entry.path, event.target.checked)}
-                  />
-                </td>
-                <td>
-                  <button
-                    className="file-name"
-                    title={entry.displayName}
-                    onClick={() => onToggleEntry(entry.path, !selected.has(entry.path))}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') onEntryDoubleClick(entry);
-                    }}
-                  >
-                    <FileTypeIcon entry={entry} size={15} />
-                    <span className="file-name-label">{entry.displayName}</span>
-                  </button>
-                </td>
-                <td>{entry.kind}</td>
-                <td>{entry.sizeBytes ?? 'Unknown'}</td>
-                <td>{entry.modifiedAt ? new Date(entry.modifiedAt).toLocaleString() : 'Unknown'}</td>
-                <td>{entry.permissions ?? 'Unknown'}</td>
-                <td className="files-row-actions">
-                  {(editorHoisted || !compact) && entry.kind === 'file' && (
-                    <>
-                      <button
-                        type="button"
-                        disabled={!canMutate || hasEditor}
-                        onClick={() => onViewReadOnly(entry)}
-                      >
-                        View
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!canMutate || hasEditor}
-                        onClick={() => onOpenInMonaco(entry)}
-                      >
-                        Edit in Monaco
-                      </button>
-                    </>
-                  )}
-                  <button onClick={() => onShowProperties(entry)}>Properties</button>
-                </td>
-              </tr>
-            ))}
+            {entries.map((entry) => {
+              const isSelected = selected.has(entry.path);
+              return (
+                <tr
+                  key={entry.path}
+                  data-entry-path={entry.path}
+                  aria-selected={isSelected}
+                  className={isSelected ? 'is-selected' : ''}
+                  onClick={(event) => {
+                    if (
+                      event.target instanceof HTMLElement &&
+                      event.target.closest('button:not(.file-name), input')
+                    ) {
+                      return;
+                    }
+                    onSelectEntry(entry.path, {
+                      shiftKey: event.shiftKey,
+                      ctrlKey: event.ctrlKey,
+                      metaKey: event.metaKey,
+                    });
+                  }}
+                  onDoubleClick={() => onEntryDoubleClick(entry)}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const bounds = workspaceRef.current?.getBoundingClientRect();
+                    const relX = bounds ? event.clientX - bounds.left : event.clientX;
+                    const relY = bounds ? event.clientY - bounds.top : event.clientY;
+                    const maxW = bounds ? Math.max(8, bounds.width - 196) : event.clientX;
+                    const maxH = bounds ? Math.max(8, bounds.height - 230) : event.clientY;
+                    if (!selected.has(entry.path)) {
+                      onSetSelectedWithAnchor(new Set([entry.path]), entry.path);
+                    }
+                    onSetEmptyContextMenu(null);
+                    onSetRowContextMenu({
+                      x: Math.min(Math.max(8, relX), maxW),
+                      y: Math.min(Math.max(8, relY), maxH),
+                      path: currentPath,
+                      entry,
+                    });
+                  }}
+                >
+                  <td>
+                    <input
+                      aria-label={`Select ${entry.displayName}`}
+                      type="checkbox"
+                      checked={isSelected}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onSelectEntry(entry.path, {
+                          shiftKey: event.shiftKey,
+                          ctrlKey: event.ctrlKey,
+                          metaKey: event.metaKey,
+                          fromCheckbox: true,
+                        });
+                      }}
+                      onChange={() => undefined}
+                    />
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      className="file-name"
+                      title={entry.displayName}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onSelectEntry(entry.path, {
+                          shiftKey: event.shiftKey,
+                          ctrlKey: event.ctrlKey,
+                          metaKey: event.metaKey,
+                        });
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') onEntryDoubleClick(entry);
+                      }}
+                    >
+                      <FileTypeIcon entry={entry} size={15} />
+                      <span className="file-name-label">{entry.displayName}</span>
+                    </button>
+                  </td>
+                  <td>{entry.kind}</td>
+                  <td>{entry.sizeBytes ?? 'Unknown'}</td>
+                  <td>{entry.modifiedAt ? new Date(entry.modifiedAt).toLocaleString() : 'Unknown'}</td>
+                  <td>{entry.permissions ?? 'Unknown'}</td>
+                  <td className="files-row-actions">
+                    {(editorHoisted || !compact) && entry.kind === 'file' && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!canMutate || hasEditor}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onViewReadOnly(entry);
+                          }}
+                        >
+                          View
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canMutate || hasEditor}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onOpenInMonaco(entry);
+                          }}
+                        >
+                          Edit in Monaco
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onShowProperties(entry);
+                      }}
+                    >
+                      Properties
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       )}
